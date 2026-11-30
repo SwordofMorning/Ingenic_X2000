@@ -28,7 +28,7 @@ cat /proc/cmdline             # 看是否带 mtdparts=
 对照上面第 2 节判断实际生效的是 u-boot 的 `mtdparts` 还是 dts 的 `fixed-partitions`。
 若发现生效的是 dts 那份（rootfs 只有 ~40 MiB 可用之外的异常），再把
 `x2000_module_base.dts` 的 `nandflash@1` 分区改成与 128 MiB 匹配的取值，
-并同步调整 `configs/kernel/` 与 `configs/uboot/` 的覆盖文件。
+并同步调整 `configs/kernel/darwin_v211/` 与 `configs/uboot/darwin_v211/` 的覆盖文件。
 
 ## 4. 当前产品决定
 
@@ -40,7 +40,7 @@ cat /proc/cmdline             # 看是否带 mtdparts=
     `ubi.mtd=rootfs root=ubi0:rootfs rootwait rootfstype=ubifs rw`；
   - 因此 **rootfs 分区建议不小于 64 MiB**（当前镜像 42 MiB，还要留运行期写入空间），
     UBIFS 的 `-c 750` 上限对应约 91 MiB，分区若更大需要同步提高该值（在
-    `configs/build/configs/buildroot/vot_x2000_ingenic_board_defconfig` 里）。
+    `configs/build/darwin_v211/configs/buildroot/vot_x2000_ingenic_board_defconfig` 里）。
 - 交付物：`u-boot-spl-pad.bin` + `xImage` + `rootfs.ubi`（可写启动），
   另保留 `rootfs.squashfs` 作为回退方案（只读启动，需配套旧 cmdline）。
 - 若将来要启用 A/B OTA，需要重新分配（估算见方案文档 `10_packaging_plan_review.md` §1.2），

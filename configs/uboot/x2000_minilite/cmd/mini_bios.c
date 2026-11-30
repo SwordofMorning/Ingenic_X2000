@@ -16,8 +16,9 @@
  * - BQ25798 Charger @ 7-bit 0x6B (open-drain Soft-I2C + 1-time pin-swap fallback):
  *     PC10 = SDA (MB CON5.62/R198 <-> CNT CON1.40 SPI0_SDO  -> I2C0_SDA_3V3)
  *     PC11 = SCL (MB CON5.60/R197 <-> CNT CON1.42 SPI0_SCLK -> I2C0_SCL_3V3)
- *     PC14 = /CE (active-low = 0 to enable charging)
- *     REG13[5] = 1 (750 kHz PWM for RF-11 2.2 uH inductor)
+ *     PC14 = /CE (active-low; kept HIGH = 1 inhibited across boot/CLI handoff)
+ *     REG10 = 0xA8 (VAC_OVP = 12V for 2S 18650 >7.0V on VAC2, WD_RST=1, WD=Dis)
+ *     REG13[5] = 1 (750 kHz PWM for RF-11 2.2 uH inductor), REG03/04 = 0x002D (450 mA)
  * - X2000 10-bit SADC (0xB0070000, VREF 1.8 V, 402 kOhm / 100 kOhm 2S divider):
  *     SADC_AUX1 (Ball V1, ch 1, ADATA0[25:16]) = Internal 2S 16340 (BAT_IN)
  *       Trace: USB_VA CON7.8 -> CNT CON6.8 -> CNT CON1.63 <-> MB CON5.37 [37+63=100] -> SADC_AUX1
@@ -287,12 +288,17 @@ static void mini_rtc_poweroff(const char *reason)
 #define BQ25798_ADDR			0x6BU
 
 /* BQ25798 Registers */
-#define BQ_REG_CHG_CTRL1		0x10U	/* bit3=WD_RST, bits[2:0]=WATCHDOG (000=disable) */
-#define BQ_REG_CHG_CTRL4		0x13U	/* bit5 = PWM_FREQ (1 = 750 kHz for 2.2 uH) */
+#define BQ_REG_CHG_ILIM_MSB		0x03U	/* u16 BE, 10 mA/LSB (0x002D = 450 mA) */
+#define BQ_REG_CHG_CTRL0		0x0FU	/* bit5=EN_CHG, bit2=EN_HIZ */
+#define BQ_REG_CHG_CTRL1		0x10U	/* 0xA8: VAC_OVP=12V, WD_RST=1, WATCHDOG=Dis */
+#define BQ_REG_CHG_CTRL3		0x12U	/* bit7=DIS_ACDRV */
+#define BQ_REG_CHG_CTRL4		0x13U	/* bit7=EN_ACDRV2, bit6=EN_ACDRV1, bit5=750kHz */
+#define BQ_REG_CHG_CTRL5		0x14U	/* bit7=SFET_PRESENT, bit5=EN_IBAT */
+#define BQ_REG_NTC_CTRL1		0x18U	/* bit0=TS_IGNORE */
 #define BQ_REG_CHG_STAT0		0x1BU	/* bit0=VBUS, bit1=AC1, bit2=AC2, bit3=PG */
 #define BQ_REG_CHG_STAT1		0x1CU	/* bits[7:5]=CHG_STAT */
 #define BQ_REG_CHG_STAT2		0x1DU	/* bit0=VBAT_PRESENT */
-#define BQ_REG_ADC_CTRL			0x2EU	/* bit7=ADC_EN */
+#define BQ_REG_ADC_CTRL			0x2EU	/* 0xB0: ADC_EN=1, cont, ADC_SAMPLE=11b (3ms/ch) */
 #define BQ_REG_IBUS_ADC			0x31U	/* s16 BE, 1 mA/LSB */
 #define BQ_REG_IBAT_ADC			0x33U	/* s16 BE, 1 mA/LSB */
 #define BQ_REG_VBUS_ADC			0x35U	/* u16 BE, 1 mV/LSB */
@@ -300,6 +306,11 @@ static void mini_rtc_poweroff(const char *reason)
 #define BQ_REG_VAC2_ADC			0x39U	/* u16 BE, 1 mV/LSB */
 #define BQ_REG_VBAT_ADC			0x3BU	/* u16 BE, 1 mV/LSB */
 #define BQ_REG_PART_INFO		0x48U	/* bits[5:3]=PN (0x3 = BQ25798) */
+
+#define BQ_SAFE_CTRL1_VAL		0xA8U	/* VBUS_BACKUP=80%, VAC_OVP=12V, WD_RST=1, WD=Dis */
+#define BQ_SAFE_ICHG_450MA		0x002DU	/* 450 mA (0.69C for 650 mAh 2S 16340) */
+#define BQ_FAST_ADC_CTRL_VAL		0xB0U	/* ADC_EN=1, continuous, 11b (~3 ms/ch) */
+#define BAT_BENCH_DETECT_MV		2000U	/* < 2000 mV on SADC = no battery (bench supply) */
 
 /* X2000 10-bit SADC Registers (Base 0x10070000 -> KSEG1 0xB0070000) */
 #define X2000_SADC_BASE			0xB0070000UL
@@ -322,6 +333,7 @@ static unsigned int s_bq_sda_pin = BQ_I2C_DEFAULT_SDA_PIN;
 static unsigned int s_bq_scl_pin = BQ_I2C_DEFAULT_SCL_PIN;
 static int s_bq_probed;
 static int s_bq_swapped;
+static int s_bq_ui_chg_enable;	/* 0 = /CE PC14 HIGH (inhibited); 1 = interactive UI charge */
 static int s_sadc_inited;
 
 struct bios_power_info {
@@ -540,12 +552,48 @@ static int bq_write_reg(uint8_t reg, uint8_t val)
 	return 0;
 }
 
+static int bq_write_u16_be(uint8_t reg, uint16_t val)
+{
+	si2c_start();
+	if (si2c_write_byte((uint8_t)((BQ25798_ADDR << 1) | 0U)) != 0) {
+		si2c_stop();
+		return -1;
+	}
+	if (si2c_write_byte(reg) != 0) {
+		si2c_stop();
+		return -1;
+	}
+	if (si2c_write_byte((uint8_t)(val >> 8)) != 0) {
+		si2c_stop();
+		return -1;
+	}
+	if (si2c_write_byte((uint8_t)(val & 0xFFU)) != 0) {
+		si2c_stop();
+		return -1;
+	}
+	si2c_stop();
+	return 0;
+}
+
+static void bq25798_inhibit_charging(void)
+{
+	s_bq_ui_chg_enable = 0;
+	gpio_port_direction_output(BQ_CE_PORT, BQ_CE_PIN, 1);
+}
+
 static int bq25798_ensure_ready(uint8_t *part_out)
 {
-	uint8_t v = 0;
+	uint8_t v = 0, r10 = 0, r12 = 0, r13 = 0, r14 = 0, r18 = 0, stat0 = 0;
+	uint16_t ichg = 0;
+	int first_probe = !s_bq_probed;
 
-	/* Always assert PC14 = 0 (/CE active-low) to enable BQ25798 charger */
-	gpio_port_direction_output(BQ_CE_PORT, BQ_CE_PIN, 0);
+	/*
+	 * Keep PC14 = 1 (/CE active-low = charging inhibited) until safe 2S
+	 * limits (750 kHz, 450 mA, 12V VAC_OVP, WD=Dis) are verified written,
+	 * and NEVER pull PC14 = 0 during normal boot handoff or CLI.
+	 */
+	if (!s_bq_ui_chg_enable)
+		gpio_port_direction_output(BQ_CE_PORT, BQ_CE_PIN, 1);
 
 	if (!s_bq_probed) {
 		s_bq_sda_pin = BQ_I2C_DEFAULT_SDA_PIN;
@@ -567,44 +615,101 @@ static int bq25798_ensure_ready(uint8_t *part_out)
 				/* Restore default pin mapping */
 				s_bq_sda_pin = BQ_I2C_DEFAULT_SDA_PIN;
 				s_bq_scl_pin = BQ_I2C_DEFAULT_SCL_PIN;
+				bq25798_inhibit_charging();
 				return -1;
 			}
 		} else {
 			s_bq_probed = 1;
 		}
 	} else {
-		if (bq_read_reg(BQ_REG_PART_INFO, &v) != 0)
+		if (bq_read_reg(BQ_REG_PART_INFO, &v) != 0) {
+			bq25798_inhibit_charging();
 			return -1;
+		}
 	}
 
 	if (part_out)
 		*part_out = v;
 
-	/* RF-11 inductor safety: lock 750 kHz PWM frequency (REG13[5] = 1 for 2.2 uH) */
-	if (bq_read_reg(BQ_REG_CHG_CTRL4, &v) == 0 && !(v & (1U << 5)))
-		(void)bq_write_reg(BQ_REG_CHG_CTRL4, (uint8_t)(v | (1U << 5)));
+	/*
+	 * 1. Immediately raise VAC_OVP to 12V (REG10 = 0xA8: VBUS_BACKUP=80%,
+	 *    VAC_OVP=12V, WD_RST=1, WATCHDOG=Dis) so External 2S 18650 (>7.0V)
+	 *    on VAC2 is NOT cut off by POR 7.0V VAC_OVP, and 40s WD is disarmed.
+	 */
+	(void)bq_read_reg(BQ_REG_CHG_CTRL1, &r10);
+	(void)bq_write_reg(BQ_REG_CHG_CTRL1, BQ_SAFE_CTRL1_VAL);
 
-	/* Ensure internal ADC is running for VBUS/VAC/VBAT/IBAT readout */
-	if (bq_read_reg(BQ_REG_ADC_CTRL, &v) == 0 && !(v & 0x80U)) {
-		(void)bq_write_reg(BQ_REG_ADC_CTRL, (uint8_t)(v | 0x80U));
-		mdelay(35);
+	/* Clear latched DIS_ACDRV if set after any transient OCP */
+	if (bq_read_reg(BQ_REG_CHG_CTRL3, &r12) == 0 && (r12 & 0x80U))
+		(void)bq_write_reg(BQ_REG_CHG_CTRL3, (uint8_t)(r12 & ~0x80U));
+
+	/* Allow VAC2/AC2_PRESENT comparator to clear POR 7.0V OVP if needed */
+	if (first_probe || (r10 & 0x30U) == 0x30U)
+		mdelay(2);
+
+	/*
+	 * 2. Lock 750 kHz PWM frequency (REG13[5]=1 for 2.2 uH inductor L2),
+	 *    and ensure input FET mux (ACDRV1 for USB VAC1, ACDRV2 for Ext 18650 VAC2)
+	 *    is enabled if POR 7.0V VAC_OVP had held ACDRV2 off.
+	 */
+	(void)bq_read_reg(BQ_REG_CHG_STAT0, &stat0);
+	if (bq_read_reg(BQ_REG_CHG_CTRL4, &r13) == 0) {
+		uint8_t new_r13 = (uint8_t)(r13 | (1U << 5));
+		if ((stat0 & 0x02U) != 0U && !(new_r13 & (1U << 6)))
+			new_r13 = (uint8_t)((new_r13 & ~(1U << 7)) | (1U << 6));
+		else if ((stat0 & 0x02U) == 0U && (stat0 & 0x04U) != 0U &&
+			 !(new_r13 & (1U << 7)))
+			new_r13 = (uint8_t)((new_r13 & ~(1U << 6)) | (1U << 7));
+		if (new_r13 != r13)
+			(void)bq_write_reg(BQ_REG_CHG_CTRL4, new_r13);
 	}
+
+	/* 3. Cap ICHG at 450 mA (REG03/04 = 0x002D) instead of POR 1000 mA */
+	if (bq_read_u16_be(BQ_REG_CHG_ILIM_MSB, &ichg) != 0 ||
+	    ichg != BQ_SAFE_ICHG_450MA)
+		(void)bq_write_u16_be(BQ_REG_CHG_ILIM_MSB, BQ_SAFE_ICHG_450MA);
+
+	/* 4. Enable IBAT discharge/charge current sensing (REG14[5] = EN_IBAT) */
+	if (bq_read_reg(BQ_REG_CHG_CTRL5, &r14) == 0 && !(r14 & (1U << 5)))
+		(void)bq_write_reg(BQ_REG_CHG_CTRL5, (uint8_t)(r14 | (1U << 5)));
+
+	/* 5. Ignore fixed TS resistor divider (REG18[0] = TS_IGNORE) */
+	if (bq_read_reg(BQ_REG_NTC_CTRL1, &r18) == 0 && !(r18 & 0x01U))
+		(void)bq_write_reg(BQ_REG_NTC_CTRL1, (uint8_t)(r18 | 0x01U));
+
+	/*
+	 * 6. Configure fast continuous ADC (REG2E = 0xB0: ADC_EN=1, continuous,
+	 *    ADC_SAMPLE=11b ~3ms/ch -> <=33ms full 11-channel scan) so readings
+	 *    settle within 40ms even after Linux shutdown wrote REG2E = 0x00.
+	 */
+	if (bq_read_reg(BQ_REG_ADC_CTRL, &v) == 0) {
+		if ((v & 0xF0U) != BQ_FAST_ADC_CTRL_VAL) {
+			(void)bq_write_reg(BQ_REG_ADC_CTRL, BQ_FAST_ADC_CTRL_VAL);
+			mdelay(40);
+		} else if (first_probe) {
+			mdelay(40);
+		}
+	}
+
+	/* 7. Assert PC14 = 0 ONLY when interactive Mini-BIOS explicitly enabled charging */
+	gpio_port_direction_output(BQ_CE_PORT, BQ_CE_PIN,
+				   s_bq_ui_chg_enable ? 0 : 1);
 
 	return 0;
 }
 
 static void bq25798_prepare_poweroff(void)
 {
-	uint8_t ctrl1 = 0, stat0 = 0;
+	uint8_t stat0 = 0;
 
+	bq25798_inhibit_charging();
 	if (bq25798_ensure_ready(NULL) != 0)
 		return;
 
-	/* Disable 40s I2C watchdog timer (REG10[2:0] = 000b) so host-mode state persists */
-	if (bq_read_reg(BQ_REG_CHG_CTRL1, &ctrl1) == 0)
-		(void)bq_write_reg(BQ_REG_CHG_CTRL1, (uint8_t)(ctrl1 & ~0x07U));
+	/* Ensure 12V VAC_OVP & disabled watchdog (REG10 = 0xA8) persist across hibernate */
+	(void)bq_write_reg(BQ_REG_CHG_CTRL1, BQ_SAFE_CTRL1_VAL);
 
-	/* If no USB/adapter source present, disable BQ25798 ADC for minimum quiescent current */
+	/* If no input source present, disable BQ25798 ADC for minimum quiescent current */
 	if (bq_read_reg(BQ_REG_CHG_STAT0, &stat0) == 0 && (stat0 & 0x07U) == 0U)
 		(void)bq_write_reg(BQ_REG_ADC_CTRL, 0x00U);
 }
@@ -772,8 +877,14 @@ static void bios_power_sample(struct bios_power_info *p)
 		if (bq_read_u16_be(BQ_REG_IBAT_ADC, &raw16) == 0)
 			p->ibat_ma = (int16_t)raw16;
 
-		if ((p->stat0 & 0x07U) != 0U ||
-		    p->vbus_mv >= 4200U || p->vac1_mv >= 4200U || p->vac2_mv >= 4200U)
+		/*
+		 * Derive usb_present strictly from USB/AC1 (VAC1) or VBUS when
+		 * AC2 (External 2S 18650 on VAC2) is NOT present:
+		 * never treat AC2_PRESENT (BIT(2)) or vac2_mv >= 4200 mV as USB!
+		 */
+		if ((p->stat0 & 0x02U) != 0U || p->vac1_mv >= 4200U ||
+		    (((p->stat0 & 0x01U) != 0U || p->vbus_mv >= 4200U) &&
+		     (p->stat0 & 0x04U) == 0U && p->vac2_mv < 3000U))
 			p->usb_present = 1;
 	}
 
@@ -784,7 +895,7 @@ static void bios_power_sample(struct bios_power_info *p)
 	p->sadc_ok = (ok_int == 0 && ok_ext == 0);
 
 	p->max_bat_mv = (p->int_mv >= p->ext_mv) ? p->int_mv : p->ext_mv;
-	if (p->max_bat_mv < 1000U && p->bq_ok && p->bq_vbat_mv >= 3000U)
+	if (p->max_bat_mv < BAT_BENCH_DETECT_MV && p->bq_ok && p->bq_vbat_mv >= 3000U)
 		p->max_bat_mv = p->bq_vbat_mv;
 }
 
@@ -1737,6 +1848,13 @@ static block_dev_desc_t *bios_get_mmc(void)
 		return NULL;
 	if (mmc_init(mmc) != 0)
 		return NULL;
+	if (mmc->part_config != MMCPART_NOAVAILABLE &&
+	    ((mmc->part_config & PART_ACCESS_MASK) != 0 || mmc->part_num != 0)) {
+		if (mmc_switch_part(MINI_MMC_DEV, 0) != 0)
+			return NULL;
+		mmc->part_num = 0;
+		init_part(&mmc->block_dev);
+	}
 	return &mmc->block_dev;
 }
 
@@ -1903,6 +2021,9 @@ static int bios_misc_validate(const misc_info_t *m)
 		return 0;
 	if (m->struct_version != MISC_STRUCT_VERSION)
 		return 0;
+	if (m->active_a > 1U || m->active_b > 1U ||
+	    (m->active_a ^ m->active_b) != 1U)
+		return 0;
 	calc = bios_crc32_ieee(m, offsetof(misc_info_t, crc32));
 	return (calc == m->crc32);
 }
@@ -1927,12 +2048,12 @@ static void bios_misc_set_defaults(misc_info_t *m)
 	m->bootable_a     = 1;
 	m->successful_a   = 1;
 	m->active_a       = 1;
-	m->retry_count_a  = 1;
+	m->retry_count_a  = AB_MAX_TRIES;
 	/* Single-slot safe default matching ab_boot.c misc_set_safe_defaults() */
 	m->bootable_b     = 0;
 	m->successful_b   = 0;
 	m->active_b       = 0;
-	m->retry_count_b  = 1;
+	m->retry_count_b  = 0;
 	m->last_boot_slot = 'a';
 	m->struct_version = MISC_STRUCT_VERSION;
 	m->sequence_num   = 0;
@@ -1972,7 +2093,8 @@ static int bios_misc_load(misc_info_t *out, int *p_ok_out, int *b_ok_out)
 		*b_ok_out = b_ok;
 
 	if (p_ok && b_ok) {
-		*out = (b_m.sequence_num > p_m.sequence_num) ? b_m : p_m;
+		*out = ((int32_t)(p_m.sequence_num - b_m.sequence_num) >= 0) ?
+		       p_m : b_m;
 		return 0;
 	}
 	if (p_ok) {
@@ -1999,6 +2121,18 @@ static int bios_misc_commit(misc_info_t *m)
 	if (!buf)
 		return -1;
 
+	if (m->active_a) {
+		m->active_a = 1;
+		m->active_b = 0;
+		memset(m->slot_suffix, 0, sizeof(m->slot_suffix));
+		strcpy(m->slot_suffix, "_a");
+	} else {
+		m->active_a = 0;
+		m->active_b = 1;
+		memset(m->slot_suffix, 0, sizeof(m->slot_suffix));
+		strcpy(m->slot_suffix, "_b");
+	}
+
 	m->struct_version = MISC_STRUCT_VERSION;
 	m->sequence_num++;
 	m->crc32 = bios_crc32_ieee(m, offsetof(misc_info_t, crc32));
@@ -2008,15 +2142,22 @@ static int bios_misc_commit(misc_info_t *m)
 
 	r1 = bios_mmc_write_safe((uint32_t)part.start + MISC_BACKUP_OFFSET_SECTORS,
 				 MISC_IO_SECTORS, buf);
+	if (r1 != 0)
+		printf("Mini-BIOS: [WARN] Failed to write backup misc copy\n");
+
 	r2 = bios_mmc_write_safe((uint32_t)part.start, MISC_IO_SECTORS, buf);
+	if (r2 != 0)
+		printf("Mini-BIOS: [WARN] Failed to write primary misc copy\n");
+
 	free(buf);
-	return (r1 == 0 && r2 == 0) ? 0 : -1;
+	return (r1 == 0 || r2 == 0) ? 0 : -1;
 }
 
 /*
  * Logo Partition (mmcblk0p3) Read & Reserve Hook
- * Stage 1 has no MIPI panel driver; load & reserve valid logo payload at
- * LOGO_LOAD_ADDR (0x86000000) when present, and skip gracefully if blank.
+ * Stage 1 has no MIPI panel driver; load valid logo payload at LOGO_LOAD_ADDR
+ * (0x86000000; note: Stage 2 MIPI/DPU bring-up must reserve 0x06000000 in DTS
+ * before zero-flicker handoff!) and ensure PC14 = 1 (/CE inhibited) on handoff.
  */
 void mini_bios_handoff_to_bootlogo(void)
 {
@@ -2026,6 +2167,9 @@ void mini_bios_handoff_to_bootlogo(void)
 	uint32_t read_sects;
 	char valbuf[24];
 	int from_gpt = 0;
+
+	/* Always hand off to Linux with PC14 = 1 (/CE HIGH = charging inhibited) */
+	bq25798_inhibit_charging();
 
 	if (bios_find_part("logo", &part, &from_gpt) != 0)
 		return;
@@ -2333,23 +2477,37 @@ static int refactory_load_manifest(struct refactory_manifest *mf)
 	return 0;
 }
 
-static int refactory_flash_sparse(int fsz, const sparse_header_t *sh,
-				  const disk_partition_t *part, uint8_t *buf)
+static int refactory_process_sparse(int fsz, const sparse_header_t *sh,
+				    const disk_partition_t *part, uint8_t *buf,
+				    int do_write)
 {
+	uint16_t major_ver    = le16_to_cpu(sh->major_version);
 	uint32_t blk_sz       = le32_to_cpu(sh->blk_sz);
+	uint32_t total_blks   = le32_to_cpu(sh->total_blks);
 	uint32_t total_chunks = le32_to_cpu(sh->total_chunks);
+	uint32_t hdr_crc      = le32_to_cpu(sh->image_checksum);
 	uint32_t file_pos     = le16_to_cpu(sh->file_hdr_sz);
 	uint32_t chunk_hdr_sz = le16_to_cpu(sh->chunk_hdr_sz);
 	uint32_t cur_lba      = (uint32_t)part->start;
 	uint32_t end_lba      = (uint32_t)(part->start + part->size);
+	uint32_t unpacked_crc = 0U;
+	uint64_t out_blks_acc = 0ULL;
+	uint64_t tot_sects64;
 	uint32_t ci;
 
-	if (fsz <= 0 || blk_sz == 0U || (blk_sz & 511U) != 0U ||
+	if (fsz <= 0 || major_ver != 1U || blk_sz == 0U || (blk_sz & 511U) != 0U ||
 	    chunk_hdr_sz < sizeof(chunk_header_t) ||
 	    file_pos < sizeof(sparse_header_t) || file_pos > (uint32_t)fsz ||
 	    total_chunks == 0U || end_lba < cur_lba) {
-		printf("  [ERR] Invalid sparse header (blk_sz=%u, hdr=%u, chunks=%u)\n",
-		       blk_sz, chunk_hdr_sz, total_chunks);
+		printf("  [ERR] Invalid sparse header (ver=%u, blk_sz=%u, hdr=%u, chunks=%u)\n",
+		       major_ver, blk_sz, chunk_hdr_sz, total_chunks);
+		return -1;
+	}
+
+	tot_sects64 = lldiv((uint64_t)total_blks * (uint64_t)blk_sz, 512U);
+	if (tot_sects64 > (uint64_t)(end_lba - cur_lba)) {
+		printf("  [ERR] Sparse total size (%llu sects) overflows partition %s (%u sects)\n",
+		       (unsigned long long)tot_sects64, part->name, end_lba - cur_lba);
 		return -1;
 	}
 
@@ -2381,33 +2539,37 @@ static int refactory_flash_sparse(int fsz, const sparse_header_t *sh,
 		raw_bytes64 = (uint64_t)chunk_blks * (uint64_t)blk_sz;
 		out_sects64 = lldiv(raw_bytes64, 512U);
 
-		if (out_sects64 > (uint64_t)(end_lba - cur_lba)) {
-			printf("  [ERR] Sparse image overflows partition %s\n", part->name);
+		if (out_sects64 > (uint64_t)(end_lba - cur_lba) ||
+		    out_blks_acc + (uint64_t)chunk_blks > (uint64_t)total_blks) {
+			printf("  [ERR] Sparse chunk %u overflows partition/total_blks on %s\n",
+			       ci, part->name);
 			return -1;
 		}
 		out_sects = (uint32_t)out_sects64;
 
 		if (ctype == CHUNK_TYPE_RAW) {
-			uint32_t rem, off = 0;
+			uint64_t rem = raw_bytes64;
+			uint32_t off = 0;
 
-			if ((uint64_t)data_bytes < raw_bytes64) {
-				printf("  [ERR] Sparse RAW chunk truncated\n");
+			if ((uint64_t)data_bytes != raw_bytes64) {
+				printf("  [ERR] Sparse RAW chunk %u size mismatch\n", ci);
 				return -1;
 			}
-			rem = (uint32_t)raw_bytes64;
-			while (rem > 0U) {
-				uint32_t step = (rem > REFACTORY_CHUNK_BYTES) ?
-						REFACTORY_CHUNK_BYTES : rem;
+			while (rem > 0ULL) {
+				uint32_t step = (rem > (uint64_t)REFACTORY_CHUNK_BYTES) ?
+						REFACTORY_CHUNK_BYTES : (uint32_t)rem;
 				uint32_t sects = step / 512U;
 				if (refactory_read_at(fsz, data_pos + off, step, buf) != (int)step)
 					return -1;
-				if (bios_mmc_write_safe(cur_lba, sects, buf) != 0)
+				unpacked_crc = crc32(unpacked_crc, buf, step);
+				if (do_write && bios_mmc_write_safe(cur_lba, sects, buf) != 0)
 					return -1;
 				cur_lba += sects;
 				off     += step;
 				rem     -= step;
 				mini_usb_acm_poll();
 			}
+			out_blks_acc += chunk_blks;
 		} else if (ctype == CHUNK_TYPE_FILL) {
 			uint32_t fill_val = 0;
 			uint32_t rem_sects = out_sects;
@@ -2415,9 +2577,11 @@ static int refactory_flash_sparse(int fsz, const sparse_header_t *sh,
 			uint32_t *wbuf = (uint32_t *)buf;
 			uint32_t words, i;
 
-			if (data_bytes < 4U ||
-			    refactory_read_at(fsz, data_pos, 4U, &fill_val) != 4)
+			if (data_bytes != 4U ||
+			    refactory_read_at(fsz, data_pos, 4U, &fill_val) != 4) {
+				printf("  [ERR] Sparse FILL chunk %u invalid payload\n", ci);
 				return -1;
+			}
 
 			words = REFACTORY_CHUNK_BYTES / 4U;
 			for (i = 0; i < words; i++)
@@ -2426,31 +2590,87 @@ static int refactory_flash_sparse(int fsz, const sparse_header_t *sh,
 			while (rem_sects > 0U) {
 				uint32_t sects = (rem_sects > max_sects) ?
 						 max_sects : rem_sects;
-				if (bios_mmc_write_safe(cur_lba, sects, buf) != 0)
+				unpacked_crc = crc32(unpacked_crc, buf, sects * 512U);
+				if (do_write && bios_mmc_write_safe(cur_lba, sects, buf) != 0)
 					return -1;
 				cur_lba   += sects;
 				rem_sects -= sects;
 				mini_usb_acm_poll();
 			}
+			out_blks_acc += chunk_blks;
 		} else if (ctype == CHUNK_TYPE_DONT_CARE) {
-			cur_lba += out_sects;
+			uint64_t rem = raw_bytes64;
+
+			if (data_bytes != 0U) {
+				printf("  [ERR] Sparse DONT_CARE chunk %u has unexpected data\n", ci);
+				return -1;
+			}
+			/* Per sparse_format.h, DONT_CARE counts as 0x00 bytes in CRC32 */
+			if (rem > 0ULL)
+				memset(buf, 0, (rem > (uint64_t)REFACTORY_CHUNK_BYTES) ?
+				       REFACTORY_CHUNK_BYTES : (size_t)rem);
+			while (rem > 0ULL) {
+				uint32_t step = (rem > (uint64_t)REFACTORY_CHUNK_BYTES) ?
+						REFACTORY_CHUNK_BYTES : (uint32_t)rem;
+				unpacked_crc = crc32(unpacked_crc, buf, step);
+				rem -= step;
+				mini_usb_acm_poll();
+			}
+			cur_lba      += out_sects;
+			out_blks_acc += chunk_blks;
 		} else if (ctype == CHUNK_TYPE_CRC32) {
-			/* Optional trailing CRC chunk */
+			uint32_t raw_le_crc = 0, exp_crc;
+
+			if (chunk_blks != 0U || data_bytes != 4U ||
+			    refactory_read_at(fsz, data_pos, 4U, &raw_le_crc) != 4) {
+				printf("  [ERR] Sparse CRC32 chunk %u malformed\n", ci);
+				return -1;
+			}
+			exp_crc = le32_to_cpu(raw_le_crc);
+			if (unpacked_crc != exp_crc) {
+				printf("\n  [ERR] Sparse CHUNK_TYPE_CRC32 mismatch @ chunk %u "
+				       "(expected 0x%08x, got 0x%08x)\n",
+				       ci, exp_crc, unpacked_crc);
+				return -1;
+			}
 		} else {
 			printf("  [ERR] Unsupported sparse chunk type 0x%04x\n", ctype);
 			return -1;
 		}
 
 		file_pos += total_sz;
-		if ((ci & 7U) == 0U || ci + 1U == total_chunks)
+		if (do_write && ((ci & 7U) == 0U || ci + 1U == total_chunks))
 			printf("\r  Sparse %-12s : %u%% (%u/%u chunks)",
 			       part->name,
 			       (unsigned int)lldiv((uint64_t)(ci + 1U) * 100ULL,
 						   total_chunks),
 			       ci + 1U, total_chunks);
 	}
-	printf("\n");
+
+	if (out_blks_acc != (uint64_t)total_blks) {
+		printf("\n  [ERR] Sparse block count mismatch (got %llu, expected %u)\n",
+		       (unsigned long long)out_blks_acc, total_blks);
+		return -1;
+	}
+	if (hdr_crc != 0U && unpacked_crc != hdr_crc) {
+		printf("\n  [ERR] Sparse header image_checksum mismatch "
+		       "(expected 0x%08x, got 0x%08x)\n",
+		       hdr_crc, unpacked_crc);
+		return -1;
+	}
+
+	if (do_write)
+		printf(" (CRC32=0x%08x OK)\n", unpacked_crc);
 	return 0;
+}
+
+static int refactory_flash_sparse(int fsz, const sparse_header_t *sh,
+				  const disk_partition_t *part, uint8_t *buf)
+{
+	/* Pre-flight verify all chunks & CRC32 BEFORE overwriting target sectors */
+	if (refactory_process_sparse(fsz, sh, part, buf, 0) != 0)
+		return -1;
+	return refactory_process_sparse(fsz, sh, part, buf, 1);
 }
 
 static int refactory_flash_image(const char *part_name, const char *file_path,
@@ -2553,6 +2773,22 @@ static int refactory_flash_image(const char *part_name, const char *file_path,
 		mini_usb_acm_poll();
 	}
 	printf("\n");
+
+	/*
+	 * Keep LBA 0 [0x000..0x0FF] ('INGE' BootROM descriptor) synchronized with
+	 * LBA 34 + 0x100 (0x4500) if SPL size changed, without touching MBR/GPT!
+	 */
+	if (is_xboot && total_len >= 0x200U &&
+	    refactory_read_at(fsz, file_off + 0x100U, 256U, buf + 512U) == 256 &&
+	    memcmp(buf + 512U, "INGE", 4) == 0 &&
+	    bios_mmc_read(0U, 1U, buf) == 0 &&
+	    memcmp(buf, "INGE", 4) == 0 &&
+	    memcmp(buf, buf + 512U, 256U) != 0) {
+		memcpy(buf, buf + 512U, 256U);
+		if (bios_mmc_write_raw(0U, 1U, buf) == 0)
+			printf("  [INFO] Synced LBA 0 'INGE' BootROM descriptor (MBR/GPT untouched)\n");
+	}
+
 	rc = 0;
 
 out:
@@ -2610,21 +2846,25 @@ static int refactory_wipe_userdata(void)
 static int refactory_check_power_gate(int force)
 {
 	struct bios_power_info pwr;
+	uint32_t sadc_max_mv;
 
 	bios_power_sample(&pwr);
 	if (force)
 		return 0;
 
-	/* Bench bare core-board fallback if no BQ25798 and no battery divider */
-	if (!pwr.bq_ok && pwr.max_bat_mv <= 1000U) {
-		printf("Refactory: [WARN] Bench mode (no BQ25798/battery); proceeding\n");
+	sadc_max_mv = (pwr.int_mv >= pwr.ext_mv) ? pwr.int_mv : pwr.ext_mv;
+
+	/* Bench bare core-board / missing charger sub-board fallback */
+	if (!pwr.bq_ok || !pwr.sadc_ok || sadc_max_mv < BAT_BENCH_DETECT_MV) {
+		printf("Refactory: [WARN] Bench/no-battery mode (BQ=%s, SADC_max=%umV); proceeding\n",
+		       pwr.bq_ok ? "OK" : "NACK", sadc_max_mv);
 		return 0;
 	}
 
-	if (!pwr.usb_present && pwr.max_bat_mv < BAT_RECOVERY_MIN_MV) {
+	if (!pwr.usb_present && sadc_max_mv < BAT_RECOVERY_MIN_MV) {
 		printf("Refactory: [BLOCKED] Battery too low for recovery "
 		       "(INT=%umV EXT=%umV max=%umV < %umV and no USB power)\n",
-		       pwr.int_mv, pwr.ext_mv, pwr.max_bat_mv, BAT_RECOVERY_MIN_MV);
+		       pwr.int_mv, pwr.ext_mv, sadc_max_mv, BAT_RECOVERY_MIN_MV);
 		printf("           Connect USB/DC power or pass --force to override.\n");
 		return -1;
 	}
@@ -3003,12 +3243,13 @@ static void bios_print_status_summary(void)
 	       pwr.ext_mv, bios_mv_to_soc(pwr.ext_mv), pwr.ext_raw);
 
 	if (pwr.bq_ok) {
-		printf("BQ25798 : OK (PN=0x%02x %s) | %s | VBUS=%umV VAC1=%umV VAC2=%umV VBAT=%umV IBAT=%dmA\n",
+		printf("BQ25798 : OK (PN=0x%02x %s) | %s (/CE=%s) | VBUS=%umV VAC1=%umV VAC2=%umV VBAT=%umV IBAT=%dmA\n",
 		       pwr.part_info, pwr.bq_swapped ? "SWAPPED" : "PC10/PC11",
 		       bq_chg_stat_name(pwr.stat1),
+		       s_bq_ui_chg_enable ? "LOW/CHG_EN" : "HIGH/SAFE_INH",
 		       pwr.vbus_mv, pwr.vac1_mv, pwr.vac2_mv, pwr.bq_vbat_mv, (int)pwr.ibat_ma);
 	} else {
-		printf("BQ25798 : NACK @ 0x6B (PC10=SDA, PC11=SCL)\n");
+		printf("BQ25798 : NACK @ 0x6B (PC10=SDA, PC11=SCL | /CE=HIGH)\n");
 	}
 
 	printf("Power   : max_bat=%umV | USB=%s | BootGate=%s | RecvGate=%s\n",
@@ -3306,7 +3547,7 @@ static void bios_draw_header(int tab)
 static int bios_tab_item_count(int tab)
 {
 	switch (tab) {
-	case 0: return 1; /* STAT: refresh */
+	case 0: return 2; /* STAT: refresh + optional safe 450mA UI charge toggle */
 	case 1: return 6; /* SLOT */
 	case 2: return 1; /* BIT */
 	case 3: return 6; /* RECV */
@@ -3323,7 +3564,10 @@ static void bios_draw_tab(int tab, int sel)
 
 	if (tab == 0) {
 		bios_print_status_summary();
-		printf("\n  %s Refresh telemetry\n", sel == 0 ? ">" : " ");
+		printf("\n  %s 1. Refresh telemetry\n", sel == 0 ? ">" : " ");
+		printf("  %s 2. Toggle UI Safe 450mA Charging (/CE PC14) [Currently: %s]\n",
+		       sel == 1 ? ">" : " ",
+		       s_bq_ui_chg_enable ? "ENABLED (auto-inhibits on exit/boot)" : "INHIBITED (safe default)");
 	} else if (tab == 1) {
 		static const char * const items[6] = {
 			"Switch System Slot (A <-> B) [kernel + rootfs]",
@@ -3400,38 +3644,54 @@ static int bios_exec_slot_action(int sel)
 		bios_misc_set_defaults(&m);
 
 	switch (sel) {
-	case 0: /* Switch System A <-> B */
+	case 0: /* Switch System A <-> B (clear successful_<dst>=0 so 3-try rollback is active) */
 		if (m.active_a) {
+			memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
 			strcpy(m.slot_suffix, "_b");
 			m.active_a = 0; m.active_b = 1;
-			m.bootable_b = 1; m.boot_attempts_b = 0;
+			m.bootable_b = 1;
+			m.successful_b = 0;
+			m.retry_count_b = AB_MAX_TRIES;
+			m.boot_attempts_b = 0;
 			m.last_boot_slot = 'b';
 		} else {
+			memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
 			strcpy(m.slot_suffix, "_a");
 			m.active_a = 1; m.active_b = 0;
-			m.bootable_a = 1; m.boot_attempts_a = 0;
+			m.bootable_a = 1;
+			m.successful_a = 0;
+			m.retry_count_a = AB_MAX_TRIES;
+			m.boot_attempts_a = 0;
 			m.last_boot_slot = 'a';
 		}
 		break;
 	case 1: /* Switch App A <-> B */
 		if (m.app_slot.active_a) {
 			m.app_slot.active_a = 0; m.app_slot.active_b = 1;
-			m.app_slot.bootable_b = 1; m.app_slot.boot_attempts_b = 0;
+			m.app_slot.bootable_b = 1;
+			m.app_slot.successful_b = 0;
+			m.app_slot.boot_attempts_b = 0;
 			m.app_slot.last_slot = 'b';
 		} else {
 			m.app_slot.active_a = 1; m.app_slot.active_b = 0;
-			m.app_slot.bootable_a = 1; m.app_slot.boot_attempts_a = 0;
+			m.app_slot.bootable_a = 1;
+			m.app_slot.successful_a = 0;
+			m.app_slot.boot_attempts_a = 0;
 			m.app_slot.last_slot = 'a';
 		}
 		break;
 	case 2: /* Switch Resource A <-> B */
 		if (m.res_slot.active_a) {
 			m.res_slot.active_a = 0; m.res_slot.active_b = 1;
-			m.res_slot.bootable_b = 1; m.res_slot.boot_attempts_b = 0;
+			m.res_slot.bootable_b = 1;
+			m.res_slot.successful_b = 0;
+			m.res_slot.boot_attempts_b = 0;
 			m.res_slot.last_slot = 'b';
 		} else {
 			m.res_slot.active_a = 1; m.res_slot.active_b = 0;
-			m.res_slot.bootable_a = 1; m.res_slot.boot_attempts_a = 0;
+			m.res_slot.bootable_a = 1;
+			m.res_slot.successful_a = 0;
+			m.res_slot.boot_attempts_a = 0;
 			m.res_slot.last_slot = 'a';
 		}
 		break;
@@ -3503,12 +3763,24 @@ static int bios_run_ui(int start_tab)
 		case EV_TAB_3: tab = 3; sel = 0; break;
 		case EV_TAB_4: tab = 4; sel = 0; break;
 		case EV_QUIT:
+			bq25798_inhibit_charging();
 			setenv("bios_stop_boot", "1");
-			printf("\nMini-BIOS: Exiting to U-Boot shell.\n");
+			printf("\nMini-BIOS: Exiting to U-Boot shell (/CE PC14=HIGH).\n");
 			return 0;
 		case EV_ENTER:
 			if (tab == 0) {
-				/* Refresh */
+				if (sel == 1) {
+					if (!s_bq_ui_chg_enable) {
+						s_bq_ui_chg_enable = 1;
+						if (bq25798_ensure_ready(NULL) != 0) {
+							bq25798_inhibit_charging();
+							printf("\n[WARN] BQ25798 NACK @ 0x6B; keeping /CE PC14=HIGH\n");
+							bios_pause_any_key();
+						}
+					} else {
+						bq25798_inhibit_charging();
+					}
+				}
 			} else if (tab == 1) {
 				bios_exec_slot_action(sel);
 				bios_pause_any_key();
@@ -3527,15 +3799,18 @@ static int bios_run_ui(int start_tab)
 				}
 			} else if (tab == 4) {
 				if (sel == 0) {
+					bq25798_inhibit_charging();
 					setenv("bios_stop_boot", NULL);
-					printf("\nMini-BIOS: Continuing A/B boot...\n");
+					printf("\nMini-BIOS: Continuing A/B boot (/CE PC14=HIGH)...\n");
 					return run_command("ab_boot", 0);
 				} else if (sel == 1) {
+					bq25798_inhibit_charging();
 					mini_usb_acm_stop(50);
 					do_reset(NULL, 0, 0, NULL);
 				} else if (sel == 2) {
+					bq25798_inhibit_charging();
 					setenv("bios_stop_boot", "1");
-					printf("\nMini-BIOS: Returning to U-Boot shell.\n");
+					printf("\nMini-BIOS: Returning to U-Boot shell (/CE PC14=HIGH).\n");
 					return 0;
 				} else if (sel == 3) {
 					mini_rtc_poweroff("Mini-BIOS user request");
@@ -3560,6 +3835,7 @@ static int do_mini_boot_guard(cmd_tbl_t *cmdtp, int flag, int argc,
 	const struct x2000_spl_handoff *ho =
 		(const struct x2000_spl_handoff *)CONFIG_SPL_HANDOFF_ADDR;
 	struct bios_power_info pwr;
+	uint32_t sadc_max_mv;
 	unsigned int k1, k2, held;
 
 	(void)cmdtp;
@@ -3567,23 +3843,34 @@ static int do_mini_boot_guard(cmd_tbl_t *cmdtp, int flag, int argc,
 	(void)argc;
 	(void)argv;
 
+	/* Keep PC14 = 1 (/CE HIGH = charging inhibited) across normal boot handoff */
+	bq25798_inhibit_charging();
+
 	/* Ensure USB CDC-ACM console mux is running */
 	if (!mini_usb_acm_is_active())
 		mini_usb_console_init();
 
-	/* 1. Power / low-battery guard */
+	/* 1. Safe-Boot-First power / low-battery guard (User Directive #3) */
 	bios_power_sample(&pwr);
+	sadc_max_mv = (pwr.int_mv >= pwr.ext_mv) ? pwr.int_mv : pwr.ext_mv;
 	printf("Boot Guard: INT(AUX1)=%umV EXT(AUX0)=%umV max=%umV USB=%s BQ=%s\n",
 	       pwr.int_mv, pwr.ext_mv, pwr.max_bat_mv,
 	       pwr.usb_present ? "YES" : "NO",
 	       pwr.bq_ok ? "OK" : "NACK");
 
-	if (!pwr.usb_present && pwr.max_bat_mv < BAT_BOOT_MIN_MV) {
-		if (!pwr.bq_ok && pwr.max_bat_mv <= 1000U) {
-			printf("Boot Guard: [WARN] Standalone core-board bench mode; skipping low-bat shutdown\n");
-		} else {
-			mini_rtc_poweroff("Low battery (<6500 mV, no USB)");
-		}
+	if (!pwr.bq_ok) {
+		printf("Boot Guard: [WARN] BQ25798 I2C NACK @ 0x6B; safe-boot-first proceeding to Linux\n");
+	} else if (!pwr.sadc_ok || sadc_max_mv < BAT_BENCH_DETECT_MV) {
+		printf("Boot Guard: [WARN] SADC battery near 0 mV (max=%umV < %umV, bench supply); "
+		       "safe-boot-first proceeding to Linux\n",
+		       sadc_max_mv, BAT_BENCH_DETECT_MV);
+	} else if (!pwr.usb_present && sadc_max_mv < BAT_OLED_MIN_MV) {
+		/* Genuine 2S Li-ion critical brownout (2000 mV <= max < 5600 mV, USB absent) */
+		mini_rtc_poweroff("Critical battery brownout (<5600 mV, no USB)");
+	} else if (!pwr.usb_present && sadc_max_mv < BAT_BOOT_MIN_MV) {
+		printf("Boot Guard: [WARN] Low battery (max=%umV < %umV, >= %umV critical floor, no USB); "
+		       "safe-boot-first proceeding to Linux\n",
+		       sadc_max_mv, BAT_BOOT_MIN_MV, BAT_OLED_MIN_MV);
 	}
 
 	/* 2. Check SPL PB28 recovery handoff flag */
@@ -3644,6 +3931,7 @@ static int do_bios(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 		if (strcmp(argv[1], "tab") == 0 && argc >= 3)
 			return bios_run_ui(bios_parse_tab(argv[2]));
 		if (strcmp(argv[1], "boot") == 0) {
+			bq25798_inhibit_charging();
 			setenv("bios_stop_boot", NULL);
 			return run_command("ab_boot", 0);
 		}

@@ -237,14 +237,20 @@ static unsigned int ingenic_wdt_get_timeleft(struct watchdog_device *wdt_dev)
 {
 	struct ingenic_wdt_drvdata *drvdata = watchdog_get_drvdata(wdt_dev);
 	unsigned int rtc_clk_rate = ingenic_wdt_clk_rate(drvdata);
-	u16 full, cnt;
+	unsigned int prescale_idx, shift;
+	u16 full, cnt, tcsr;
 
 	full = readw(drvdata->base + INGENIC_REG_WDT_TIMER_DATA);
 	cnt = readw(drvdata->base + INGENIC_REG_WDT_TIMER_COUNTER);
 	if (cnt >= full)
 		return 0;
 
-	return (unsigned int)div_u64((u64)(full - cnt) << 10, rtc_clk_rate);
+	tcsr = readw(drvdata->base + INGENIC_REG_WDT_TIMER_CONTROL);
+	prescale_idx = (tcsr >> INGENIC_WDT_CLOCK_DIV_SHIFT) &
+		       INGENIC_WDT_CLOCK_DIV_MAX;
+	shift = (prescale_idx <= 5U) ? (prescale_idx * 2U) : 10U;
+
+	return (unsigned int)div_u64((u64)(full - cnt) << shift, rtc_clk_rate);
 }
 
 static const struct watchdog_info ingenic_wdt_info = {
@@ -364,6 +370,48 @@ static int ingenic_wdt_probe(struct platform_device *pdev)
 	/* Mask half-timeout IRQ and clear pending flag before registering /dev/watchdog */
 	writel(INGENIC_WDT_TIMER_MASK, drvdata->base + INGENIC_REG_WDT_TIMER_MASK_SET);
 	writel(INGENIC_WDT_TIMER_FLAG, drvdata->base + INGENIC_REG_WDT_TIMER_FLAG_CLR);
+
+	/*
+	 * Adopt hardware WDT already armed by U-Boot (ab_boot) so watchdog_core
+	 * (CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y) feeds it across kernel boot
+	 * and slow S20mount e2fsck/mkfs until userspace opens /dev/watchdog.
+	 */
+	if ((readb(drvdata->base + INGENIC_REG_WDT_COUNTER_ENABLE) &
+	     INGENIC_WDT_CLOCK_ENABLE) &&
+	    !(readl(drvdata->base + INGENIC_REG_WDT_TIMER_STOP_RD) &
+	      INGENIC_WDT_TIMER_STOP)) {
+		u16 full = readw(drvdata->base + INGENIC_REG_WDT_TIMER_DATA);
+		u16 tcsr = readw(drvdata->base + INGENIC_REG_WDT_TIMER_CONTROL);
+		unsigned int prescale_idx =
+			(tcsr >> INGENIC_WDT_CLOCK_DIV_SHIFT) &
+			INGENIC_WDT_CLOCK_DIV_MAX;
+		unsigned int hw_timeout = 0;
+
+		if (full > 0 && prescale_idx <= 5U) {
+			hw_timeout = (unsigned int)div_u64(
+				((u64)full << (prescale_idx * 2U)) +
+				(rtc_clk_rate / 2U),
+				rtc_clk_rate);
+		}
+		if (hw_timeout == 0)
+			hw_timeout = DEFAULT_HEARTBEAT;
+		hw_timeout = clamp_val(hw_timeout, 1U, ingenic_wdt->max_timeout);
+
+		if (prescale_idx != 5U || hw_timeout < 5U) {
+			hw_timeout = clamp_val((unsigned int)DEFAULT_HEARTBEAT,
+					       1U, ingenic_wdt->max_timeout);
+			ingenic_wdt_config_hw(drvdata, hw_timeout, true);
+		} else {
+			ingenic_wdt_ping(ingenic_wdt);
+		}
+
+		ingenic_wdt->timeout = hw_timeout;
+		drvdata->timeout = hw_timeout;
+		set_bit(WDOG_HW_RUNNING, &ingenic_wdt->status);
+		dev_info(&pdev->dev,
+			 "adopted boot-enabled hardware WDT (timeout=%us)\n",
+			 hw_timeout);
+	}
 
 	ret = watchdog_register_device(&drvdata->wdt);
 	if (ret < 0)

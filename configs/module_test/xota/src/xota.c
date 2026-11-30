@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <arpa/inet.h>
@@ -42,7 +43,7 @@
 #define XBOOT_MAX_BYTES             (8U * 1024U * 1024U)
 #define XBOOT_VALIDATE_PREFIX_BYTES (512U * 1024U)
 #define LOGO_PARTITION_BYTES    (2U * 1024U * 1024U)
-#define KERNEL_MAX_BYTES        (16ULL * 1024ULL * 1024ULL)
+#define KERNEL_MAX_BYTES        (8ULL * 1024ULL * 1024ULL - 256ULL)
 #define UIMAGE_MAGIC            0x27051956U
 #define EXT4_SUPER_MAGIC        0xEF53U
 #define EXT4_SUPER_OFFSET       1024U
@@ -160,22 +161,30 @@ static const char * const g_part_canonical[PART_COUNT] = {
     [PART_USERDATA]  = "userdata",
 };
 
-#ifdef XOTA_HOST_TEST
+#if !defined(__mips__) && !defined(XOTA_HOST_TEST)
+#define XOTA_HOST_TEST 1
+#endif
+
 static inline const char *xota_env_or(const char *env_key, const char *fallback)
 {
     const char *v = getenv(env_key);
     return (v && v[0] != '\0') ? v : fallback;
 }
-#define PROC_CMDLINE      xota_env_or("XOTA_PROC_CMDLINE",    "/proc/cmdline")
+
+/* Allow XOTA_PROC_MOUNTS override for live-mount guard testing on host */
 #define PROC_MOUNTS       xota_env_or("XOTA_PROC_MOUNTS",     "/proc/mounts")
+
+#ifdef XOTA_HOST_TEST
+#define PROC_CMDLINE      xota_env_or("XOTA_PROC_CMDLINE",    "/proc/cmdline")
 #define PROC_PARTITIONS   xota_env_or("XOTA_PROC_PARTITIONS", "/proc/partitions")
 #define SYS_CLASS_BLOCK   xota_env_or("XOTA_SYS_CLASS_BLOCK", "/sys/class/block")
+#define SYS_DEV_BLOCK     xota_env_or("XOTA_SYS_DEV_BLOCK",   "/sys/dev/block")
 #define RAW_MMC_DEVICE    xota_env_or("XOTA_RAW_MMC_DEVICE",  "/dev/mmcblk0")
 #else
 #define PROC_CMDLINE      "/proc/cmdline"
-#define PROC_MOUNTS       "/proc/mounts"
 #define PROC_PARTITIONS   "/proc/partitions"
 #define SYS_CLASS_BLOCK   "/sys/class/block"
+#define SYS_DEV_BLOCK     "/sys/dev/block"
 #define RAW_MMC_DEVICE    "/dev/mmcblk0"
 #endif
 
@@ -471,19 +480,24 @@ static int get_block_device_size(const char *dev_path, uint64_t *size_out)
     return 0;
 }
 
+static ssize_t read_eintr(int fd, void *buf, size_t len)
+{
+    ssize_t n;
+
+    do {
+        n = read(fd, buf, len);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 static int read_exact(int fd, void *buf, size_t len)
 {
     uint8_t *p = (uint8_t *)buf;
     size_t rem = len;
 
     while (rem > 0) {
-        ssize_t n = read(fd, p, rem);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        if (n == 0)
+        ssize_t n = read_eintr(fd, p, rem);
+        if (n <= 0)
             return -1;
         p += (size_t)n;
         rem -= (size_t)n;
@@ -543,44 +557,249 @@ static void fill_pattern_buffer(uint8_t *buf, size_t buf_len, const uint8_t fill
 
 /* --- Trap 4: Mandatory burned_ddr_id @ 0x4480..0x4483 Guard --- */
 
+static int paths_refer_to_same_target(const char *a, const char *b)
+{
+    struct stat sa, sb;
+    char ra[PATH_MAX], rb[PATH_MAX];
+
+    if (!a || !b || !a[0] || !b[0])
+        return 0;
+    if (strcmp(a, b) == 0)
+        return 1;
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
+        if (S_ISBLK(sa.st_mode) && S_ISBLK(sb.st_mode))
+            return (sa.st_rdev == sb.st_rdev) ? 1 : 0;
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
+            return 1;
+    }
+    if (realpath(a, ra) != NULL && realpath(b, rb) != NULL && strcmp(ra, rb) == 0)
+        return 1;
+    return 0;
+}
+
+static int is_mmc_boot_or_other_disk_name(const char *name)
+{
+    if (!name || !name[0])
+        return 0;
+    if (strncmp(name, "mmcblk0boot", 11) == 0 ||
+        strncmp(name, "mmcblk0rpmb", 11) == 0)
+        return 1;
+    if (strncmp(name, "mmcblk", 6) == 0 && name[6] != '0')
+        return 1;
+    return 0;
+}
+
+static int read_u64_file(const char *path, uint64_t *val_out)
+{
+    char buf[64];
+    FILE *fp = fopen(path, "r");
+
+    if (!fp)
+        return -1;
+    if (!fgets(buf, sizeof(buf), fp)) {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    *val_out = strtoull(buf, NULL, 10);
+    return 0;
+}
+
+static void inspect_mmc_block_sysfs(unsigned int maj, unsigned int min,
+                                    uint64_t *start_out, int *matched_out,
+                                    int *rejected_out)
+{
+    char sys_base[256], path[320], line[256];
+    char devname[64] = {0}, partname[64] = {0}, devtype[32] = {0};
+    FILE *fp;
+    uint64_t start_sec = 0, size_sec = 0;
+    int have_start = 0, have_size = 0, is_part = 0;
+
+    snprintf(sys_base, sizeof(sys_base), "%s/%u:%u", SYS_DEV_BLOCK, maj, min);
+
+    snprintf(path, sizeof(path), "%s/uevent", sys_base);
+    fp = fopen(path, "r");
+    if (fp) {
+        while (fgets(line, sizeof(line), fp)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+                line[--len] = '\0';
+            if (strncmp(line, "DEVNAME=", 8) == 0)
+                snprintf(devname, sizeof(devname), "%s", line + 8);
+            else if (strncmp(line, "PARTNAME=", 9) == 0)
+                snprintf(partname, sizeof(partname), "%s", line + 9);
+            else if (strncmp(line, "DEVTYPE=", 8) == 0)
+                snprintf(devtype, sizeof(devtype), "%s", line + 8);
+        }
+        fclose(fp);
+    }
+
+    if (is_mmc_boot_or_other_disk_name(devname)) {
+        *rejected_out = 1;
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s/partition", sys_base);
+    if (access(path, F_OK) == 0 || strcmp(devtype, "partition") == 0)
+        is_part = 1;
+
+    snprintf(path, sizeof(path), "%s/start", sys_base);
+    if (read_u64_file(path, &start_sec) == 0)
+        have_start = 1;
+    snprintf(path, sizeof(path), "%s/size", sys_base);
+    if (read_u64_file(path, &size_sec) == 0)
+        have_size = 1;
+
+    if (min == 0 && !is_part) {
+        *start_out = 0;
+        *matched_out = 1;
+        return;
+    }
+
+    if (have_start) {
+        uint64_t sb = start_sec * 512ULL;
+        uint64_t sz_b = have_size ? (size_sec * 512ULL) : 0;
+        if (sb <= X2000_DDR_ID_OFFSET &&
+            (sz_b == 0 || sb + sz_b >= X2000_DDR_ID_OFFSET + X2000_DDR_ID_LEN)) {
+            *start_out = sb;
+            *matched_out = 1;
+        } else {
+            *rejected_out = 1;
+        }
+        return;
+    }
+
+    /* Fallback when /sys/dev/block/%u:%u/start is absent */
+    if (min == 1) {
+        if (strcmp(ENV_DEVICE, "/dev/mmcblk0p1") == 0 &&
+            strcmp(XBOOT_DEVICE, "/dev/mmcblk0") == 0) {
+            *rejected_out = 1;
+        } else {
+            *start_out = (g_parts[PART_XBOOT].start_bytes > 0)
+                         ? g_parts[PART_XBOOT].start_bytes : X2000_XBOOT_GPT_START;
+            *matched_out = 1;
+        }
+    } else if (match_partname_to_id(partname) == PART_XBOOT) {
+        *start_out = (g_parts[PART_XBOOT].start_bytes > 0)
+                     ? g_parts[PART_XBOOT].start_bytes : X2000_XBOOT_GPT_START;
+        *matched_out = 1;
+    }
+}
+
+static int match_xboot_path_single(const char *p, uint64_t *start_out, int *rejected_out)
+{
+    const char *base;
+
+    if (!p || !p[0])
+        return 0;
+    base = strrchr(p, '/');
+    base = base ? (base + 1) : p;
+
+    if (is_mmc_boot_or_other_disk_name(base)) {
+        *rejected_out = 1;
+        return 0;
+    }
+    if (strcmp(p, RAW_MMC_DEVICE) == 0 || strcmp(p, "/dev/mmcblk0") == 0 ||
+        strcmp(base, "mmcblk0") == 0 || strcmp(base, "179:0") == 0) {
+        *start_out = 0;
+        return 1;
+    }
+    if (strcmp(p, XBOOT_DEVICE) == 0) {
+        *start_out = g_parts[PART_XBOOT].start_bytes;
+        return 1;
+    }
+    if (strcmp(base, "179:1") == 0) {
+        if (strcmp(ENV_DEVICE, "/dev/mmcblk0p1") == 0 &&
+            strcmp(XBOOT_DEVICE, "/dev/mmcblk0") == 0) {
+            *rejected_out = 1;
+            return 0;
+        }
+        *start_out = (g_parts[PART_XBOOT].start_bytes > 0)
+                     ? g_parts[PART_XBOOT].start_bytes : X2000_XBOOT_GPT_START;
+        return 1;
+    }
+    if (strncmp(base, "mmcblk0p", 8) == 0 && isdigit((unsigned char)base[8])) {
+        char *endp = NULL;
+        long pnum = strtol(base + 8, &endp, 10);
+        if (endp && *endp == '\0') {
+            uint64_t sb = read_block_start_bytes(SYS_CLASS_BLOCK, base);
+            if (sb > 0) {
+                if (sb <= X2000_DDR_ID_OFFSET) {
+                    *start_out = sb;
+                    return 1;
+                }
+                *rejected_out = 1;
+                return 0;
+            }
+            if (pnum == 1) {
+                if (strcmp(ENV_DEVICE, "/dev/mmcblk0p1") == 0 &&
+                    strcmp(XBOOT_DEVICE, "/dev/mmcblk0") == 0) {
+                    *rejected_out = 1;
+                    return 0;
+                }
+                *start_out = (g_parts[PART_XBOOT].start_bytes > 0)
+                             ? g_parts[PART_XBOOT].start_bytes : X2000_XBOOT_GPT_START;
+                return 1;
+            }
+        }
+    }
+    if (match_partname_to_id(base) == PART_XBOOT) {
+        *start_out = g_parts[PART_XBOOT].is_raw_disk
+                     ? 0
+                     : ((g_parts[PART_XBOOT].start_bytes > 0)
+                        ? g_parts[PART_XBOOT].start_bytes : X2000_XBOOT_GPT_START);
+        return 1;
+    }
+    return 0;
+}
+
 static int is_xboot_target_name_or_dev(const char *part_name, const char *dst_dev,
                                        uint64_t *rel_off_out)
 {
     uint64_t start_bytes = 0;
     int matched = 0;
+    int rejected = 0;
 
-    if (part_name && (match_partname_to_id(part_name) == PART_XBOOT)) {
-        matched = 1;
-        if (!dst_dev || strcmp(dst_dev, XBOOT_DEVICE) == 0)
-            start_bytes = g_parts[PART_XBOOT].start_bytes;
-    }
-
-    if (dst_dev) {
-        const char *base = strrchr(dst_dev, '/');
-        base = base ? (base + 1) : dst_dev;
-
-        if (strcmp(dst_dev, RAW_MMC_DEVICE) == 0 ||
-            strcmp(dst_dev, "/dev/mmcblk0") == 0 || strcmp(base, "mmcblk0") == 0) {
+    if (dst_dev && dst_dev[0]) {
+        if (paths_refer_to_same_target(dst_dev, RAW_MMC_DEVICE)) {
             matched = 1;
             start_bytes = 0;
-        } else if (strcmp(dst_dev, XBOOT_DEVICE) == 0) {
+        } else if (paths_refer_to_same_target(dst_dev, XBOOT_DEVICE)) {
             matched = 1;
             start_bytes = g_parts[PART_XBOOT].start_bytes;
-        } else if (strncmp(base, "mmcblk0p", 8) == 0) {
-            uint64_t sb = read_block_start_bytes(SYS_CLASS_BLOCK, base);
-            if (sb > 0 && sb <= X2000_XBOOT_GPT_START) {
-                matched = 1;
-                start_bytes = sb;
-            } else if (sb == 0 && strcmp(base, "mmcblk0p1") == 0 &&
-                       strcmp(XBOOT_DEVICE, "/dev/mmcblk0p1") == 0) {
-                /* Fallback when sysfs start is unavailable on p1 xboot layout */
-                matched = 1;
-                start_bytes = X2000_XBOOT_GPT_START;
+        } else {
+            struct stat st;
+            char resolved[PATH_MAX];
+            int have_real = (realpath(dst_dev, resolved) != NULL);
+            const char *raw_base = strrchr(dst_dev, '/');
+            raw_base = raw_base ? (raw_base + 1) : dst_dev;
+            const char *real_base = have_real ? strrchr(resolved, '/') : NULL;
+            real_base = real_base ? (real_base + 1) : (have_real ? resolved : NULL);
+
+            if (is_mmc_boot_or_other_disk_name(raw_base) ||
+                (real_base && is_mmc_boot_or_other_disk_name(real_base))) {
+                rejected = 1;
+            } else if (stat(dst_dev, &st) == 0 && S_ISBLK(st.st_mode) &&
+                       major(st.st_rdev) == 179U) {
+                inspect_mmc_block_sysfs(major(st.st_rdev), minor(st.st_rdev),
+                                        &start_bytes, &matched, &rejected);
             }
+
+            if (!matched && !rejected && have_real)
+                matched = match_xboot_path_single(resolved, &start_bytes, &rejected);
+            if (!matched && !rejected)
+                matched = match_xboot_path_single(dst_dev, &start_bytes, &rejected);
         }
     }
 
-    if (!matched || start_bytes > X2000_DDR_ID_OFFSET)
+    if (!matched && !rejected && part_name &&
+        match_partname_to_id(part_name) == PART_XBOOT) {
+        matched = 1;
+        if (!dst_dev || paths_refer_to_same_target(dst_dev, XBOOT_DEVICE))
+            start_bytes = g_parts[PART_XBOOT].start_bytes;
+    }
+
+    if (rejected || !matched || start_bytes > X2000_DDR_ID_OFFSET)
         return 0;
 
     if (rel_off_out)
@@ -645,6 +864,15 @@ static int ddr_id_guard_prepare(int dst_fd, const char *dst_dev,
                     (unsigned long long)g->rel_offset, dst_dev, ddr_id);
             g->captured = 0;
             g->captured_mask = 0;
+            return 0;
+        }
+        if (ddr_id == 0x00000000U) {
+            fprintf(stderr,
+                    "Warning: [Trap 4] Existing burned_ddr_id @ 0x%llx on %s is 0x00000000 "
+                    "(single-DDR / non-Cloner board); preserving 0x00000000 across flash\n",
+                    (unsigned long long)g->rel_offset, dst_dev);
+            memset(g->saved, 0, X2000_DDR_ID_LEN);
+            g->captured = 1;
             return 0;
         }
         fprintf(stderr,
@@ -1229,6 +1457,19 @@ static int validate_sparse_image_file(const char *path, int fd, const struct sta
                     free(buf);
                     return -1;
                 }
+                uint32_t chunk_crc = (uint32_t)crc_bytes[0] |
+                                     ((uint32_t)crc_bytes[1] << 8) |
+                                     ((uint32_t)crc_bytes[2] << 16) |
+                                     ((uint32_t)crc_bytes[3] << 24);
+                uint32_t calc_crc = ~written_crc;
+                if (chunk_crc != calc_crc) {
+                    fprintf(stderr,
+                            "Error: %s sparse CHUNK_TYPE_CRC32 mismatch at chunk %u "
+                            "(expected 0x%08x, got 0x%08x)\n",
+                            path, chunk_idx, chunk_crc, calc_crc);
+                    free(buf);
+                    return -1;
+                }
                 break;
             }
             default:
@@ -1246,6 +1487,12 @@ static int validate_sparse_image_file(const char *path, int fd, const struct sta
     if (out_blks_accum != (uint64_t)hdr.total_blks) {
         fprintf(stderr, "Error: %s sparse block count mismatch (chunks sum=%llu, total_blks=%u)\n",
                 path, (unsigned long long)out_blks_accum, hdr.total_blks);
+        return -1;
+    }
+    if (hdr.image_checksum != 0U && hdr.image_checksum != ~written_crc) {
+        fprintf(stderr,
+                "Error: %s sparse header image_checksum mismatch (expected 0x%08x, got 0x%08x)\n",
+                path, hdr.image_checksum, ~written_crc);
         return -1;
     }
     if (require_ext4 && !saw_superblock) {
@@ -1319,8 +1566,11 @@ static int extract_logical_prefix(int fd, const fs_image_info_t *info,
     uint64_t file_pos = (uint64_t)hdr.file_hdr_sz;
     uint64_t out_pos = 0;
     uint64_t out_blks_accum = 0;
+    int full_extract = ((uint64_t)want == total_out);
 
-    for (uint32_t chunk_idx = 0; chunk_idx < hdr.total_chunks && out_pos < (uint64_t)want; chunk_idx++) {
+    for (uint32_t chunk_idx = 0;
+         chunk_idx < hdr.total_chunks && (out_pos < (uint64_t)want || full_extract);
+         chunk_idx++) {
         sparse_chunk_header_t ch;
 
         if ((uint64_t)hdr.chunk_hdr_sz > info->file_bytes ||
@@ -1387,7 +1637,17 @@ static int extract_logical_prefix(int fd, const fs_image_info_t *info,
                 break;
             }
             case CHUNK_TYPE_CRC32: {
+                uint8_t crc_bytes[4];
                 if ((uint64_t)ch.total_sz != (uint64_t)hdr.chunk_hdr_sz + 4ULL || ch.chunk_sz != 0U)
+                    return -1;
+                if (pread_exact(fd, crc_bytes, sizeof(crc_bytes), (off_t)payload_pos) != 0)
+                    return -1;
+                uint32_t chunk_crc = (uint32_t)crc_bytes[0] |
+                                     ((uint32_t)crc_bytes[1] << 8) |
+                                     ((uint32_t)crc_bytes[2] << 16) |
+                                     ((uint32_t)crc_bytes[3] << 24);
+                uint32_t calc_crc = xota_crc32_ieee(out_buf, (size_t)out_pos);
+                if (chunk_crc != calc_crc)
                     return -1;
                 break;
             }
@@ -1400,6 +1660,10 @@ static int extract_logical_prefix(int fd, const fs_image_info_t *info,
 
     if (out_pos < (uint64_t)want)
         return -1;
+    if (full_extract && hdr.image_checksum != 0U &&
+        xota_crc32_ieee(out_buf, (size_t)out_pos) != hdr.image_checksum) {
+        return -1;
+    }
 
     *filled_len = (size_t)out_pos;
     return 0;
@@ -1503,7 +1767,10 @@ static const char *select_xboot_target_dev(const char *img_path)
 static uint64_t xboot_write_limit_bytes(const char *target_dev)
 {
     uint64_t limit = XBOOT_MAX_BYTES;
-    if (strcmp(target_dev, RAW_MMC_DEVICE) == 0 || strcmp(target_dev, "/dev/mmcblk0") == 0) {
+    uint64_t rel_off = 0;
+
+    if (target_dev && is_xboot_target_name_or_dev(NULL, target_dev, &rel_off) &&
+        rel_off >= X2000_DDR_ID_OFFSET) {
         /* Cap raw /dev/mmcblk0 xboot writes below the first non-xboot partition (env @ 8 MiB) */
         uint64_t env_start = g_parts[PART_ENV].start_bytes;
         if (env_start > XBOOT_RAW_MIN_BYTES && env_start < limit)
@@ -1519,6 +1786,7 @@ static uint64_t xboot_write_limit_bytes(const char *target_dev)
 static int target_dev_has_live_gpt(const char *target_dev)
 {
     uint8_t disk_hdr[1024];
+    uint64_t rel_off = 0;
     int dfd;
 
     if (!target_dev || !target_dev[0])
@@ -1531,8 +1799,8 @@ static int target_dev_has_live_gpt(const char *target_dev)
         if (ok)
             return 1;
     }
-    if ((strcmp(target_dev, RAW_MMC_DEVICE) == 0 || strcmp(target_dev, "/dev/mmcblk0") == 0) &&
-        g_first_gpt_part_bytes > 0) {
+    if (is_xboot_target_name_or_dev(NULL, target_dev, &rel_off) &&
+        rel_off >= X2000_DDR_ID_OFFSET && g_first_gpt_part_bytes > 0) {
         return 1;
     }
     return 0;
@@ -1836,7 +2104,7 @@ static int validate_uimage_file(const char *path, const char *target_dev, uint32
     uint64_t data_rem = data_size;
     ssize_t n;
 
-    while ((n = read(fd, buf, IO_CHUNK_SIZE)) > 0) {
+    while ((n = read_eintr(fd, buf, IO_CHUNK_SIZE)) > 0) {
         file_crc = xota_crc32_update(file_crc, buf, (size_t)n);
         if (data_rem > 0) {
             size_t d_chunk = ((uint64_t)n > data_rem) ? (size_t)data_rem : (size_t)n;
@@ -1941,7 +2209,7 @@ static int validate_fs_or_raw_image_file(const char *path, const char *target_de
     }
     uint32_t crc = 0xFFFFFFFFU;
     ssize_t n;
-    while ((n = read(fd, buf, IO_CHUNK_SIZE)) > 0)
+    while ((n = read_eintr(fd, buf, IO_CHUNK_SIZE)) > 0)
         crc = xota_crc32_update(crc, buf, (size_t)n);
 
     free(buf);
@@ -1966,7 +2234,79 @@ static int validate_fs_image_file(const char *path, const char *target_dev, fs_i
     return validate_fs_or_raw_image_file(path, target_dev, 0, 1, info);
 }
 
-/* --- Verified Flashing (Raw & Sparse, with Trap 4 Guard) --- */
+/* --- Verified Flashing (Raw & Sparse, with Live-Mount & Trap 4 Guards) --- */
+
+static int check_target_not_live_mounted(const char *dst_dev)
+{
+    const char *mounts_path = PROC_MOUNTS;
+    FILE *fp;
+    struct stat dst_st;
+    char dst_real[PATH_MAX];
+    int have_dst_stat, have_dst_real;
+    char line[1024];
+
+    if (!dst_dev || !dst_dev[0])
+        return 0;
+
+    fp = fopen(mounts_path, "r");
+    if (!fp)
+        return 0;
+
+    have_dst_stat = (stat(dst_dev, &dst_st) == 0);
+    have_dst_real = (realpath(dst_dev, dst_real) != NULL);
+
+    while (fgets(line, sizeof(line), fp)) {
+        char fs_spec[512] = {0}, mnt_pt[512] = {0};
+        char spec_real[PATH_MAX];
+        struct stat spec_st;
+        int matched = 0;
+
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+            continue;
+        if (sscanf(line, "%511s %511s", fs_spec, mnt_pt) != 2)
+            continue;
+
+        if (strcmp(fs_spec, dst_dev) == 0) {
+            matched = 1;
+        } else if (have_dst_real && strcmp(fs_spec, dst_real) == 0) {
+            matched = 1;
+        } else if (fs_spec[0] == '/') {
+            if (realpath(fs_spec, spec_real) != NULL) {
+                if (strcmp(spec_real, dst_dev) == 0 ||
+                    (have_dst_real && strcmp(spec_real, dst_real) == 0)) {
+                    matched = 1;
+                }
+            }
+            if (!matched && have_dst_stat && stat(fs_spec, &spec_st) == 0) {
+                if (S_ISBLK(dst_st.st_mode) && S_ISBLK(spec_st.st_mode) &&
+                    dst_st.st_rdev == spec_st.st_rdev) {
+                    matched = 1;
+                } else if (S_ISREG(dst_st.st_mode) && S_ISREG(spec_st.st_mode) &&
+                           dst_st.st_dev == spec_st.st_dev &&
+                           dst_st.st_ino == spec_st.st_ino) {
+                    matched = 1;
+                }
+            }
+            if (!matched && have_dst_stat && S_ISBLK(dst_st.st_mode) &&
+                strcmp(fs_spec, "/dev/root") == 0 && strcmp(mnt_pt, "/") == 0) {
+                struct stat root_st;
+                if (stat("/", &root_st) == 0 && root_st.st_dev == dst_st.st_rdev)
+                    matched = 1;
+            }
+        }
+
+        if (matched) {
+            fclose(fp);
+            fprintf(stderr,
+                    "Error: Refusing to flash %s: target partition is currently mounted at %s (per %s)\n",
+                    dst_dev, mnt_pt, mounts_path);
+            return -1;
+        }
+    }
+
+    fclose(fp);
+    return 0;
+}
 
 static int verify_device_crc(const char *dev_path, off_t total_bytes, uint32_t expected_crc)
 {
@@ -1986,7 +2326,7 @@ static int verify_device_crc(const char *dev_path, off_t total_bytes, uint32_t e
     off_t remaining = total_bytes;
     while (remaining > 0) {
         size_t to_read = (remaining > (off_t)IO_CHUNK_SIZE) ? IO_CHUNK_SIZE : (size_t)remaining;
-        ssize_t n = read(fd, buf, to_read);
+        ssize_t n = read_eintr(fd, buf, to_read);
         if (n <= 0) {
             free(buf);
             close(fd);
@@ -2072,6 +2412,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
     }
 
     uint64_t out_offset = 0;
+    uint32_t raw_crc = 0xFFFFFFFFU;
     uint32_t written_crc = 0xFFFFFFFFU;
     uint32_t chunk_idx;
 
@@ -2095,6 +2436,13 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
         switch (ch.chunk_type) {
             case CHUNK_TYPE_RAW: {
                 uint64_t rem = (uint64_t)ch.chunk_sz * (uint64_t)hdr.blk_sz;
+                if ((uint64_t)ch.total_sz != (uint64_t)hdr.chunk_hdr_sz + rem ||
+                    out_offset + rem > info->total_out_bytes) {
+                    free(buf);
+                    close(src_fd);
+                    close(dst_fd);
+                    return -1;
+                }
                 if (superblock_last && out_offset == 0 && rem >= sizeof(first_4k)) {
                     if (read_exact(src_fd, first_4k, sizeof(first_4k)) != 0) {
                         free(buf);
@@ -2102,6 +2450,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                         close(dst_fd);
                         return -1;
                     }
+                    raw_crc = xota_crc32_update(raw_crc, first_4k, sizeof(first_4k));
                     ddr_id_guard_splice(guard, first_4k, 0, sizeof(first_4k));
                     written_crc = xota_crc32_update(written_crc, first_4k, sizeof(first_4k));
                     have_first_4k = 1;
@@ -2116,6 +2465,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                         close(dst_fd);
                         return -1;
                     }
+                    raw_crc = xota_crc32_update(raw_crc, buf, step);
                     ddr_id_guard_splice(guard, buf, out_offset, step);
                     if (pwrite_exact(dst_fd, buf, step, (off_t)out_offset) != 0) {
                         fprintf(stderr, "Error: Sparse write failure on %s at offset %llu\n",
@@ -2133,16 +2483,19 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
             }
             case CHUNK_TYPE_FILL: {
                 uint8_t fill_bytes[4];
-                if (read_exact(src_fd, fill_bytes, sizeof(fill_bytes)) != 0) {
+                uint64_t rem = (uint64_t)ch.chunk_sz * (uint64_t)hdr.blk_sz;
+                if ((uint64_t)ch.total_sz != (uint64_t)hdr.chunk_hdr_sz + 4ULL ||
+                    out_offset + rem > info->total_out_bytes ||
+                    read_exact(src_fd, fill_bytes, sizeof(fill_bytes)) != 0) {
                     free(buf);
                     close(src_fd);
                     close(dst_fd);
                     return -1;
                 }
                 fill_pattern_buffer(buf, IO_CHUNK_SIZE, fill_bytes);
-                uint64_t rem = (uint64_t)ch.chunk_sz * (uint64_t)hdr.blk_sz;
                 if (superblock_last && out_offset == 0 && rem >= sizeof(first_4k)) {
                     memcpy(first_4k, buf, sizeof(first_4k));
+                    raw_crc = xota_crc32_update(raw_crc, first_4k, sizeof(first_4k));
                     ddr_id_guard_splice(guard, first_4k, 0, sizeof(first_4k));
                     written_crc = xota_crc32_update(written_crc, first_4k, sizeof(first_4k));
                     have_first_4k = 1;
@@ -2151,6 +2504,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                 }
                 while (rem > 0) {
                     size_t step = (rem > IO_CHUNK_SIZE) ? IO_CHUNK_SIZE : (size_t)rem;
+                    raw_crc = xota_crc32_update(raw_crc, buf, step);
                     int overlapped = ddr_id_guard_overlaps(guard, out_offset, step);
                     if (overlapped)
                         ddr_id_guard_splice(guard, buf, out_offset, step);
@@ -2173,8 +2527,16 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
             case CHUNK_TYPE_DONT_CARE: {
                 uint64_t cur_off = out_offset;
                 uint64_t span_bytes = (uint64_t)ch.chunk_sz * (uint64_t)hdr.blk_sz;
+                if ((uint64_t)ch.total_sz != (uint64_t)hdr.chunk_hdr_sz ||
+                    cur_off + span_bytes > info->total_out_bytes) {
+                    free(buf);
+                    close(src_fd);
+                    close(dst_fd);
+                    return -1;
+                }
                 if (superblock_last && cur_off == 0 && span_bytes >= sizeof(first_4k)) {
                     memset(first_4k, 0, sizeof(first_4k));
+                    raw_crc = xota_crc32_update(raw_crc, first_4k, sizeof(first_4k));
                     ddr_id_guard_splice(guard, first_4k, 0, sizeof(first_4k));
                     written_crc = xota_crc32_update(written_crc, first_4k, sizeof(first_4k));
                     have_first_4k = 1;
@@ -2194,6 +2556,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                         uint64_t rem = span_bytes;
                         while (rem > 0) {
                             size_t step = (rem > IO_CHUNK_SIZE) ? IO_CHUNK_SIZE : (size_t)rem;
+                            raw_crc = xota_crc32_update(raw_crc, buf, step);
                             written_crc = xota_crc32_update(written_crc, buf, step);
                             rem -= step;
                         }
@@ -2204,6 +2567,7 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                         uint64_t write_off = cur_off;
                         while (rem > 0) {
                             size_t step = (rem > IO_CHUNK_SIZE) ? IO_CHUNK_SIZE : (size_t)rem;
+                            raw_crc = xota_crc32_update(raw_crc, buf, step);
                             int ov = ddr_id_guard_overlaps(guard, write_off, step);
                             if (ov)
                                 ddr_id_guard_splice(guard, buf, write_off, step);
@@ -2228,7 +2592,24 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
             }
             case CHUNK_TYPE_CRC32: {
                 uint8_t crc_bytes[4];
-                if (read_exact(src_fd, crc_bytes, sizeof(crc_bytes)) != 0) {
+                if ((uint64_t)ch.total_sz != (uint64_t)hdr.chunk_hdr_sz + 4ULL ||
+                    ch.chunk_sz != 0U ||
+                    read_exact(src_fd, crc_bytes, sizeof(crc_bytes)) != 0) {
+                    free(buf);
+                    close(src_fd);
+                    close(dst_fd);
+                    return -1;
+                }
+                uint32_t chunk_crc = (uint32_t)crc_bytes[0] |
+                                     ((uint32_t)crc_bytes[1] << 8) |
+                                     ((uint32_t)crc_bytes[2] << 16) |
+                                     ((uint32_t)crc_bytes[3] << 24);
+                uint32_t calc_raw_crc = ~raw_crc;
+                if (chunk_crc != calc_raw_crc) {
+                    fprintf(stderr,
+                            "Error: %s sparse CHUNK_TYPE_CRC32 mismatch during flash at chunk %u "
+                            "(expected 0x%08x, got 0x%08x)\n",
+                            src_path, chunk_idx, chunk_crc, calc_raw_crc);
                     free(buf);
                     close(src_fd);
                     close(dst_fd);
@@ -2242,6 +2623,27 @@ static int flash_sparse_partition_verified(const char *dst_dev, const char *src_
                 close(dst_fd);
                 return -1;
         }
+    }
+
+    if (hdr.image_checksum != 0U && hdr.image_checksum != ~raw_crc) {
+        fprintf(stderr,
+                "Error: %s sparse header image_checksum mismatch during flash "
+                "(expected 0x%08x, got 0x%08x)\n",
+                src_path, hdr.image_checksum, ~raw_crc);
+        free(buf);
+        close(src_fd);
+        close(dst_fd);
+        return -1;
+    }
+    if (~raw_crc != info->expected_crc) {
+        fprintf(stderr,
+                "Error: %s sparse unpacked CRC32 changed during flash "
+                "(expected 0x%08x, got 0x%08x)\n",
+                src_path, info->expected_crc, ~raw_crc);
+        free(buf);
+        close(src_fd);
+        close(dst_fd);
+        return -1;
     }
 
     if ((superblock_last && !have_first_4k) || out_offset != info->total_out_bytes || fsync(dst_fd) != 0) {
@@ -2344,7 +2746,7 @@ static int flash_partition_verified(const char *dst_dev, const char *src_path,
     }
 
     ssize_t n;
-    while ((n = read(src_fd, buf, IO_CHUNK_SIZE)) > 0) {
+    while ((n = read_eintr(src_fd, buf, IO_CHUNK_SIZE)) > 0) {
         ddr_id_guard_splice(guard, buf, (uint64_t)offset, (size_t)n);
         if (pwrite_exact(dst_fd, buf, (size_t)n, offset) != 0) {
             fprintf(stderr, "Error: Write failure on %s at offset %lld\n", dst_dev, (long long)offset);
@@ -2387,6 +2789,8 @@ static int flash_partition_verified(const char *dst_dev, const char *src_path,
 static int flash_fs_image_verified(const char *domain_label, const char *dst_dev,
                                    const char *src_path, const fs_image_info_t *info)
 {
+    if (check_target_not_live_mounted(dst_dev) != 0)
+        return -1;
     if (info->is_sparse) {
         printf("Flashing %s sparse image (.simg) to %s (%llu B -> %llu B unpacked, %u chunks, superblock-last)...\n",
                domain_label, dst_dev,
@@ -2406,6 +2810,9 @@ static int flash_xboot_verified(const char *dst_dev, const char *src_path,
                                 const fs_image_info_t *info, int force_init_ddr_id)
 {
     ddr_id_guard_t guard;
+
+    if (check_target_not_live_mounted(dst_dev) != 0)
+        return -1;
 
     ddr_id_guard_init(&guard, "xboot", dst_dev, force_init_ddr_id);
     if (info->is_sparse) {
@@ -2434,7 +2841,18 @@ static int flash_generic_target(const char *target_arg, const char *img_path,
     if (pid >= 0 && pid < PART_COUNT) {
         dst_dev = part_dev((part_id_t)pid);
         part_name = g_part_canonical[pid];
+    } else if (dst_dev && dst_dev[0]) {
+        for (int i = 0; i < PART_COUNT; i++) {
+            if (paths_refer_to_same_target(dst_dev, g_parts[i].dev_path)) {
+                pid = i;
+                part_name = g_part_canonical[i];
+                break;
+            }
+        }
     }
+
+    if (check_target_not_live_mounted(dst_dev) != 0)
+        return -1;
 
     ddr_id_guard_init(&guard, part_name ? part_name : target_arg, dst_dev, force_init_ddr_id);
     if (guard.active) {
@@ -2468,6 +2886,8 @@ static int flash_generic_target(const char *target_arg, const char *img_path,
 static int flash_logo_partition(const char *jpeg_path)
 {
     struct stat st;
+    if (check_target_not_live_mounted(LOGO_DEVICE) != 0)
+        return -1;
     if (stat(jpeg_path, &st) != 0 || st.st_size < 128 || st.st_size > (off_t)LOGO_PARTITION_BYTES) {
         fprintf(stderr, "Error: Logo file %s invalid size (must be between 128 and %u bytes)\n",
                 jpeg_path, LOGO_PARTITION_BYTES);
@@ -2478,18 +2898,18 @@ static int flash_logo_partition(const char *jpeg_path)
     if (!img)
         return -1;
 
-    FILE *fp = fopen(jpeg_path, "rb");
-    if (!fp) {
-        perror("fopen logo");
+    int lfd = open(jpeg_path, O_RDONLY);
+    if (lfd < 0) {
+        perror("open logo");
         free(img);
         return -1;
     }
-    if (fread(img, 1, (size_t)st.st_size, fp) != (size_t)st.st_size) {
-        fclose(fp);
+    if (read_exact(lfd, img, (size_t)st.st_size) != 0) {
+        close(lfd);
         free(img);
         return -1;
     }
-    fclose(fp);
+    close(lfd);
 
     if (img[0] != 0xFF || img[1] != 0xD8) {
         fprintf(stderr, "Error: %s is not a valid JPEG (missing SOI 0xFFD8)\n", jpeg_path);
@@ -2652,17 +3072,19 @@ static int switch_subslot(subslot_meta_t *sub, char dst_slot, const char *domain
     if (dst_slot == 'A') {
         if (force)
             sub->bootable_a = 1;
+        sub->successful_a = 0;
         sub->active_a = 1;
         sub->active_b = 0;
         sub->boot_attempts_a = 0;
     } else {
         if (force)
             sub->bootable_b = 1;
+        sub->successful_b = 0;
         sub->active_b = 1;
         sub->active_a = 0;
         sub->boot_attempts_b = 0;
     }
-    printf("Switched %s active slot to %c\n", domain_name, dst_slot);
+    printf("Switched %s active slot to %c (successful=0, attempts=0)\n", domain_name, dst_slot);
     return 0;
 }
 
@@ -2748,7 +3170,7 @@ static void print_usage(const char *prog)
     printf("  --force                       Force --switch even if target slot bootable=0\n");
     printf("  --force-init-ddr-id           Allow flashing fresh host file when pread(0x4480) fails\n");
 #ifdef XOTA_HOST_TEST
-    printf("  --host-selftest               Run built-in host unit tests (sparse xboot & Trap 4)\n");
+    printf("  --self-test, --host-selftest  Run built-in host unit tests (sparse xboot & Trap 4)\n");
 #endif
     printf("  --help, -h                    Show this help message\n");
 }
@@ -2795,8 +3217,9 @@ static int host_create_disk_file(const char *path, size_t sz, uint8_t fill_byte,
     return rc;
 }
 
-static int host_write_simg(const char *path, uint32_t blk_sz,
-                           const host_simg_chunk_t *chunks, uint32_t nchunks)
+static int host_write_simg_ex(const char *path, uint32_t blk_sz,
+                              const host_simg_chunk_t *chunks, uint32_t nchunks,
+                              uint32_t image_checksum)
 {
     uint32_t total_blks = 0;
     for (uint32_t i = 0; i < nchunks; i++) {
@@ -2806,14 +3229,15 @@ static int host_write_simg(const char *path, uint32_t blk_sz,
 
     sparse_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.magic         = SPARSE_HEADER_MAGIC;
-    hdr.major_version = SPARSE_MAJOR_VERSION;
-    hdr.minor_version = 0;
-    hdr.file_hdr_sz   = (uint16_t)sizeof(sparse_header_t);
-    hdr.chunk_hdr_sz  = (uint16_t)sizeof(sparse_chunk_header_t);
-    hdr.blk_sz        = blk_sz;
-    hdr.total_blks    = total_blks;
-    hdr.total_chunks  = nchunks;
+    hdr.magic          = SPARSE_HEADER_MAGIC;
+    hdr.major_version  = SPARSE_MAJOR_VERSION;
+    hdr.minor_version  = 0;
+    hdr.file_hdr_sz    = (uint16_t)sizeof(sparse_header_t);
+    hdr.chunk_hdr_sz   = (uint16_t)sizeof(sparse_chunk_header_t);
+    hdr.blk_sz         = blk_sz;
+    hdr.total_blks     = total_blks;
+    hdr.total_chunks   = nchunks;
+    hdr.image_checksum = image_checksum;
 
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
@@ -2862,6 +3286,12 @@ static int host_write_simg(const char *path, uint32_t blk_sz,
     return 0;
 }
 
+static int host_write_simg(const char *path, uint32_t blk_sz,
+                           const host_simg_chunk_t *chunks, uint32_t nchunks)
+{
+    return host_write_simg_ex(path, blk_sz, chunks, nchunks, 0);
+}
+
 static int run_xota_host_selftest(void)
 {
     char tmpdir[] = "/tmp/xota_selftest_XXXXXX";
@@ -2899,19 +3329,34 @@ static int run_xota_host_selftest(void)
     g_parts_resolved = 0;
     resolve_gpt_partitions();
 
-    /* --- Test 1: extract_logical_prefix on mixed CRC32/RAW/FILL/DONT_CARE/RAW + raw --- */
+    /* --- Test 1: extract_logical_prefix & validate_sparse on mixed CRC32/RAW/FILL/DONT_CARE/RAW --- */
     {
-        uint8_t blk0[4096], blk3[4096];
+        uint8_t blk0[4096], blk3[4096], exp_all[16384];
+        const uint8_t fill_pat[4] = { 0xEF, 0xBE, 0xAD, 0xDE };
         for (size_t i = 0; i < sizeof(blk0); i++) blk0[i] = (uint8_t)(i & 0xFFU);
         for (size_t i = 0; i < sizeof(blk3); i++) blk3[i] = (uint8_t)(0xA0U + (i & 0x3FU));
-        host_simg_chunk_t chunks[5] = {
-            { CHUNK_TYPE_CRC32,     0, NULL, { 0x11, 0x22, 0x33, 0x44 } },
+
+        memcpy(exp_all, blk0, 4096);
+        fill_pattern_buffer(exp_all + 4096, 4096, fill_pat);
+        memset(exp_all + 8192, 0, 4096);
+        memcpy(exp_all + 12288, blk3, 4096);
+
+        uint32_t crc_blk0 = xota_crc32_ieee(exp_all, 4096);
+        uint32_t crc_all  = xota_crc32_ieee(exp_all, sizeof(exp_all));
+
+        host_simg_chunk_t chunks[7] = {
+            { CHUNK_TYPE_CRC32,     0, NULL, { 0x00, 0x00, 0x00, 0x00 } },
             { CHUNK_TYPE_RAW,       1, blk0, { 0, 0, 0, 0 } },
+            { CHUNK_TYPE_CRC32,     0, NULL, { (uint8_t)crc_blk0, (uint8_t)(crc_blk0 >> 8),
+                                               (uint8_t)(crc_blk0 >> 16), (uint8_t)(crc_blk0 >> 24) } },
             { CHUNK_TYPE_FILL,      1, NULL, { 0xEF, 0xBE, 0xAD, 0xDE } },
             { CHUNK_TYPE_DONT_CARE, 1, NULL, { 0, 0, 0, 0 } },
             { CHUNK_TYPE_RAW,       1, blk3, { 0, 0, 0, 0 } },
+            { CHUNK_TYPE_CRC32,     0, NULL, { (uint8_t)crc_all, (uint8_t)(crc_all >> 8),
+                                               (uint8_t)(crc_all >> 16), (uint8_t)(crc_all >> 24) } },
         };
-        if (host_write_simg(simg_mixed, 4096, chunks, 5) != 0 ||
+        if (host_create_disk_file(raw_disk, disk_sz, 0x00U, 0x4480, ddr_raw) != 0 ||
+            host_write_simg_ex(simg_mixed, 4096, chunks, 7, crc_all) != 0 ||
             host_write_file_bytes(raw_prefix_f, blk0, sizeof(blk0)) != 0) {
             fprintf(stderr, "[SELFTEST FAIL] Failed to create Test 1 fixtures\n");
             failed = 1;
@@ -2919,12 +3364,12 @@ static int run_xota_host_selftest(void)
         }
         struct stat st;
         stat(simg_mixed, &st);
-        fs_image_info_t info;
+        fs_image_info_t info, vinfo;
         memset(&info, 0, sizeof(info));
         info.is_sparse       = 1;
         info.blk_sz          = 4096;
         info.total_blks      = 4;
-        info.total_chunks    = 5;
+        info.total_chunks    = 7;
         info.total_out_bytes = 16384;
         info.file_bytes      = (uint64_t)st.st_size;
 
@@ -2933,11 +3378,10 @@ static int run_xota_host_selftest(void)
         int fd = open(simg_mixed, O_RDONLY);
         int rc = extract_logical_prefix(fd, &info, out, sizeof(out), &filled);
         close(fd);
-        if (rc != 0 || filled != 16384U || memcmp(out, blk0, 4096) != 0 ||
-            out[4096] != 0xEFU || out[4097] != 0xBEU || out[4098] != 0xADU || out[4099] != 0xDEU ||
-            out[8191] != 0xDEU || out[8192] != 0x00U || out[12287] != 0x00U ||
-            memcmp(out + 12288, blk3, 4096) != 0) {
-            fprintf(stderr, "[SELFTEST FAIL] Test 1: extract_logical_prefix sparse mismatch\n");
+        if (rc != 0 || filled != 16384U || memcmp(out, exp_all, sizeof(exp_all)) != 0 ||
+            validate_fs_or_raw_image_file(simg_mixed, raw_disk, 0, 0, &vinfo) != 0 ||
+            vinfo.expected_crc != crc_all) {
+            fprintf(stderr, "[SELFTEST FAIL] Test 1: extract_logical_prefix / CRC32 sparse mismatch\n");
             failed = 1;
             goto cleanup;
         }
@@ -3236,6 +3680,197 @@ static int run_xota_host_selftest(void)
         printf("[SELFTEST PASS] Test 7: Partition-only SPL (!has_gpt) --flash raw disk w/ live GPT REJECTED\n");
     }
 
+    /* --- Test 8: Corrupted CHUNK_TYPE_CRC32 & hdr.image_checksum REJECTED + valid xboot .simg w/ CRC32+splice --- */
+    {
+        char bad_ccrc[256], bad_hcrc[256], crc_xboot[256], dst_generic[256];
+        snprintf(bad_ccrc,    sizeof(bad_ccrc),    "%s/bad_chunk_crc.simg", tmpdir);
+        snprintf(bad_hcrc,    sizeof(bad_hcrc),    "%s/bad_hdr_crc.simg", tmpdir);
+        snprintf(crc_xboot,   sizeof(crc_xboot),   "%s/crc_xboot.simg", tmpdir);
+        snprintf(dst_generic, sizeof(dst_generic), "%s/generic_part.img", tmpdir);
+
+        uint8_t blk[8192];
+        memset(blk, 0x5CU, sizeof(blk));
+        uint32_t good_crc = xota_crc32_ieee(blk, sizeof(blk));
+        uint32_t bad_crc  = good_crc ^ 0xDEADBEEFU;
+
+        host_simg_chunk_t c_bad_chunk[2] = {
+            { CHUNK_TYPE_RAW,   2, blk,  { 0, 0, 0, 0 } },
+            { CHUNK_TYPE_CRC32, 0, NULL, { (uint8_t)bad_crc, (uint8_t)(bad_crc >> 8),
+                                           (uint8_t)(bad_crc >> 16), (uint8_t)(bad_crc >> 24) } },
+        };
+        host_simg_chunk_t c_good_chunk[2] = {
+            { CHUNK_TYPE_RAW,   2, blk,  { 0, 0, 0, 0 } },
+            { CHUNK_TYPE_CRC32, 0, NULL, { (uint8_t)good_crc, (uint8_t)(good_crc >> 8),
+                                           (uint8_t)(good_crc >> 16), (uint8_t)(good_crc >> 24) } },
+        };
+
+        uint8_t xboot_buf[32768];
+        memset(xboot_buf, 0, sizeof(xboot_buf));
+        memcpy(xboot_buf, "LPSM", 4);
+        xboot_buf[0x80U] = 0xEFU; xboot_buf[0x81U] = 0xBEU;
+        xboot_buf[0x82U] = 0xADU; xboot_buf[0x83U] = 0xDEU;
+        memcpy(xboot_buf + 0x100U, "INGE", 4);
+        memcpy(xboot_buf + 0x1000U, "U-Boot 2020.07-crc", 18);
+        uint32_t xb_crc = xota_crc32_ieee(xboot_buf, sizeof(xboot_buf));
+        host_simg_chunk_t c_xb[2] = {
+            { CHUNK_TYPE_RAW,   8, xboot_buf, { 0, 0, 0, 0 } },
+            { CHUNK_TYPE_CRC32, 0, NULL,      { (uint8_t)xb_crc, (uint8_t)(xb_crc >> 8),
+                                                (uint8_t)(xb_crc >> 16), (uint8_t)(xb_crc >> 24) } },
+        };
+
+        if (host_create_disk_file(dst_generic, disk_sz, 0xAAU, 0, NULL) != 0 ||
+            host_write_simg_ex(bad_ccrc, 4096, c_bad_chunk, 2, 0) != 0 ||
+            host_write_simg_ex(bad_hcrc, 4096, c_good_chunk, 2, bad_crc) != 0 ||
+            host_write_simg_ex(crc_xboot, 4096, c_xb, 2, xb_crc) != 0) {
+            failed = 1;
+        } else {
+            fs_image_info_t info;
+            uint8_t rb_ddr[4];
+            if (validate_fs_or_raw_image_file(bad_ccrc, dst_generic, 0, 0, &info) == 0 ||
+                flash_generic_target(dst_generic, bad_ccrc, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 8a: corrupted CHUNK_TYPE_CRC32 was NOT rejected!\n");
+                failed = 1;
+            }
+            if (validate_fs_or_raw_image_file(bad_hcrc, dst_generic, 0, 0, &info) == 0 ||
+                flash_generic_target(dst_generic, bad_hcrc, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 8b: corrupted hdr.image_checksum was NOT rejected!\n");
+                failed = 1;
+            }
+            if (host_create_disk_file(p1_disk, disk_sz, 0xA5U, 0x0080, ddr_p1) != 0 ||
+                validate_xboot_file(crc_xboot, p1_disk, &info) != 0 ||
+                flash_xboot_verified(p1_disk, crc_xboot, &info, 0) != 0 ||
+                host_read_file_slice(p1_disk, 0x0080, rb_ddr, 4) != 0 ||
+                memcmp(rb_ddr, ddr_p1, 4) != 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 8c: valid xboot .simg w/ CHUNK_TYPE_CRC32 + hdr.image_checksum + splice failed!\n");
+                failed = 1;
+            }
+        }
+        unlink(bad_ccrc);
+        unlink(bad_hcrc);
+        unlink(crc_xboot);
+        unlink(dst_generic);
+        if (failed)
+            goto cleanup;
+        printf("[SELFTEST PASS] Test 8: Corrupted CHUNK_TYPE_CRC32 & hdr.image_checksum REJECTED; valid CRC32+splice xboot PASSED\n");
+    }
+
+    /* --- Test 9: Symlink mmcblk0p1 / mmcblk0 / 179:1 Trap 4 Guard & 0x00000000 Single-DDR Warn-Preserve --- */
+    {
+        char dev_mmc0[256], dev_p1[256], sym_raw[256], sym_p1[256], sym_179_1[256];
+        snprintf(dev_mmc0,  sizeof(dev_mmc0),  "%s/mmcblk0", tmpdir);
+        snprintf(dev_p1,    sizeof(dev_p1),    "%s/mmcblk0p1", tmpdir);
+        snprintf(sym_raw,   sizeof(sym_raw),   "%s/sym_raw_link", tmpdir);
+        snprintf(sym_p1,    sizeof(sym_p1),    "%s/sym_p1_link", tmpdir);
+        snprintf(sym_179_1, sizeof(sym_179_1), "%s/179:1", tmpdir);
+
+        /* Reset XOTA_RAW_MMC_DEVICE / XOTA_XBOOT_DEVICE so realpath basename resolution is exercised directly */
+        unsetenv("XOTA_RAW_MMC_DEVICE");
+        unsetenv("XOTA_XBOOT_DEVICE");
+        unsetenv("XOTA_XBOOT_START_BYTES");
+        g_parts_resolved = 0;
+        resolve_gpt_partitions();
+
+        const uint8_t zero_ddr[4] = { 0, 0, 0, 0 };
+        const uint8_t erased_ddr[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+        uint8_t rb_ddr[4];
+
+        if (host_create_disk_file(dev_mmc0, disk_sz, 0x5AU, 0x4480, ddr_raw) != 0 ||
+            host_create_disk_file(dev_p1,   disk_sz, 0xA5U, 0x0080, ddr_p1) != 0 ||
+            symlink(dev_mmc0, sym_raw) != 0 ||
+            symlink(dev_p1,   sym_p1) != 0 ||
+            symlink(dev_p1,   sym_179_1) != 0) {
+            failed = 1;
+        } else {
+            /* MBR+GPT on sym_p1 must be REJECTED */
+            if (flash_generic_target(sym_p1, simg_mbr_gpt, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 9a: MBR+GPT via symlink->mmcblk0p1 was NOT rejected!\n");
+                failed = 1;
+            }
+            /* Partition SPL on sym_p1 & 179:1 must SUCCEED and preserve +0x80 */
+            if (flash_generic_target(sym_p1, simg_part, 0) != 0 ||
+                host_read_file_slice(dev_p1, 0x0080, rb_ddr, 4) != 0 ||
+                memcmp(rb_ddr, ddr_p1, 4) != 0 ||
+                flash_generic_target(sym_179_1, simg_part, 0) != 0 ||
+                host_read_file_slice(dev_p1, 0x0080, rb_ddr, 4) != 0 ||
+                memcmp(rb_ddr, ddr_p1, 4) != 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 9b: Trap 4 @ +0x80 via symlink->mmcblk0p1 / 179:1 failed!\n");
+                failed = 1;
+            }
+            /* MBR+GPT on sym_raw must SUCCEED and preserve +0x4480; partition SPL on live-GPT sym_raw must be REJECTED */
+            if (flash_generic_target(sym_raw, simg_mbr_gpt, 0) != 0 ||
+                host_read_file_slice(dev_mmc0, 0x4480, rb_ddr, 4) != 0 ||
+                memcmp(rb_ddr, ddr_raw, 4) != 0 ||
+                flash_generic_target(sym_raw, simg_part, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 9c: Trap 4 @ +0x4480 / live-GPT guard via symlink->mmcblk0 failed!\n");
+                failed = 1;
+            }
+            /* Single-DDR 0x00000000 must WARN and PRESERVE 0x00000000 without --force-init-ddr-id */
+            if (host_create_disk_file(dev_p1, disk_sz, 0xA5U, 0x0080, zero_ddr) != 0 ||
+                flash_generic_target(sym_p1, simg_part, 0) != 0 ||
+                host_read_file_slice(dev_p1, 0x0080, rb_ddr, 4) != 0 ||
+                memcmp(rb_ddr, zero_ddr, 4) != 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 9d: 0x00000000 single-DDR warn-preserve failed!\n");
+                failed = 1;
+            }
+            /* Erased 0xFFFFFFFF must still be REJECTED without --force-init-ddr-id */
+            if (host_create_disk_file(dev_p1, disk_sz, 0xA5U, 0x0080, erased_ddr) != 0 ||
+                flash_generic_target(sym_p1, simg_part, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 9e: 0xFFFFFFFF erased ddr_id was NOT rejected!\n");
+                failed = 1;
+            }
+        }
+        unlink(sym_179_1);
+        unlink(sym_p1);
+        unlink(sym_raw);
+        unlink(dev_p1);
+        unlink(dev_mmc0);
+        if (failed)
+            goto cleanup;
+        printf("[SELFTEST PASS] Test 9: Symlink mmcblk0p1/mmcblk0/179:1 Trap 4 guard & 0x00000000 single-DDR preserve PASSED\n");
+    }
+
+    /* --- Test 10: XOTA_PROC_MOUNTS live-mount block & KERNEL_MAX_BYTES = 8MiB - 256B --- */
+    {
+        char mnt_dev[256], mnt_sym[256], mnt_file[256], raw_img[256], mnt_line[600];
+        snprintf(mnt_dev,  sizeof(mnt_dev),  "%s/rootfs_live.img", tmpdir);
+        snprintf(mnt_sym,  sizeof(mnt_sym),  "%s/sym_rootfs_live", tmpdir);
+        snprintf(mnt_file, sizeof(mnt_file), "%s/proc_mounts", tmpdir);
+        snprintf(raw_img,  sizeof(raw_img),  "%s/payload.bin", tmpdir);
+
+        uint8_t dummy[4096];
+        memset(dummy, 0x33U, sizeof(dummy));
+        snprintf(mnt_line, sizeof(mnt_line), "%s / ext4 rw,noatime 0 0\n", mnt_dev);
+
+        if (KERNEL_MAX_BYTES != (8ULL * 1024ULL * 1024ULL - 256ULL)) {
+            fprintf(stderr, "[SELFTEST FAIL] Test 10a: KERNEL_MAX_BYTES != 8MiB - 256B\n");
+            failed = 1;
+        } else if (host_create_disk_file(mnt_dev, 16384U, 0xAAU, 0, NULL) != 0 ||
+                   symlink(mnt_dev, mnt_sym) != 0 ||
+                   host_write_file_bytes(raw_img, dummy, sizeof(dummy)) != 0 ||
+                   host_write_file_bytes(mnt_file, (const uint8_t *)mnt_line, strlen(mnt_line)) != 0) {
+            failed = 1;
+        } else {
+            setenv("XOTA_PROC_MOUNTS", mnt_file, 1);
+            if (flash_generic_target(mnt_dev, raw_img, 0) == 0 ||
+                flash_generic_target(mnt_sym, raw_img, 0) == 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 10b: live-mounted target was NOT refused!\n");
+                failed = 1;
+            }
+            unsetenv("XOTA_PROC_MOUNTS");
+            if (flash_generic_target(mnt_sym, raw_img, 0) != 0) {
+                fprintf(stderr, "[SELFTEST FAIL] Test 10c: unmounted target flash failed!\n");
+                failed = 1;
+            }
+        }
+        unlink(raw_img);
+        unlink(mnt_file);
+        unlink(mnt_sym);
+        unlink(mnt_dev);
+        if (failed)
+            goto cleanup;
+        printf("[SELFTEST PASS] Test 10: XOTA_PROC_MOUNTS live-mount guard & KERNEL_MAX_BYTES (8,388,352 B) PASSED\n");
+    }
+
 cleanup:
     unlink(raw_disk);
     unlink(p1_disk);
@@ -3313,6 +3948,7 @@ int main(int argc, char *argv[])
         {"force",             no_argument,       0, OPT_FORCE},
         {"force-init-ddr-id", no_argument,       0, OPT_FORCE_INIT_DDR_ID},
 #ifdef XOTA_HOST_TEST
+        {"self-test",         no_argument,       0, OPT_HOST_SELFTEST},
         {"host-selftest",     no_argument,       0, OPT_HOST_SELFTEST},
 #endif
         {"help",              no_argument,       0, 'h'},
@@ -3447,6 +4083,12 @@ int main(int argc, char *argv[])
             init_default_misc_for_slot(&m, sys_slot ? sys_slot : 'A');
             modified = 1;
         }
+        const char *want_suffix = m.active_a ? "_a" : "_b";
+        if (strcmp(m.slot_suffix, want_suffix) != 0) {
+            memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+            strcpy(m.slot_suffix, want_suffix);
+            modified = 1;
+        }
         boot_check_subslot(&m.app_slot, "App", &modified);
         boot_check_subslot(&m.res_slot, "Resource", &modified);
         if (modified && misc_commit(&m) != 0)
@@ -3508,17 +4150,26 @@ int main(int argc, char *argv[])
             if (dst_slot == 'A') {
                 if (force_flag)
                     m.bootable_a = 1;
+                m.successful_a = 0;
                 m.active_a = 1;
                 m.active_b = 0;
                 m.boot_attempts_a = 0;
+                m.retry_count_a = DEFAULT_RETRY_COUNT;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_a");
             } else {
                 if (force_flag)
                     m.bootable_b = 1;
+                m.successful_b = 0;
                 m.active_b = 1;
                 m.active_a = 0;
                 m.boot_attempts_b = 0;
+                m.retry_count_b = DEFAULT_RETRY_COUNT;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_b");
             }
-            printf("Switched System active slot to %c\n", dst_slot);
+            printf("Switched System active slot to %c (successful=0, attempts=0, retry=%u)\n",
+                   dst_slot, (unsigned int)DEFAULT_RETRY_COUNT);
         }
         if (strcmp(dom, "app") == 0 || strcmp(dom, "all") == 0) {
             if (switch_subslot(&m.app_slot, dst_slot, "App", force_flag) != 0)
@@ -3638,10 +4289,14 @@ int main(int argc, char *argv[])
             }
             if (cur_sys == 'A') {
                 m.bootable_a = 0; m.successful_a = 0; m.active_a = 0; m.boot_attempts_a = 0;
-                m.active_b = 1; m.boot_attempts_b = 0;
+                m.active_b = 1; m.boot_attempts_b = 0; m.retry_count_b = DEFAULT_RETRY_COUNT;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_b");
             } else {
                 m.bootable_b = 0; m.successful_b = 0; m.active_b = 0; m.boot_attempts_b = 0;
-                m.active_a = 1; m.boot_attempts_a = 0;
+                m.active_a = 1; m.boot_attempts_a = 0; m.retry_count_a = DEFAULT_RETRY_COUNT;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_a");
             }
             printf("Rolled back System from slot %c to slot %c\n", cur_sys, get_inactive_slot(cur_sys));
             rolled = 1;
@@ -3664,10 +4319,14 @@ int main(int argc, char *argv[])
                 } else {
                     if (cur_sys == 'A') {
                         m.bootable_a = 0; m.successful_a = 0; m.active_a = 0; m.boot_attempts_a = 0;
-                        m.active_b = 1; m.boot_attempts_b = 0;
+                        m.active_b = 1; m.boot_attempts_b = 0; m.retry_count_b = DEFAULT_RETRY_COUNT;
+                        memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                        strcpy(m.slot_suffix, "_b");
                     } else {
                         m.bootable_b = 0; m.successful_b = 0; m.active_b = 0; m.boot_attempts_b = 0;
-                        m.active_a = 1; m.boot_attempts_a = 0;
+                        m.active_a = 1; m.boot_attempts_a = 0; m.retry_count_a = DEFAULT_RETRY_COUNT;
+                        memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                        strcpy(m.slot_suffix, "_a");
                     }
                     printf("Rolled back System from slot %c to slot %c\n", cur_sys, get_inactive_slot(cur_sys));
                     rolled = 1;
@@ -3833,9 +4492,15 @@ int main(int argc, char *argv[])
         /* Atomically activate upgraded domain(s) */
         if (upg_sys) {
             if (sys_target == 'A') {
-                m.bootable_a = 1; m.successful_a = 0; m.active_a = 1; m.boot_attempts_a = 0; m.active_b = 0;
+                m.bootable_a = 1; m.successful_a = 0; m.active_a = 1;
+                m.boot_attempts_a = 0; m.retry_count_a = DEFAULT_RETRY_COUNT; m.active_b = 0;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_a");
             } else {
-                m.bootable_b = 1; m.successful_b = 0; m.active_b = 1; m.boot_attempts_b = 0; m.active_a = 0;
+                m.bootable_b = 1; m.successful_b = 0; m.active_b = 1;
+                m.boot_attempts_b = 0; m.retry_count_b = DEFAULT_RETRY_COUNT; m.active_a = 0;
+                memset(m.slot_suffix, 0, sizeof(m.slot_suffix));
+                strcpy(m.slot_suffix, "_b");
             }
         }
         if (upg_app) {

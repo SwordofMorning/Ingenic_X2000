@@ -36,6 +36,7 @@
 #include <linux/io.h>
 #include <linux/ctype.h>
 #include <linux/math64.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
 #include <linux/mfd/ingenic_adc.h>
 #include "bq25798_charger.h"
@@ -173,6 +174,7 @@ struct bq25798_soc_engine {
 	unsigned long cc_start_jiffies;
 	unsigned long last_cc_jiffies;
 	int prev_ibat_ma;
+	s64 coul_rem;
 
 	/* External 2S 18650 battery estimator (decoupled profile + 5% steps) */
 	int r_ext_mohm;
@@ -204,8 +206,11 @@ struct bq25798_state {
 	u8 ctrl_3;
 	u8 ctrl_4;
 	u8 ctrl_5;
+	u8 ntc_ctrl_1;
+	u8 adc_ctrl;
 	enum bq25798_active_src active_source;
 	enum bq25798_disp_bat_src disp_src;
+	u32 ichg_ma;
 	u32 vindpm_mv;
 	u32 iindpm_ma;
 	u32 vbat_adc;
@@ -284,6 +289,8 @@ struct bq25798_device {
 	bool prev_ext_pwr_present;
 	bool irq_masked;
 	bool removing;
+	bool suspended;
+	bool safe_regs_verified;
 	bool irq_requested;
 	bool usb2_nb_registered;
 	bool usb3_nb_registered;
@@ -292,6 +299,7 @@ struct bq25798_device {
 	unsigned long uvp_probe_start_jiffies;
 	u32 charge_current_ma;
 	u32 input_limit_ma;
+	u32 last_written_iindpm_ma;
 
 	struct bq25798_soc_engine soc;
 	struct bq25798_init_data init_data;
@@ -376,7 +384,7 @@ static int bq25798_usb2_notifier(struct notifier_block *nb, unsigned long val,
 	struct bq25798_device *bq_dev =
 			container_of(nb, struct bq25798_device, usb2_nb);
 
-	if (READ_ONCE(bq_dev->removing))
+	if (READ_ONCE(bq_dev->removing) || READ_ONCE(bq_dev->suspended))
 		return NOTIFY_DONE;
 	bq_dev->usb_event = val;
 	queue_work(system_power_efficient_wq, &bq_dev->usb_work);
@@ -389,7 +397,7 @@ static int bq25798_usb3_notifier(struct notifier_block *nb, unsigned long val,
 	struct bq25798_device *bq_dev =
 			container_of(nb, struct bq25798_device, usb3_nb);
 
-	if (READ_ONCE(bq_dev->removing))
+	if (READ_ONCE(bq_dev->removing) || READ_ONCE(bq_dev->suspended))
 		return NOTIFY_DONE;
 	bq_dev->usb_event = val;
 	queue_work(system_power_efficient_wq, &bq_dev->usb_work);
@@ -452,7 +460,7 @@ static void bq25798_usb_work(struct work_struct *data)
 	struct bq25798_device *bq =
 			container_of(data, struct bq25798_device, usb_work);
 
-	if (READ_ONCE(bq->removing))
+	if (READ_ONCE(bq->removing) || READ_ONCE(bq->suspended))
 		return;
 
 	switch (bq->usb_event) {
@@ -634,7 +642,7 @@ static int __maybe_unused bq25798_get_input_volt_lim(struct bq25798_device *bq)
 
 static int bq25798_set_input_curr_lim(struct bq25798_device *bq, int iindpm)
 {
-	int ilim;
+	int ilim, ret;
 	u8 buf[2];
 
 	if (iindpm < BQ25798_IINDPM_I_MIN_uA ||
@@ -645,8 +653,11 @@ static int bq25798_set_input_curr_lim(struct bq25798_device *bq, int iindpm)
 	buf[0] = (u8)((ilim >> 8) & 0xff);
 	buf[1] = (u8)(ilim & 0xff);
 
-	return regmap_bulk_write(bq->regmap, BQ25798_INPUT_I_LIM_MSB,
-				 buf, sizeof(buf));
+	ret = regmap_bulk_write(bq->regmap, BQ25798_INPUT_I_LIM_MSB,
+				buf, sizeof(buf));
+	if (!ret)
+		bq->last_written_iindpm_ma = (u32)ilim * 10U;
+	return ret;
 }
 
 static int bq25798_get_input_curr_lim(struct bq25798_device *bq)
@@ -868,6 +879,7 @@ static void bq25798_update_soc_engine_locked(struct bq25798_device *bq,
 		eng->last_cc_jiffies = 0;
 		eng->vocv_ring_cnt = 0;
 		eng->v_polar_mv = 0;
+		eng->coul_rem = 0;
 		state->int_vocv_mv = 0;
 		state->int_soc_x100 = 0;
 		state->int_bat_capacity = 0;
@@ -1007,11 +1019,14 @@ static void bq25798_update_soc_engine_locked(struct bq25798_device *bq,
 				eng->soc_x100 = 10000;
 			eng->disp_soc = bq25798_round_5pct(eng->soc_x100, eng->full_latched);
 			eng->last_step_jiffies = now ? now : 1;
+			eng->coul_rem = 0;
 			eng->seeded = true;
 		} else if (advance_time) {
 			u32 med_mv;
 			int w = clamp((int)dt_ms / 250, 1, 4);
-			int eff_ma, delta_coul, err, gain_pm, max_corr, corr;
+			int delta_coul, err, gain_pm, max_corr, corr;
+			s64 eff_cma;
+			s32 denom, rem = 0;
 
 			eng->vocv_ring[eng->vocv_ring_idx] = (u32)vocv_inst;
 			eng->vocv_ring_idx = (eng->vocv_ring_idx + 1) % 3;
@@ -1025,14 +1040,20 @@ static void bq25798_update_soc_engine_locked(struct bq25798_device *bq,
 			eng->vocv_ema_mv = (u32)(((16 - w) * (int)eng->vocv_ema_mv +
 						  w * (int)med_mv + 8) / 16);
 
-			/* Layer 3: Soft Coulomb + Adaptive OCV Complementary Fusion */
+			/* Layer 3: Soft Coulomb (with sub-unit remainder) + Adaptive OCV Fusion */
 			soc_ocv_x100 = bq25798_lookup_ocv_x100(bq25798_int_2s_ocv_table,
 					ARRAY_SIZE(bq25798_int_2s_ocv_table),
 					eng->vocv_ema_mv);
-			eff_ma = (ibat_ma > 0) ? ((ibat_ma * 97) / 100) : ibat_ma;
-			delta_coul = (int)div_s64((s64)eff_ma * (s64)dt_ms * 10LL,
-						  (s32)(max(eng->design_mah, 200U) * 3600U));
+			eff_cma = (ibat_ma > 0) ? ((s64)ibat_ma * 97LL)
+						: ((s64)ibat_ma * 100LL);
+			denom = (s32)(max(eng->design_mah, 200U) * 36000U);
+			eng->coul_rem += eff_cma * (s64)dt_ms;
+			delta_coul = (int)div_s64_rem(eng->coul_rem, denom, &rem);
+			eng->coul_rem = rem;
 			eng->soc_x100 = clamp(eng->soc_x100 + delta_coul, 0, 10000);
+			if ((eng->soc_x100 == 0 && eng->coul_rem < 0) ||
+			    (eng->soc_x100 == 10000 && eng->coul_rem > 0))
+				eng->coul_rem = 0;
 
 			err = soc_ocv_x100 - eng->soc_x100;
 			if (is_rest && eng->in_rest &&
@@ -1272,38 +1293,48 @@ static const char *bq25798_chrg_status_str(u8 chrg_status)
 	}
 }
 
+static inline u32 bq25798_clamp_pos_u16_mv(u8 msb, u8 lsb)
+{
+	s16 raw = (s16)(((u16)msb << 8) | lsb);
+
+	return (raw > 0) ? (u32)raw : 0U;
+}
+
 /* Caller must hold bq->lock */
 static int bq25798_get_state(struct bq25798_device *bq,
 			     struct bq25798_state *state)
 {
-	u8 dpm_buf[3] = { 0 };
-	u8 ctrl_buf[6] = { 0 };
+	u8 dpm_buf[5] = { 0 };
+	u8 ctrl_buf[10] = { 0 };
 	u8 stat_buf[7] = { 0 };
-	u8 adc_buf[18] = { 0 };
+	u8 adc_buf[21] = { 0 };
 	u32 vbat_mv, vbus_mv, vsys_mv, vac1_mv, vac2_mv;
 	int ibus_ma, ibat_ma, tdie_raw;
+	bool adc_active;
 	int ret;
 
 	memset(state, 0, sizeof(*state));
 
-	/* 1. Bulk read REG05..REG07: VINDPM + IINDPM (3 bytes) */
-	ret = regmap_bulk_read(bq->regmap, BQ25798_INPUT_V_LIM,
+	/* 1. Bulk read REG03..REG07: ICHG + VINDPM + IINDPM (5 bytes) */
+	ret = regmap_bulk_read(bq->regmap, BQ25798_CHRG_I_LIM_MSB,
 			       dpm_buf, sizeof(dpm_buf));
 	if (ret)
 		return ret;
-	state->vindpm_mv = (u32)dpm_buf[0] * 100U;
-	state->iindpm_ma = ((((u32)dpm_buf[1] << 8) | (u32)dpm_buf[2]) * 10U);
+	state->ichg_ma   = ((((u32)dpm_buf[0] << 8) | (u32)dpm_buf[1]) * 10U);
+	state->vindpm_mv = (u32)dpm_buf[2] * 100U;
+	state->iindpm_ma = ((((u32)dpm_buf[3] << 8) | (u32)dpm_buf[4]) * 10U);
 
-	/* 2. Bulk read REG0F..REG14: CHRG_CTRL_0..5 (6 bytes) */
+	/* 2. Bulk read REG0F..REG18: CHRG_CTRL_0..5 + MPPT/TEMP/NTC_CTRL_0..1 (10 bytes) */
 	ret = regmap_bulk_read(bq->regmap, BQ25798_CHRG_CTRL_0,
 			       ctrl_buf, sizeof(ctrl_buf));
 	if (ret)
 		return ret;
-	state->ctrl_0 = ctrl_buf[0];
-	state->ctrl_1 = ctrl_buf[1];
-	state->ctrl_3 = ctrl_buf[3];
-	state->ctrl_4 = ctrl_buf[4];
-	state->ctrl_5 = ctrl_buf[5];
+	state->ctrl_0     = ctrl_buf[0];
+	state->ctrl_1     = ctrl_buf[1];
+	state->ctrl_3     = ctrl_buf[3];
+	state->ctrl_4     = ctrl_buf[4];
+	state->ctrl_5     = ctrl_buf[5];
+	state->ntc_ctrl_1 = ctrl_buf[9];
 
 	/* 3. Bulk read REG1B..REG21: CHRG_STAT_0..4 + FAULT_STAT_0..1 (7 bytes, non-clearing) */
 	ret = regmap_bulk_read(bq->regmap, BQ25798_CHRG_STAT_0,
@@ -1326,25 +1357,32 @@ static int bq25798_get_state(struct bq25798_device *bq,
 	state->fault_0      = stat_buf[5];
 	state->fault_1      = stat_buf[6];
 
-	/* 4. Bulk read REG31..REG42: IBUS, IBAT, VBUS, VAC1, VAC2, VBAT, VSYS, TS, TDIE (18 bytes) */
-	ret = regmap_bulk_read(bq->regmap, BQ25798_ADC_IBUS_MSB,
+	/* 4. Bulk read REG2E..REG42: ADC_CTRL/DIS + IBUS..TDIE (21 bytes) */
+	ret = regmap_bulk_read(bq->regmap, BQ25798_ADC_CTRL,
 			       adc_buf, sizeof(adc_buf));
 	if (ret)
 		return ret;
 
-	ibus_ma  = (int)(s16)(((u16)adc_buf[0]  << 8) | adc_buf[1]);
-	ibat_ma  = (int)(s16)(((u16)adc_buf[2]  << 8) | adc_buf[3]);
-	vbus_mv  = ((u32)adc_buf[4]  << 8) | adc_buf[5];
-	vac1_mv  = ((u32)adc_buf[6]  << 8) | adc_buf[7];
-	vac2_mv  = ((u32)adc_buf[8]  << 8) | adc_buf[9];
-	vbat_mv  = ((u32)adc_buf[10] << 8) | adc_buf[11];
-	vsys_mv  = ((u32)adc_buf[12] << 8) | adc_buf[13];
-	tdie_raw = (int)(s16)(((u16)adc_buf[16] << 8) | adc_buf[17]);
+	state->adc_ctrl = adc_buf[0];
+	adc_active = !!(state->adc_ctrl & BQ25798_ADC_EN);
 
-	/* Only re-enable ADC_EN if all voltage channels read zero (avoid steady-state I2C writes) */
-	if (vbat_mv == 0U && vbus_mv == 0U && vsys_mv == 0U) {
-		regmap_update_bits(bq->regmap, BQ25798_ADC_CTRL,
-				   BQ25798_ADC_EN, BQ25798_ADC_EN);
+	ibus_ma  = (int)(s16)(((u16)adc_buf[3]  << 8) | adc_buf[4]);
+	ibat_ma  = (int)(s16)(((u16)adc_buf[5]  << 8) | adc_buf[6]);
+	vbus_mv  = bq25798_clamp_pos_u16_mv(adc_buf[7],  adc_buf[8]);
+	vac1_mv  = bq25798_clamp_pos_u16_mv(adc_buf[9],  adc_buf[10]);
+	vac2_mv  = bq25798_clamp_pos_u16_mv(adc_buf[11], adc_buf[12]);
+	vbat_mv  = bq25798_clamp_pos_u16_mv(adc_buf[13], adc_buf[14]);
+	vsys_mv  = bq25798_clamp_pos_u16_mv(adc_buf[15], adc_buf[16]);
+	tdie_raw = (int)(s16)(((u16)adc_buf[19] << 8) | adc_buf[20]);
+
+	/*
+	 * TI DS §9.3.6.5: entering HIZ (EN_HIZ 0->1) clears REG2E[7] ADC_EN to 0
+	 * while holding stale non-zero ADC registers. Always restore 15-bit
+	 * continuous ADC (0x80) if ADC_EN was cleared or ADC_SAMPLE reverted.
+	 */
+	if (!adc_active || (state->adc_ctrl & 0x30U) != 0U) {
+		if (regmap_write(bq->regmap, BQ25798_ADC_CTRL, 0x80) == 0)
+			state->adc_ctrl = 0x80;
 	}
 
 	state->vbat_adc_mv = vbat_mv;
@@ -1394,23 +1432,33 @@ static int bq25798_get_state(struct bq25798_device *bq,
 					     &state->sadc_aux1_raw);
 	}
 
-	state->usb_present = state->ac1_present || (vac1_mv >= 4000U);
+	state->usb_present = state->ac1_present || (adc_active && vac1_mv >= 4000U);
 
-	if (vac2_mv >= 3000U)
+	/*
+	 * Never allow stale BQ25798 ADC registers (when !adc_active or if HIZ
+	 * diverged >600mV from live SADC) to mask live X2000 SADC readings.
+	 */
+	if (adc_active && vac2_mv >= 3000U &&
+	    !((state->ctrl_0 & BQ25798_EN_HIZ) && state->lsadc_ch1_mv >= 3000U &&
+	      abs((int)vac2_mv - (int)state->lsadc_ch1_mv) > 600))
 		state->ext_bat_mv = vac2_mv;
 	else if (state->lsadc_ch1_mv >= 3000U)
 		state->ext_bat_mv = state->lsadc_ch1_mv;
 	else
-		state->ext_bat_mv = max(vac2_mv, state->lsadc_ch1_mv);
+		state->ext_bat_mv = adc_active ? max(vac2_mv, state->lsadc_ch1_mv)
+					       : state->lsadc_ch1_mv;
 
 	state->ext_bat_present = state->ac2_present || (state->ext_bat_mv >= 5000U);
 
-	if (vbat_mv >= 3000U)
+	if (adc_active && vbat_mv >= 3000U &&
+	    !((state->ctrl_0 & BQ25798_EN_HIZ) && state->lsadc_ch0_mv >= 3000U &&
+	      abs((int)vbat_mv - (int)state->lsadc_ch0_mv) > 600))
 		state->int_bat_mv = vbat_mv;
 	else if (state->lsadc_ch0_mv >= 3000U)
 		state->int_bat_mv = state->lsadc_ch0_mv;
 	else
-		state->int_bat_mv = max(vbat_mv, state->lsadc_ch0_mv);
+		state->int_bat_mv = adc_active ? max(vbat_mv, state->lsadc_ch0_mv)
+					       : state->lsadc_ch0_mv;
 
 	/* Empty-bay VBAT_OVP detection (empty bay has ~0mA current, never >30mA) */
 	if ((state->ctrl_0 & BQ25798_CHRG_EN) && ibat_ma < 30 &&
@@ -1481,33 +1529,75 @@ static void bq25798_set_ce_gpio(struct bq25798_device *bq, bool enable)
 	gpiod_set_value_cansleep(bq->ce_gpio, val);
 }
 
-/* Synchronize PC14 /CE GPIO and REG0F.EN_CHG so both enable paths match. */
+/*
+ * Synchronize PC14 /CE GPIO and REG0F.EN_CHG so both enable paths match.
+ * /CE (PC14) MUST remain inactive (physical HIGH, charging inhibited) until
+ * safe 750kHz, 450mA ICHG, 12V VAC_OVP, 8.4V VREG, and TS_IGNORE registers
+ * have been written and verified on I2C.
+ */
 static int bq25798_set_charge_enable(struct bq25798_device *bq, bool enable)
 {
 	int ret;
 
-	bq25798_set_ce_gpio(bq, enable);
-	ret = regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
-			BQ25798_CHRG_EN, enable ? BQ25798_CHRG_EN : 0);
-	if (ret)
+	if (enable && !READ_ONCE(bq->safe_regs_verified))
+		enable = false;
+
+	if (!enable)
 		bq25798_set_ce_gpio(bq, false);
-	return ret;
+
+	ret = regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+				 BQ25798_CHRG_EN, enable ? BQ25798_CHRG_EN : 0);
+	if (ret) {
+		bq25798_set_ce_gpio(bq, false);
+		return ret;
+	}
+
+	if (enable)
+		bq25798_set_ce_gpio(bq, true);
+
+	return 0;
 }
 
-/* Mini 2S parameters are configured with charging held disabled. */
+static bool bq25798_need_iindpm_write(const struct bq25798_device *bq,
+				      const struct bq25798_state *state,
+				      u32 target_ma)
+{
+	u32 target_q = (target_ma / 10U) * 10U;
+
+	if (state->iindpm_ma == target_q)
+		return false;
+
+	/*
+	 * Hardware ILIM_HIZ divider (R24=127k / R31=100k from REGN 4.6..5.0V)
+	 * clamps REG06_07 readback to ~1280..1500 mA whenever EN_EXTILIM=1 and
+	 * software writes a higher limit. Skip 1 Hz I2C rewrites once target_q
+	 * has already been written and hardware is clamping readback.
+	 */
+	if ((state->ctrl_5 & BQ25798_EN_EXTILIM) &&
+	    bq->last_written_iindpm_ma == target_q &&
+	    target_q > state->iindpm_ma &&
+	    state->iindpm_ma >= 1200U && state->iindpm_ma <= 1550U)
+		return false;
+
+	return true;
+}
+
+/* Mini 2S parameters are configured and verified with /CE held disabled. */
 static int bq25798_mini_2s_init(struct bq25798_device *bq)
 {
-	u32 ichg_val, iindpm_val;
+	u32 ichg_val, iindpm_val, rb_vreg = 0, rb_ichg = 0;
+	unsigned int rb_ctrl1 = 0, rb_ctrl4 = 0, rb_ntc1 = 0;
 	u8 buf2[2];
 	int ret;
 
+	WRITE_ONCE(bq->safe_regs_verified, false);
 	bq25798_set_charge_enable(bq, false);
 
 	/* 1. Set VAC_OVP=12V, VBUS_BACKUP=80%, reset & disable 40s I2C watchdog */
 	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_1, MINI_2S_CTRL1_REG);
 	if (ret) return ret;
 
-	/* 2. Keep AUTO_INDET_EN=1 (0x40); PFM_FWD_DIS=0 initially while charging is off */
+	/* 2. Keep AUTO_INDET_EN=1 (0x40); clear DIS_ACDRV & PFM_FWD_DIS=0 while charging is off */
 	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_2, 0x40);
 	if (ret) return ret;
 	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_3, 0x00);
@@ -1549,6 +1639,7 @@ static int bq25798_mini_2s_init(struct bq25798_device *bq)
 	buf2[1] = (u8)(iindpm_val & 0xff);
 	ret = regmap_bulk_write(bq->regmap, BQ25798_INPUT_I_LIM_MSB, buf2, 2);
 	if (ret) return ret;
+	bq->last_written_iindpm_ma = iindpm_val * 10U;
 
 	ichg_val = (bq->charge_current_ma ? bq->charge_current_ma : 450U) / 10U;
 	buf2[0] = (u8)((ichg_val >> 8) & 0xff);
@@ -1589,11 +1680,45 @@ static int bq25798_mini_2s_init(struct bq25798_device *bq)
 	ret = regmap_write(bq->regmap, BQ25798_ADC_CTRL, 0x80);
 	if (ret) return ret;
 
+	/*
+	 * 9. Verify critical safety registers over I2C before permitting /CE
+	 *    assertion: 12V VAC_OVP & WD=Dis (REG10), 750kHz PWM (REG13),
+	 *    TS_IGNORE (REG18), 2S VREG, and configured ICHG limit.
+	 */
+	if (regmap_read(bq->regmap, BQ25798_CHRG_CTRL_1, &rb_ctrl1) ||
+	    regmap_read(bq->regmap, BQ25798_CHRG_CTRL_4, &rb_ctrl4) ||
+	    regmap_read(bq->regmap, BQ25798_NTC_CTRL_1, &rb_ntc1) ||
+	    bq25798_read_u16_be(bq, BQ25798_CHRG_V_LIM_MSB, &rb_vreg) ||
+	    bq25798_read_u16_be(bq, BQ25798_CHRG_I_LIM_MSB, &rb_ichg)) {
+		bq25798_set_charge_enable(bq, false);
+		return -EIO;
+	}
+	if ((rb_ctrl1 & (BQ25798_VAC_OVP_MASK | BQ25798_WATCHDOG_MASK)) !=
+	    (BQ25798_VAC_OVP_12V | BQ25798_WATCHDOG_DIS) ||
+	    !(rb_ctrl4 & BQ25798_PWM_FREQ_750KHZ) ||
+	    !(rb_ntc1 & BQ25798_TS_IGNORE) ||
+	    rb_vreg != (((u32)MINI_2S_VREG_MSB << 8) | MINI_2S_VREG_LSB) ||
+	    rb_ichg != ichg_val) {
+		dev_err(bq->dev,
+			"BQ25798 safety register readback mismatch (REG10=0x%02X REG13=0x%02X REG18=0x%02X VREG=%u ICHG=%u!=%u)\n",
+			rb_ctrl1, rb_ctrl4, rb_ntc1, rb_vreg, rb_ichg, ichg_val);
+		bq25798_set_charge_enable(bq, false);
+		return -EIO;
+	}
+
 	bq25798_clear_irq_flags(bq);
 	bq->latched_fault_flag_0 = 0;
 	bq->irq_masked = false;
 
-	return bq25798_set_charge_enable(bq, false);
+	ret = bq25798_set_charge_enable(bq, false);
+	if (!ret)
+		WRITE_ONCE(bq->safe_regs_verified, true);
+	return ret;
+}
+
+static inline int bq25798_hw_init(struct bq25798_device *bq)
+{
+	return bq25798_mini_2s_init(bq);
 }
 
 static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
@@ -1611,9 +1736,25 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 	if (ret)
 		return ret;
 
-	/* Self-healing check: if REG13 Bit 5 (PWM_FREQ 750kHz) ever cleared due to POR, re-init */
-	if (!(state.ctrl_4 & BQ25798_PWM_FREQ_750KHZ)) {
-		ret = bq25798_mini_2s_init(bq);
+	/*
+	 * Self-healing IC-reset check: on RF-11 boards (R26=8.2k), REG13[5]
+	 * (PWM_FREQ=750kHz) is strapped high at POR and is not cleared by
+	 * WATCHDOG or REG_RST (TI DS Table 9-29 p.76). Check resettable regs:
+	 * REG10 (VAC_OVP=12V & WD=Dis), REG18 (TS_IGNORE), REG03_04 (ICHG),
+	 * and REG14 (SFET_PRESENT & EN_IBAT), in addition to REG13[5].
+	 */
+	if (!READ_ONCE(bq->safe_regs_verified) ||
+	    !(state.ctrl_4 & BQ25798_PWM_FREQ_750KHZ) ||
+	    (state.ctrl_1 & (BQ25798_VAC_OVP_MASK | BQ25798_WATCHDOG_MASK)) !=
+		    (BQ25798_VAC_OVP_12V | BQ25798_WATCHDOG_DIS) ||
+	    !(state.ntc_ctrl_1 & BQ25798_TS_IGNORE) ||
+	    state.ichg_ma > max(bq->charge_current_ma + 50U, 500U) ||
+	    !(state.ctrl_5 & (BQ25798_SFET_PRESENT | BQ25798_EN_IBAT))) {
+		dev_warn(bq->dev,
+			 "BQ25798 reset/drift detected (REG10=0x%02X REG13=0x%02X REG14=0x%02X REG18=0x%02X ICHG=%umA), re-initializing\n",
+			 state.ctrl_1, state.ctrl_4, state.ctrl_5,
+			 state.ntc_ctrl_1, state.ichg_ma);
+		ret = bq25798_hw_init(bq);
 		if (ret)
 			return ret;
 		ret = bq25798_get_state(bq, &state);
@@ -1627,6 +1768,20 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 		bq25798_clear_irq_flags(bq);
 		regmap_write(bq->regmap, BQ25798_CHRG_MSK_0, 0xF8);
 		bq->irq_masked = false;
+	}
+
+	/*
+	 * Recover REG12[7] DIS_ACDRV after transient IBUS_OCP once live
+	 * IBUS_OCP_STAT clears so AC1/AC2 (USB / Ext 2S battery) never stay
+	 * permanently latched off (TI DS §9.3.13.1.8 p.52).
+	 */
+	if ((state.ctrl_3 & BQ25798_DIS_ACDRV) &&
+	    !(state.fault_0 & BQ25798_IBUS_OCP_STAT)) {
+		if (regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_3,
+				       BQ25798_DIS_ACDRV, 0) == 0) {
+			state.ctrl_3 &= ~BQ25798_DIS_ACDRV;
+			hw_changed = true;
+		}
 	}
 
 	new_ctrl4 = (u8)(state.ctrl_4 | BQ25798_PWM_FREQ_750KHZ);
@@ -1645,6 +1800,16 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			if (!(state.ctrl_0 & BQ25798_EN_HIZ)) {
 				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
 						   BQ25798_EN_HIZ, BQ25798_EN_HIZ);
+				/*
+				 * TI DS §9.3.6.5: EN_HIZ 0->1 clears ADC_EN to 0.
+				 * Re-enable 15-bit continuous ADC immediately after
+				 * entering HIZ so IBAT/VBAT/VSYS telemetry stays live.
+				 */
+				regmap_write(bq->regmap, BQ25798_ADC_CTRL, 0x80);
+				usleep_range(25000, 35000);
+				hw_changed = true;
+			} else if (!(state.adc_ctrl & BQ25798_ADC_EN)) {
+				regmap_write(bq->regmap, BQ25798_ADC_CTRL, 0x80);
 				hw_changed = true;
 			}
 			if (hw_changed) {
@@ -1732,7 +1897,7 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 		if (state.vindpm_mv != MINI_2S_VINDPM_USB_MV)
 			regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
 				     MINI_2S_VINDPM_USB_REG);
-		if (state.iindpm_ma != usb_ilim)
+		if (bq25798_need_iindpm_write(bq, &state, usb_ilim))
 			bq25798_set_input_curr_lim(bq, (int)(usb_ilim * 1000U));
 	} else if (state.active_source == BQ_ACT_SRC_EXT) {
 		u32 ext_ilim = max(bq->input_limit_ma, (u32)MINI_2S_IINDPM_EXT_MA);
@@ -1740,7 +1905,7 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 		if (state.vindpm_mv != MINI_2S_VINDPM_EXT_MV)
 			regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
 				     MINI_2S_VINDPM_EXT_REG);
-		if (state.iindpm_ma != ext_ilim)
+		if (bq25798_need_iindpm_write(bq, &state, ext_ilim))
 			bq25798_set_input_curr_lim(bq, (int)(ext_ilim * 1000U));
 	}
 
@@ -1913,7 +2078,7 @@ static void bq25798_charge_policy_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&bq->lock);
-	if (bq->removing) {
+	if (bq->removing || bq->suspended) {
 		mutex_unlock(&bq->lock);
 		return;
 	}
@@ -1921,7 +2086,7 @@ static void bq25798_charge_policy_work(struct work_struct *work)
 	prev_state = bq->state;
 	ret = bq25798_apply_power_policy_locked(bq, &delay_ms);
 	new_state = bq->state;
-	if (!bq->removing)
+	if (!bq->removing && !bq->suspended)
 		schedule_delayed_work(&bq->charge_policy_work,
 				      msecs_to_jiffies(delay_ms));
 	mutex_unlock(&bq->lock);
@@ -1998,6 +2163,9 @@ static int bq25798_battery_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		ret = bq25798_set_ichrg_curr(bq, val->intval);
+		if (!ret)
+			bq->charge_current_ma = clamp_t(u32,
+				(u32)max(val->intval, 0) / 1000U, 50U, 1500U);
 		break;
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 		ret = bq25798_set_prechrg_curr(bq, val->intval);
@@ -2301,7 +2469,7 @@ static irqreturn_t bq25798_irq_handler_thread(int irq, void *private)
 	 * apply_power_policy_locked() re-unmasks CHRG_MSK_0=0xF8 after 1000ms.
 	 */
 	mutex_lock(&bq->lock);
-	if (bq->removing) {
+	if (bq->removing || bq->suspended) {
 		mutex_unlock(&bq->lock);
 		return IRQ_HANDLED;
 	}
@@ -3116,7 +3284,7 @@ static ssize_t ship_mode_store(struct device *dev,
 
 	if (!bq)
 		return -ENODEV;
-	if (kstrtoul(buf, 0, &val) || val > 1)
+	if (kstrtoul(buf, 0, &val) || val > 2)
 		return -EINVAL;
 	if (mutex_lock_interruptible(&bq->lock))
 		return -ERESTARTSYS;
@@ -3302,21 +3470,15 @@ static int bq25798_probe(struct i2c_client *client,
 	bq_dev->adc_div_low_kohm = BQ25798_DEFAULT_DIV_LOW_KOHM;
 
 	/*
-	 * /CE (PC14) is driven physically HIGH first so probe starts with
-	 * charging disabled regardless of DT GPIO_ACTIVE_LOW/HIGH flag.
+	 * Request /CE (PC14, GPIO_ACTIVE_LOW in DT) initialized INACTIVE
+	 * (GPIOD_OUT_LOW -> physical PC14 HIGH = 3.3V, charging inhibited)
+	 * and hold it inactive until safe 2S registers are written & verified.
 	 */
-	bq_dev->ce_gpio = devm_gpiod_get_optional(dev, "ce", GPIOD_ASIS);
+	bq_dev->ce_gpio = devm_gpiod_get_optional(dev, "ce", GPIOD_OUT_LOW);
 	if (IS_ERR(bq_dev->ce_gpio))
 		return PTR_ERR(bq_dev->ce_gpio);
-	if (bq_dev->ce_gpio) {
-		int init_val = gpiod_is_active_low(bq_dev->ce_gpio) ? 0 : 1;
-
-		ret = gpiod_direction_output(bq_dev->ce_gpio, init_val);
-		if (ret) {
-			dev_err(dev, "Failed to configure ce-gpios output: %d\n", ret);
-			return ret;
-		}
-	}
+	if (bq_dev->ce_gpio)
+		bq25798_set_ce_gpio(bq_dev, false);
 	bq_dev->qon_gpio = devm_gpiod_get_optional(dev, "qon", GPIOD_IN);
 	if (IS_ERR(bq_dev->qon_gpio)) {
 		if (PTR_ERR(bq_dev->qon_gpio) == -EPROBE_DEFER)
@@ -3367,11 +3529,15 @@ static int bq25798_probe(struct i2c_client *client,
 		return ret;
 	}
 
-	ret = bq25798_mini_2s_init(bq_dev);
+	ret = bq25798_hw_init(bq_dev);
 	if (ret) {
 		dev_err(dev, "failed to initialize 2S charging parameters: %d\n", ret);
+		bq25798_set_ce_gpio(bq_dev, false);
 		return ret;
 	}
+
+	/* Allow initial 15-bit ADC conversion (~24ms/ch) to settle before snapshot */
+	usleep_range(25000, 35000);
 
 	mutex_lock(&bq_dev->lock);
 	bq25798_apply_power_policy_locked(bq_dev, &init_delay_ms);
@@ -3452,6 +3618,7 @@ static int bq25798_probe(struct i2c_client *client,
 		bq_dev->pm_class = NULL;
 	}
 
+	charge_status_device.minor = MISC_DYNAMIC_MINOR;
 	if (misc_register(&charge_status_device) < 0) {
 		dev_err(dev, "Failed to register charge_status misc device\n");
 		ret = -ENOMEM;
@@ -3459,7 +3626,7 @@ static int bq25798_probe(struct i2c_client *client,
 	}
 
 	mutex_lock(&bq_dev->lock);
-	if (!bq_dev->removing)
+	if (!bq_dev->removing && !bq_dev->suspended)
 		schedule_delayed_work(&bq_dev->charge_policy_work,
 				      msecs_to_jiffies(init_delay_ms));
 	mutex_unlock(&bq_dev->lock);
@@ -3511,6 +3678,12 @@ error_out:
 	}
 	cancel_delayed_work_sync(&bq_dev->charge_policy_work);
 	cancel_work_sync(&bq_dev->usb_work);
+	mutex_lock(&bq_dev->lock);
+	if (bq_dev->regmap)
+		bq25798_set_charge_enable(bq_dev, false);
+	else
+		bq25798_set_ce_gpio(bq_dev, false);
+	mutex_unlock(&bq_dev->lock);
 	if (bq == bq_dev)
 		bq = NULL;
 	return ret;
@@ -3563,6 +3736,23 @@ static int bq25798_remove(struct i2c_client *client)
 
 	cancel_delayed_work_sync(&bq_dev->charge_policy_work);
 	cancel_work_sync(&bq_dev->usb_work);
+
+	/*
+	 * Inhibit charging (/CE PC14 HIGH + REG0F.CHRG_EN=0), mask /INT, and
+	 * restore PFM efficiency so unloading bq25798_charger.ko never leaves
+	 * unsupervised charging active without the kernel policy loop.
+	 */
+	mutex_lock(&bq_dev->lock);
+	if (bq_dev->regmap) {
+		bq25798_set_charge_enable(bq_dev, false);
+		regmap_update_bits(bq_dev->regmap, BQ25798_CHRG_CTRL_3,
+				   BQ25798_PFM_FWD_DIS, 0);
+		regmap_write(bq_dev->regmap, BQ25798_CHRG_MSK_0, 0xFF);
+	} else {
+		bq25798_set_ce_gpio(bq_dev, false);
+	}
+	mutex_unlock(&bq_dev->lock);
+
 	if (bq == bq_dev)
 		bq = NULL;
 	return 0;
@@ -3586,20 +3776,96 @@ static void bq25798_shutdown(struct i2c_client *client)
 	cancel_delayed_work_sync(&bq_dev->charge_policy_work);
 	cancel_work_sync(&bq_dev->usb_work);
 
-	if (system_state == SYSTEM_POWER_OFF && bq_dev->regmap) {
-		mutex_lock(&bq_dev->lock);
-		/* Restore light-load PFM efficiency for off-mode standby / charging */
+	mutex_lock(&bq_dev->lock);
+	if (bq_dev->regmap) {
+		/* Inhibit unsupervised charging (/CE PC14 HIGH + CHRG_EN=0) */
+		bq25798_set_charge_enable(bq_dev, false);
+		/* Restore light-load PFM efficiency and mask /INT */
 		regmap_update_bits(bq_dev->regmap, BQ25798_CHRG_CTRL_3,
 				   BQ25798_PFM_FWD_DIS, 0);
-		/* On battery-only poweroff, turn off 16-bit ADC (~1.5mA -> ~15uA) */
-		if (regmap_read(bq_dev->regmap, BQ25798_CHRG_STAT_0, &stat0) == 0 &&
+		regmap_write(bq_dev->regmap, BQ25798_CHRG_MSK_0, 0xFF);
+		/* On battery-only poweroff, turn off 15-bit ADC (~1.5mA -> ~15uA) */
+		if (system_state == SYSTEM_POWER_OFF &&
+		    regmap_read(bq_dev->regmap, BQ25798_CHRG_STAT_0, &stat0) == 0 &&
 		    !(stat0 & (BQ25798_AC1_PRESENT | BQ25798_AC2_PRESENT |
 			       BQ25798_VBUS_PRESENT))) {
 			regmap_write(bq_dev->regmap, BQ25798_ADC_CTRL, 0x00);
 		}
-		mutex_unlock(&bq_dev->lock);
+	} else {
+		bq25798_set_ce_gpio(bq_dev, false);
 	}
+	mutex_unlock(&bq_dev->lock);
 }
+
+static int __maybe_unused bq25798_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq25798_device *bq_dev = i2c_get_clientdata(client);
+
+	if (!bq_dev)
+		return 0;
+
+	mutex_lock(&bq_dev->lock);
+	WRITE_ONCE(bq_dev->suspended, true);
+	if (bq_dev->regmap) {
+		bq25798_set_charge_enable(bq_dev, false);
+		regmap_update_bits(bq_dev->regmap, BQ25798_CHRG_CTRL_3,
+				   BQ25798_PFM_FWD_DIS, 0);
+	} else {
+		bq25798_set_ce_gpio(bq_dev, false);
+	}
+	mutex_unlock(&bq_dev->lock);
+
+	if (bq_dev->irq_requested && client->irq > 0) {
+		if (device_may_wakeup(dev))
+			enable_irq_wake(client->irq);
+		else
+			disable_irq(client->irq);
+	}
+
+	cancel_delayed_work_sync(&bq_dev->charge_policy_work);
+	cancel_work_sync(&bq_dev->usb_work);
+	return 0;
+}
+
+static int __maybe_unused bq25798_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq25798_device *bq_dev = i2c_get_clientdata(client);
+	unsigned int delay_ms = 1000U;
+	int ret = 0;
+
+	if (!bq_dev)
+		return 0;
+
+	mutex_lock(&bq_dev->lock);
+	WRITE_ONCE(bq_dev->suspended, false);
+	bq_dev->state_valid = false;
+	bq_dev->soc.last_update_jiffies = 0;
+	ret = bq25798_hw_init(bq_dev);
+	if (ret) {
+		dev_err(dev, "Failed to re-init BQ25798 on resume: %d\n", ret);
+	} else {
+		usleep_range(25000, 35000);
+		bq25798_apply_power_policy_locked(bq_dev, &delay_ms);
+	}
+	if (!bq_dev->removing)
+		schedule_delayed_work(&bq_dev->charge_policy_work,
+				      msecs_to_jiffies(delay_ms));
+	mutex_unlock(&bq_dev->lock);
+
+	if (bq_dev->irq_requested && client->irq > 0) {
+		if (device_may_wakeup(dev))
+			disable_irq_wake(client->irq);
+		else
+			enable_irq(client->irq);
+	}
+
+	bq25798_notify_psy(bq_dev);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(bq25798_pm_ops, bq25798_suspend, bq25798_resume);
 
 static const struct i2c_device_id bq25798_i2c_ids[] = {
 	{ BQ25798_NAME, 0 },
@@ -3624,6 +3890,7 @@ static struct i2c_driver bq25798_driver = {
 		.name = "bq25798-charger",
 		.of_match_table = bq25798_of_match,
 		.acpi_match_table = ACPI_PTR(bq25798_acpi_match),
+		.pm = &bq25798_pm_ops,
 	},
 	.probe = bq25798_probe,
 	.remove = bq25798_remove,

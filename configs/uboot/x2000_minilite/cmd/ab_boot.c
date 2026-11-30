@@ -58,6 +58,8 @@ struct ab_part_layout {
 	uint32_t kernel_b_cnt;
 	uint32_t rootfs_a_lba;
 	uint32_t rootfs_b_lba;
+	int      rootfs_a_part;
+	int      rootfs_b_part;
 	int      from_gpt;
 };
 
@@ -95,6 +97,16 @@ static block_dev_desc_t *ab_get_mmc_desc(void)
 		printf("AB Boot: Failed to initialize MMC device %d\n", MINI_MMC_DEV);
 		return NULL;
 	}
+	if (mmc->part_config != MMCPART_NOAVAILABLE &&
+	    ((mmc->part_config & PART_ACCESS_MASK) != 0 || mmc->part_num != 0)) {
+		if (mmc_switch_part(MINI_MMC_DEV, 0) != 0) {
+			printf("AB Boot: Failed to switch MMC %d to user area (part 0)\n",
+			       MINI_MMC_DEV);
+			return NULL;
+		}
+		mmc->part_num = 0;
+		init_part(&mmc->block_dev);
+	}
 	return &mmc->block_dev;
 }
 
@@ -126,14 +138,16 @@ static void ab_resolve_partitions(void)
 	int found = 0;
 
 	/* Authoritative 8 MiB-aligned 64 GB eMMC fallback LBAs */
-	g_parts.misc_lba     = LBA_MISC;
-	g_parts.kernel_a_lba = LBA_KERNEL_A;
-	g_parts.kernel_a_cnt = CNT_KERNEL;
-	g_parts.kernel_b_lba = LBA_KERNEL_B;
-	g_parts.kernel_b_cnt = CNT_KERNEL;
-	g_parts.rootfs_a_lba = LBA_ROOTFS_A;
-	g_parts.rootfs_b_lba = LBA_ROOTFS_B;
-	g_parts.from_gpt     = 0;
+	g_parts.misc_lba      = LBA_MISC;
+	g_parts.kernel_a_lba  = LBA_KERNEL_A;
+	g_parts.kernel_a_cnt  = CNT_KERNEL;
+	g_parts.kernel_b_lba  = LBA_KERNEL_B;
+	g_parts.kernel_b_cnt  = CNT_KERNEL;
+	g_parts.rootfs_a_lba  = LBA_ROOTFS_A;
+	g_parts.rootfs_b_lba  = LBA_ROOTFS_B;
+	g_parts.rootfs_a_part = 7;
+	g_parts.rootfs_b_part = 8;
+	g_parts.from_gpt      = 0;
 
 	desc = ab_get_mmc_desc();
 	if (!desc)
@@ -161,10 +175,12 @@ static void ab_resolve_partitions(void)
 				g_parts.kernel_b_cnt = (uint32_t)info.size;
 				found++;
 			} else if (!strcmp((const char *)info.name, "rootfs_a")) {
-				g_parts.rootfs_a_lba = (uint32_t)info.start;
+				g_parts.rootfs_a_lba  = (uint32_t)info.start;
+				g_parts.rootfs_a_part = part;
 				found++;
 			} else if (!strcmp((const char *)info.name, "rootfs_b")) {
-				g_parts.rootfs_b_lba = (uint32_t)info.start;
+				g_parts.rootfs_b_lba  = (uint32_t)info.start;
+				g_parts.rootfs_b_part = part;
 				found++;
 			}
 		}
@@ -189,7 +205,8 @@ static int misc_validate(const misc_info_t *m)
 		return 0;
 	if (m->struct_version != MISC_STRUCT_VERSION)
 		return 0;
-	if ((m->active_a ^ m->active_b) != 1)
+	if (m->active_a > 1U || m->active_b > 1U ||
+	    (m->active_a ^ m->active_b) != 1U)
 		return 0;
 	calc_crc = ab_crc32_ieee(m, offsetof(misc_info_t, crc32));
 	return (m->crc32 == calc_crc) ? 1 : 0;
@@ -231,14 +248,14 @@ static void misc_set_safe_defaults(misc_info_t *m)
 	m->bootable_a = 1;
 	m->successful_a = 1;
 	m->active_a = 1;
-	m->retry_count_a = 1;
+	m->retry_count_a = AB_MAX_TRIES;
 	m->boot_attempts_a = 0;
 
 	/* Slot B defaults to bootable=0 until provisioned */
 	m->bootable_b = 0;
 	m->successful_b = 0;
 	m->active_b = 0;
-	m->retry_count_b = 1;
+	m->retry_count_b = 0;
 	m->boot_attempts_b = 0;
 
 	m->last_boot_slot = 'a';
@@ -368,16 +385,30 @@ static void mark_unbootable_and_switch(misc_info_t *m, char failed_slot)
 {
 	if (failed_slot == 'a') {
 		m->bootable_a = 0;
+		m->successful_a = 0;
 		m->active_a = 0;
 		m->boot_attempts_a = 0;
 		m->active_b = 1;
-		printf("AB Boot: Marked Slot A unbootable, switched active slot to B\n");
+		m->successful_b = 0;
+		m->retry_count_b = AB_MAX_TRIES;
+		m->boot_attempts_b = 0;
+		memset(m->slot_suffix, 0, sizeof(m->slot_suffix));
+		strcpy(m->slot_suffix, "_b");
+		printf("AB Boot: Marked Slot A unbootable, switched active slot to B (unconfirmed, %u tries)\n",
+		       AB_MAX_TRIES);
 	} else {
 		m->bootable_b = 0;
+		m->successful_b = 0;
 		m->active_b = 0;
 		m->boot_attempts_b = 0;
 		m->active_a = 1;
-		printf("AB Boot: Marked Slot B unbootable, switched active slot to A\n");
+		m->successful_a = 0;
+		m->retry_count_a = AB_MAX_TRIES;
+		m->boot_attempts_a = 0;
+		memset(m->slot_suffix, 0, sizeof(m->slot_suffix));
+		strcpy(m->slot_suffix, "_a");
+		printf("AB Boot: Marked Slot B unbootable, switched active slot to A (unconfirmed, %u tries)\n",
+		       AB_MAX_TRIES);
 	}
 }
 
@@ -499,9 +530,14 @@ static void ab_get_mem_args(char *buf, size_t buf_sz)
 
 static int ab_set_bootargs(char slot)
 {
-	const char *root_dev = (slot == 'a') ? "/dev/mmcblk0p7" : "/dev/mmcblk0p8";
+	int part_idx = (slot == 'a') ? g_parts.rootfs_a_part : g_parts.rootfs_b_part;
+	char root_dev[32];
 	char mem_args[192];
 	int n;
+
+	if (part_idx <= 0)
+		part_idx = (slot == 'a') ? 7 : 8;
+	snprintf(root_dev, sizeof(root_dev), "/dev/mmcblk0p%d", part_idx);
 
 	ab_get_mem_args(mem_args, sizeof(mem_args));
 
@@ -516,7 +552,7 @@ static int ab_set_bootargs(char slot)
 
 	setenv("active_slot", (slot == 'a') ? "a" : "b");
 	setenv("slot_suffix", (slot == 'a') ? "_a" : "_b");
-	setenv("root_dev", (char *)root_dev);
+	setenv("root_dev", root_dev);
 	printf("AB Boot: bootargs = %s\n", g_bootargs);
 	return setenv("bootargs", g_bootargs);
 }
@@ -532,12 +568,15 @@ static void ab_hw_watchdog_start(unsigned long timeout_sec)
 	clkgr0 &= ~(CPM_CLKGR_TCU | CPM_CLKGR_RTC);
 	cpm_outl(clkgr0, CPM_CLKGR0);
 
-	/* Stop counter before reprogramming */
-	writel(0U, WDT_BASE + WDT_TCER);
-
-	/* Clear WDT stop bit and any stale interrupt flag in TCU */
-	writel(X2000_TCU_WDT_FLAG_BIT, TCU_BASE + X2000_TCU_TFCR_OFF);
+	/*
+	 * Per X2000 PM §20.4.2.4 (p.654), WDT registers cannot be written while
+	 * TCU_TSSR.WDTS (BIT(16)) is set: clear WDTS in TCU_TSCR FIRST!
+	 */
 	writel(X2000_TCU_WDT_STOP_BIT, TCU_BASE + X2000_TCU_TSCR_OFF);
+	writel(X2000_TCU_WDT_FLAG_BIT, TCU_BASE + X2000_TCU_TFCR_OFF);
+
+	/* Stop counter before reprogramming TDR/TCNT/TCSR */
+	writel(0U, WDT_BASE + WDT_TCER);
 
 	/* Determine RTCCLK source frequency (32768 Hz XTAL vs EXTAL/512 = 46875 Hz) */
 	if (cpm_inl(CPM_OPCR) & OPCR_ERCS)
@@ -564,6 +603,12 @@ static void ab_hw_watchdog_start(unsigned long timeout_sec)
 
 void ab_hw_watchdog_stop(void)
 {
+	uint32_t clkgr0 = cpm_inl(CPM_CLKGR0);
+
+	clkgr0 &= ~(CPM_CLKGR_TCU | CPM_CLKGR_RTC);
+	cpm_outl(clkgr0, CPM_CLKGR0);
+
+	writel(X2000_TCU_WDT_STOP_BIT, TCU_BASE + X2000_TCU_TSCR_OFF);
 	writel(0U, WDT_BASE + WDT_TCER);
 	writel(0U, WDT_BASE + WDT_TCNT);
 	writel(X2000_TCU_WDT_FLAG_BIT, TCU_BASE + X2000_TCU_TFCR_OFF);

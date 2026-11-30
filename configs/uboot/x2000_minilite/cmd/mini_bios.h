@@ -34,7 +34,8 @@ struct x2000_spl_handoff {
  *    - 0x82000000 : Kernel uImage/xImage load buffer (8 MiB)
  *    - 0x84000000 : VPU reserved_mem (23.75 MiB, phys 0x04000000)
  *    - 0x857C0000 : ramoops crash blackbox (256 KiB, phys 0x057C0000, DO NOT CLOBBER!)
- *    - 0x86000000 : Logo staging buffer (2 MiB)
+ *    - 0x86000000 : Logo staging buffer (2 MiB; Stage 1 headless only — Stage 2 MIPI
+ *                   bring-up must add a reserved-memory node in DTS before handoff!)
  * ========================================================================= */
 #define KERNEL_LOAD_ADDR		0x82000000UL
 #define KERNEL_MAX_BYTES		(8U * 1024U * 1024U - 256U)
@@ -49,8 +50,8 @@ struct x2000_spl_handoff {
 #define LOGO_MAX_SECTORS		(LOGO_MAX_BYTES / 512U)
 
 /* =========================================================================
- * 3. Authoritative 15-Partition 64 GB eMMC (59,680 MiB) Fallback LBAs (512B)
- *    Strictly 8 MiB-aligned (matching partitions.tab & board post #25)
+ * 3. Authoritative 15-Partition 64 GB eMMC (59,000 MiB GPT) Fallback LBAs (512B)
+ *    Strictly 8 MiB-aligned (matching partitions.tab: p15 userdata 2368m..58992m)
  * ========================================================================= */
 #define MINI_MMC_DEV			0
 

@@ -39,7 +39,7 @@ do_start()
 
     mkdir -p /dev/pts /dev/shm /dev/snd /var/run
     is_mounted /dev/pts || mount -t devpts -o defaults,gid=5,mode=620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || true
-    is_mounted /dev/shm || mount -t tmpfs -o mode=0777 tmpfs /dev/shm 2>/dev/null || true
+    is_mounted /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
 
     if command -v udevd >/dev/null 2>&1; then
         if [ -w /proc/sys/kernel/hotplug ]; then

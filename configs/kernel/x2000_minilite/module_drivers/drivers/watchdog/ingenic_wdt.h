@@ -34,6 +34,9 @@
 /*Watchdog timer mask Register(TCU_MASK_RD/SET/CLR,0x30/0x34/0x38) bit*/
 #define INGENIC_WDT_TIMER_MASK	BIT(24)
 
+/*Watchdog Enable Register(WDT_ENABLE,0x04)*/
+#define INGENIC_WDT_CLOCK_ENABLE BIT(0)
+
 /*Watchdog Control Register(WDT_CONTROL,0x0C)*/
 #define INGENIC_WDT_CLOCK_RTC	BIT(1)
 #define INGENIC_WDT_CLOCK_CLRZ	BIT(10)
@@ -47,7 +50,7 @@
 #define INGENIC_WDT_CLOCK_DIV_256  (4 << INGENIC_WDT_CLOCK_DIV_SHIFT)
 #define INGENIC_WDT_CLOCK_DIV_1024 (5 << INGENIC_WDT_CLOCK_DIV_SHIFT)
 
-#define DEFAULT_HEARTBEAT (15)
+#define DEFAULT_HEARTBEAT (45)
 #define MAX_HEARTBEAT     (2047)
 
 /*ingenic watchdog drvdata struct*/

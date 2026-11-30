@@ -3,14 +3,18 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/gpio.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/of_address.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/workqueue.h>
 
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
@@ -19,6 +23,7 @@
 #include <linux/mmc/core.h>
 #include <linux/mmc/slot-gpio.h>
 #include "sdhci.h"
+#include "../core/core.h"
 #include "sdhci-ingenic.h"
 
 #define CLK_CTRL
@@ -27,7 +32,15 @@
 #define CAPABILITIES2_SW	0
 
 static LIST_HEAD(manual_list);
+static DEFINE_MUTEX(manual_list_lock);
+static struct clk *g_msc_exck_clk;
 
+/* Driver-internal state bits stored in sdhci_ing->flags (bits 0..2 in header) */
+#define INGENIC_MMC_EXCK_ENABLED	3
+#define INGENIC_MMC_MANUAL_REMOVAL	4
+#define INGENIC_MMC_CLK_ENABLED		5
+
+#ifdef CONFIG_FPGA_TEST
 #ifdef CONFIG_SOC_X2500
 #define CPM_MSC0_CLK_R		(0xB0000068)
 #define CPM_MSC1_CLK_R		(0xB000006c)
@@ -36,88 +49,123 @@ static LIST_HEAD(manual_list);
 #define CPM_MSC1_CLK_R		(0xB00000a4)
 #define CPM_MSC2_CLK_R		(0xB00000a8)
 #endif
-
-#ifdef CONFIG_FPGA_TEST
 #define MSC_CLK_H_FREQ		(0x1 << 20)
 
 static void sdhci_ingenic_fpga_clk(unsigned int clock)
 {
 #define CPM_MSC_CLK_R CPM_MSC0_CLK_R
-//#define CPM_MSC_CLK_R CPM_MSC1_CLK_R
 	unsigned int val;
 
-	if(500000 <= clock){
-		val = readl((const volatile void*)CPM_MSC_CLK_R);
+	if (500000 <= clock) {
+		val = readl((const volatile void *)CPM_MSC_CLK_R);
 		val |= MSC_CLK_H_FREQ;
-		writel(val, (void*)CPM_MSC_CLK_R);
+		writel(val, (void *)CPM_MSC_CLK_R);
 	} else {
-		val = readl((const volatile void*)CPM_MSC_CLK_R);
+		val = readl((const volatile void *)CPM_MSC_CLK_R);
 		val &= ~MSC_CLK_H_FREQ;
-		writel(val, (void*)CPM_MSC_CLK_R);
+		writel(val, (void *)CPM_MSC_CLK_R);
 	}
-	printk("\tclk=%d, CPM_MSC0_CLK_R: %08x\n\n", clock, readl((const volatile void*)CPM_MSC0_CLK_R));
+	printk("\tclk=%d, CPM_MSC0_CLK_R: %08x\n\n", clock,
+	       readl((const volatile void *)CPM_MSC0_CLK_R));
 }
 #endif
 
-static unsigned int sdhci_ingenic_get_cpm_msc(struct sdhci_host *host)
+static void sdhci_ingenic_init_exck_gate_locked(void)
 {
-	char msc_ioaddr[16];
-	unsigned int cpm_msc = 0;
+	struct clk *clk_mux0;
+	struct clk_hw *hw;
+	struct clk_mux *mux0;
+	struct clk *gate;
 
-	sprintf(msc_ioaddr, "0x%x", (unsigned int)host->ioaddr);
-#ifdef CONFIG_SOC_X2500
-	if (!strcmp(msc_ioaddr, "0xb3450000"))
-		cpm_msc = CPM_MSC0_CLK_R;
-	if (!strcmp(msc_ioaddr, "0xb3070000"))
-		cpm_msc = CPM_MSC1_CLK_R;
-#else
-	if (!strcmp(msc_ioaddr, "0xb3450000"))
-		cpm_msc = CPM_MSC0_CLK_R;
-	if (!strcmp(msc_ioaddr, "0xb3460000"))
-		cpm_msc = CPM_MSC1_CLK_R;
-	if (!strcmp(msc_ioaddr, "0xb3490000"))
-		cpm_msc = CPM_MSC2_CLK_R;
-#endif
-	return cpm_msc;
+	if (!IS_ERR_OR_NULL(g_msc_exck_clk))
+		return;
+
+	clk_mux0 = clk_get(NULL, "mux_msc0");
+	if (IS_ERR_OR_NULL(clk_mux0))
+		return;
+
+	hw = __clk_get_hw(clk_mux0);
+	if (!hw) {
+		clk_put(clk_mux0);
+		return;
+	}
+
+	mux0 = to_clk_mux(hw);
+	if (!mux0 || !mux0->reg) {
+		clk_put(clk_mux0);
+		return;
+	}
+
+	/*
+	 * Register CPM_MSC0CDR[21] (MSC_EXCK_E) as a CCF gate clock sharing
+	 * the exact CPM ctx->lock spinlock so <=400kHz EXCLK source gating
+	 * across MSC0/MSC1/MSC2 never performs unlocked raw MMIO RMWs.
+	 */
+	gate = clk_register_gate(NULL, "gate_msc_exck", "ext", 0,
+				 mux0->reg, 21, 0, mux0->lock);
+	clk_put(clk_mux0);
+	if (IS_ERR_OR_NULL(gate))
+		return;
+
+	if (clk_prepare(gate) == 0)
+		g_msc_exck_clk = gate;
+}
+
+static void sdhci_ingenic_cpm_rmw(struct sdhci_ingenic *sdhci_ing,
+				  u32 clr_mask, u32 set_mask)
+{
+	struct clk_hw *hw;
+	struct clk_mux *mux;
+	unsigned long flags = 0;
+	u32 val;
+
+	if (!sdhci_ing || IS_ERR_OR_NULL(sdhci_ing->clk_mux))
+		return;
+
+	hw = __clk_get_hw(sdhci_ing->clk_mux);
+	if (!hw)
+		return;
+
+	mux = to_clk_mux(hw);
+	if (!mux || !mux->reg)
+		return;
+
+	if (mux->lock)
+		spin_lock_irqsave(mux->lock, flags);
+
+	val = readl(mux->reg);
+	val = (val & ~clr_mask) | set_mask;
+	writel(val, mux->reg);
+
+	if (mux->lock)
+		spin_unlock_irqrestore(mux->lock, flags);
 }
 
 /**
  * sdhci_ingenic_en_msc_tuning - Enable MSC controller RX phase hardware tuning
  */
-static void sdhci_ingenic_en_msc_tuning(struct sdhci_host *host, unsigned int cpm_msc)
+static void sdhci_ingenic_en_msc_tuning(struct sdhci_host *host,
+					struct sdhci_ingenic *sdhci_ing)
 {
 	unsigned char timing = host->mmc->ios.timing;
-
-	if (!cpm_msc)
-		return;
 
 	if (timing == MMC_TIMING_UHS_SDR50 ||
 	    timing == MMC_TIMING_UHS_SDR104 ||
 	    timing == MMC_TIMING_MMC_HS400 ||
 	    timing == MMC_TIMING_MMC_HS200) {
-		*(volatile unsigned int *)cpm_msc &= ~(0x1 << 20);
+		sdhci_ingenic_cpm_rmw(sdhci_ing, BIT(20), 0);
 	}
 }
 
-static void sdhci_ingenic_sel_rx_phase(unsigned int cpm_msc)
+static void sdhci_ingenic_sel_rx_phase(struct sdhci_ingenic *sdhci_ing)
 {
-	if (!cpm_msc)
-		return;
-
-	*(volatile unsigned int *)cpm_msc |= (0x1 << 20); /* TUNING_DIS: software RX phase */
-
-	*(volatile unsigned int *)cpm_msc &= ~(0x7 << 17);
-	*(volatile unsigned int *)cpm_msc |= (0x7 << 17);
+	/* TUNING_DIS (bit 20): software RX phase 315/325 deg */
+	sdhci_ingenic_cpm_rmw(sdhci_ing, 0x7U << 17, BIT(20) | (0x7U << 17));
 }
 
-static void sdhci_ingenic_sel_tx_phase(unsigned int cpm_msc)
+static void sdhci_ingenic_sel_tx_phase(struct sdhci_ingenic *sdhci_ing)
 {
-	if (!cpm_msc)
-		return;
-
-	*(volatile unsigned int *)cpm_msc &= ~(0x3 << 15);
-/*	*(volatile unsigned int*)cpm_msc |= (0x2 << 15); // 180  100M OK*/
-	*(volatile unsigned int *)cpm_msc |= (0x3 << 15);
+	sdhci_ingenic_cpm_rmw(sdhci_ing, 0x3U << 15, 0x3U << 15);
 }
 
 /**
@@ -132,31 +180,38 @@ static void sdhci_ingenic_set_clock(struct sdhci_host *host, unsigned int clock)
 {
 #ifndef CONFIG_FPGA_TEST
 	struct sdhci_ingenic *sdhci_ing = sdhci_priv(host);
-	unsigned int cpm_msc = sdhci_ingenic_get_cpm_msc(host);
 	unsigned char timing = host->mmc->ios.timing;
 	char clkname[16];
 
-	if (clock == 0) {
+	if (clock == 0)
 		return;
-	}
 
 	sdhci_set_clock(host, clock);
 
 	if (!sdhci_ing->clk_mux) {
-		sprintf(clkname, "mux_msc%d", sdhci_ing->pdev->id);
+		snprintf(clkname, sizeof(clkname), "mux_msc%d", sdhci_ing->pdev->id);
 		sdhci_ing->clk_mux = clk_get(NULL, clkname);
 	}
 
 	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mux)) {
 		if (clock > 400000) {
-			clk_set_parent(sdhci_ing->clk_mux, sdhci_ing->clk_mpll);
+			if (!IS_ERR_OR_NULL(sdhci_ing->clk_mpll))
+				clk_set_parent(sdhci_ing->clk_mux, sdhci_ing->clk_mpll);
+			clk_set_rate(sdhci_ing->clk_cgu, clock);
+			if (test_and_clear_bit(INGENIC_MMC_EXCK_ENABLED, &sdhci_ing->flags) &&
+			    !IS_ERR_OR_NULL(g_msc_exck_clk))
+				clk_disable(g_msc_exck_clk);
 		} else {
-			clk_set_parent(sdhci_ing->clk_mux, sdhci_ing->clk_ext);
-			*(volatile unsigned int *)0xB0000068 |= 1 << 21;
+			if (!IS_ERR_OR_NULL(g_msc_exck_clk) &&
+			    !test_and_set_bit(INGENIC_MMC_EXCK_ENABLED, &sdhci_ing->flags))
+				clk_enable(g_msc_exck_clk);
+			if (!IS_ERR_OR_NULL(sdhci_ing->clk_ext))
+				clk_set_parent(sdhci_ing->clk_mux, sdhci_ing->clk_ext);
+			clk_set_rate(sdhci_ing->clk_cgu, clock);
 		}
+	} else {
+		clk_set_rate(sdhci_ing->clk_cgu, clock);
 	}
-
-	clk_set_rate(sdhci_ing->clk_cgu, clock);
 
 	if (timing == MMC_TIMING_MMC_HS200 ||
 	    timing == MMC_TIMING_MMC_HS400 ||
@@ -164,12 +219,12 @@ static void sdhci_ingenic_set_clock(struct sdhci_host *host, unsigned int clock)
 	    timing == MMC_TIMING_UHS_SDR50) {
 		/* RX phase select / hardware tuning */
 		if (sdhci_ing->pdata->enable_cpm_rx_tuning == 1)
-			sdhci_ingenic_sel_rx_phase(cpm_msc);
+			sdhci_ingenic_sel_rx_phase(sdhci_ing);
 		else
-			sdhci_ingenic_en_msc_tuning(host, cpm_msc);
+			sdhci_ingenic_en_msc_tuning(host, sdhci_ing);
 		/* TX phase select */
 		if (sdhci_ing->pdata->enable_cpm_tx_tuning == 1)
-			sdhci_ingenic_sel_tx_phase(cpm_msc);
+			sdhci_ingenic_sel_tx_phase(sdhci_ing);
 	}
 #else //CONFIG_FPGA_TEST
 	sdhci_ingenic_fpga_clk(clock);
@@ -304,12 +359,39 @@ static void ingenic_mmc_get_gpio(struct device_node *np, struct ingenic_mmc_pin 
 static inline void ingenic_mmc_clk_onoff(struct sdhci_ingenic *ingenic_ing, unsigned int on)
 {
 	if (on) {
-		clk_prepare_enable(ingenic_ing->clk_cgu);
-		clk_prepare_enable(ingenic_ing->clk_gate);
+		if (!test_and_set_bit(INGENIC_MMC_CLK_ENABLED, &ingenic_ing->flags)) {
+			clk_prepare_enable(ingenic_ing->clk_cgu);
+			clk_prepare_enable(ingenic_ing->clk_gate);
+		}
 	} else {
-		clk_disable_unprepare(ingenic_ing->clk_cgu);
-		clk_disable_unprepare(ingenic_ing->clk_gate);
+		if (test_and_clear_bit(INGENIC_MMC_EXCK_ENABLED, &ingenic_ing->flags) &&
+		    !IS_ERR_OR_NULL(g_msc_exck_clk))
+			clk_disable(g_msc_exck_clk);
+		if (test_and_clear_bit(INGENIC_MMC_CLK_ENABLED, &ingenic_ing->flags)) {
+			clk_disable_unprepare(ingenic_ing->clk_cgu);
+			clk_disable_unprepare(ingenic_ing->clk_gate);
+		}
 	}
+}
+
+static void sdhci_ingenic_select_pinctrl(struct sdhci_ingenic *sdhci_ing,
+					 const char *state_name)
+{
+	struct pinctrl *p;
+	struct pinctrl_state *state;
+
+	if (!sdhci_ing || !sdhci_ing->dev)
+		return;
+
+	p = pinctrl_get(sdhci_ing->dev);
+	if (IS_ERR_OR_NULL(p))
+		return;
+
+	state = pinctrl_lookup_state(p, state_name);
+	if (!IS_ERR_OR_NULL(state))
+		pinctrl_select_state(p, state);
+
+	pinctrl_put(p);
 }
 
 /**
@@ -325,17 +407,18 @@ int ingenic_mmc_manual_detect(int index, int on)
 	struct sdhci_ingenic *sdhci_ing = NULL;
 	struct sdhci_host *host;
 	struct list_head *pos;
+	unsigned long irqflags;
 
+	mutex_lock(&manual_list_lock);
 	list_for_each(pos, &manual_list) {
 		sdhci_ing = list_entry(pos, struct sdhci_ingenic, list);
-		if (sdhci_ing->pdev->id == index) {
+		if (sdhci_ing->pdev->id == index)
 			break;
-		} else {
-			sdhci_ing = NULL;
-		}
+		sdhci_ing = NULL;
 	}
 
 	if (!sdhci_ing) {
+		mutex_unlock(&manual_list_lock);
 		printk("no manual card detect\n");
 		return -1;
 	}
@@ -343,25 +426,38 @@ int ingenic_mmc_manual_detect(int index, int on)
 	host = sdhci_ing->host;
 
 	if (on) {
-		dev_err(&sdhci_ing->pdev->dev, "card insert manually\n");
+		dev_info(&sdhci_ing->pdev->dev, "card insert manually\n");
 		set_bit(INGENIC_MMC_CARD_PRESENT, &sdhci_ing->flags);
 #ifdef CLK_CTRL
 		ingenic_mmc_clk_onoff(sdhci_ing, 1);
 #endif
+		sdhci_ingenic_select_pinctrl(sdhci_ing, "enable");
+
+		spin_lock_irqsave(&host->lock, irqflags);
 		host->flags &= ~SDHCI_DEVICE_DEAD;
 		host->quirks |= SDHCI_QUIRK_BROKEN_CARD_DETECTION;
-		mmc_detect_change(sdhci_ing->host->mmc, 0);
+		spin_unlock_irqrestore(&host->lock, irqflags);
+
+		mmc_detect_change(host->mmc, 0);
 	} else {
-		dev_err(&sdhci_ing->pdev->dev, "card remove manually\n");
+		dev_info(&sdhci_ing->pdev->dev, "card remove manually\n");
 		clear_bit(INGENIC_MMC_CARD_PRESENT, &sdhci_ing->flags);
 
+		spin_lock_irqsave(&host->lock, irqflags);
 		host->flags |= SDHCI_DEVICE_DEAD;
 		host->quirks &= ~SDHCI_QUIRK_BROKEN_CARD_DETECTION;
-		mmc_detect_change(sdhci_ing->host->mmc, 0);
+		spin_unlock_irqrestore(&host->lock, irqflags);
+
+		mmc_detect_change(host->mmc, 0);
+		if (current_work() != &host->mmc->detect.work)
+			flush_delayed_work(&host->mmc->detect);
+
+		sdhci_ingenic_select_pinctrl(sdhci_ing, "disable");
 #ifdef CLK_CTRL
 		ingenic_mmc_clk_onoff(sdhci_ing, 0);
 #endif
 	}
+	mutex_unlock(&manual_list_lock);
 
 	return 0;
 }
@@ -378,19 +474,21 @@ int ingenic_mmc_clk_ctrl(int index, int on)
 	struct list_head *pos;
 
 #ifdef CLK_CTRL
+	mutex_lock(&manual_list_lock);
 	list_for_each(pos, &manual_list) {
 		sdhci_ing = list_entry(pos, struct sdhci_ingenic, list);
 		if (sdhci_ing->pdev->id == index)
 			break;
-		else
-			sdhci_ing = NULL;
+		sdhci_ing = NULL;
 	}
 
 	if (!sdhci_ing) {
+		mutex_unlock(&manual_list_lock);
 		printk("no manual card detect\n");
 		return -1;
 	}
 	ingenic_mmc_clk_onoff(sdhci_ing, on);
+	mutex_unlock(&manual_list_lock);
 #endif
 	return 0;
 }
@@ -431,6 +529,10 @@ static int sdhci_ingenic_parse_dt(struct device *dev,
 
 	/* get the card detection method */
 	if (of_get_property(np, "broken-cd", NULL)) {
+		pdata->cd_type = SDHCI_INGENIC_CD_NONE;
+	}
+
+	if (of_property_read_bool(np, "ingenic,removal-manual")) {
 		pdata->cd_type = SDHCI_INGENIC_CD_NONE;
 	}
 
@@ -513,8 +615,16 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 	}
 	sdhci_ing->clk_ext = clk_get(NULL, "ext");
 	sdhci_ing->clk_mpll = clk_get(NULL, "mpll");
-	sprintf(clkname, "mux_msc%d", pdev->id);
+	snprintf(clkname, sizeof(clkname), "mux_msc%d", pdev->id);
 	sdhci_ing->clk_mux = clk_get(NULL, clkname);
+
+	mutex_lock(&manual_list_lock);
+	sdhci_ingenic_init_exck_gate_locked();
+	mutex_unlock(&manual_list_lock);
+
+	if (pdev->dev.of_node &&
+	    of_property_read_bool(pdev->dev.of_node, "ingenic,removal-manual"))
+		set_bit(INGENIC_MMC_MANUAL_REMOVAL, &sdhci_ing->flags);
 
 	ingenic_mmc_clk_onoff(sdhci_ing, 1);
 
@@ -525,22 +635,19 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 
 	host->ioaddr = of_iomap(pdev->dev.of_node, 0);
 	if (!host->ioaddr) {
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_put_clks;
 	}
 
 	platform_set_drvdata(pdev, host);
 
 	/*
-	 * Register SDIO manual-detect list when ingenic,sdio_clk is set.
 	 * Only invoke legacy ingenic_sdio_wlan_init() when a bcmdhd/rtl child
 	 * node is present in DT; otherwise wifi_data.wifi_reset stays 0 and
 	 * ingenic_sdio_wlan_init() would erroneously claim GPIO_PA(0) (VIC_D0).
 	 */
-	if (pdata->sdio_clk) {
-		if (of_get_child_count(pdev->dev.of_node) > 0)
-			ingenic_sdio_wlan_init(&pdev->dev, pdev->id);
-		list_add(&(sdhci_ing->list), &manual_list);
-	}
+	if (pdata->sdio_clk && of_get_child_count(pdev->dev.of_node) > 0)
+		ingenic_sdio_wlan_init(&pdev->dev, pdev->id);
 
 	if (pdata->sdr_v18 > 0 &&
 	    devm_gpio_request(dev, pdata->sdr_v18, "sdr-v18")) {
@@ -580,9 +687,18 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 	/* TODO:SoCs need BROKEN_ADMA_ZEROLEN_DESC */
 /*	host->quirks |= SDHCI_QUIRK_BROKEN_ADMA_ZEROLEN_DESC;*/
 
-	if (pdata->cd_type == SDHCI_INGENIC_CD_NONE ||
-	    pdata->cd_type == SDHCI_INGENIC_CD_PERMANENT)
+	if (test_bit(INGENIC_MMC_MANUAL_REMOVAL, &sdhci_ing->flags)) {
+		/*
+		 * Manual card-detect (WiFi SDIO): keep MMC_CAP_NEEDS_POLL off
+		 * for 0 Hz idle polling and skip prescan powerup while WiFi is
+		 * powered off at 0V until ingenic_mmc_manual_detect(id, 1).
+		 */
+		host->flags |= SDHCI_DEVICE_DEAD;
+		host->mmc->caps2 |= MMC_CAP2_NO_PRESCAN_POWERUP;
+	} else if (pdata->cd_type == SDHCI_INGENIC_CD_NONE ||
+		   pdata->cd_type == SDHCI_INGENIC_CD_PERMANENT) {
 		host->quirks |= SDHCI_QUIRK_BROKEN_CARD_DETECTION;
+	}
 
 	if (pdata->cd_type == SDHCI_INGENIC_CD_PERMANENT)
 		host->mmc->caps = MMC_CAP_NONREMOVABLE;
@@ -612,7 +728,7 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 		dev_err(dev, "mmc_of_parse() failed\n");
 		pm_runtime_forbid(&pdev->dev);
 		pm_runtime_get_noresume(&pdev->dev);
-		return ret;
+		goto err_unmap;
 	}
 
 	sdhci_enable_v4_mode(host);
@@ -621,20 +737,44 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 		dev_err(dev, "sdhci_add_host() failed\n");
 		pm_runtime_forbid(&pdev->dev);
 		pm_runtime_get_noresume(&pdev->dev);
-		return ret;
+		goto err_unmap;
 	}
 
 	/* enable card inserted and unplug wake-up system */
 	if (host->mmc->slot.cd_irq > 0)
 		enable_irq_wake(host->mmc->slot.cd_irq);
-#ifdef CONFIG_PM_RUNTIME
-	if (pdata->cd_type != SDHCI_INGENIC_CD_INTERNAL) {
-		clk_disable_unprepare(sdhci_ing->clk_cgu);
-		/* clk_disable_unprepare(sdhci_ing->clk_gate); */
+
+	mutex_lock(&manual_list_lock);
+	if (test_bit(INGENIC_MMC_MANUAL_REMOVAL, &sdhci_ing->flags) &&
+	    pdata->cd_type == SDHCI_INGENIC_CD_NONE) {
+		flush_delayed_work(&host->mmc->detect);
+		sdhci_ingenic_select_pinctrl(sdhci_ing, "disable");
+		ingenic_mmc_clk_onoff(sdhci_ing, 0);
 	}
-#endif
+	if (pdata->sdio_clk)
+		list_add(&sdhci_ing->list, &manual_list);
+	mutex_unlock(&manual_list_lock);
 
 	return 0;
+
+err_unmap:
+#ifdef CONFIG_PM_RUNTIME
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+#endif
+	if (pdata->sdio_clk && of_get_child_count(pdev->dev.of_node) > 0)
+		ingenic_sdio_wlan_deinit(&pdev->dev);
+	iounmap(host->ioaddr);
+err_put_clks:
+	ingenic_mmc_clk_onoff(sdhci_ing, 0);
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mux))
+		clk_put(sdhci_ing->clk_mux);
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mpll))
+		clk_put(sdhci_ing->clk_mpll);
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_ext))
+		clk_put(sdhci_ing->clk_ext);
+	sdhci_free_host(host);
+	return ret;
 }
 
 static int sdhci_ingenic_remove(struct platform_device *pdev)
@@ -643,28 +783,34 @@ static int sdhci_ingenic_remove(struct platform_device *pdev)
 	struct sdhci_ingenic *sdhci_ing = sdhci_priv(host);
 	struct sdhci_ingenic_pdata *pdata = sdhci_ing->pdata;
 
+	if (pdata->sdio_clk) {
+		mutex_lock(&manual_list_lock);
+		list_del_init(&sdhci_ing->list);
+		mutex_unlock(&manual_list_lock);
+	}
+
 	if (sdhci_ing->ext_cd_irq)
 		free_irq(sdhci_ing->ext_cd_irq, sdhci_ing);
 
-#ifdef CONFIG_PM_RUNTIME
-	if (pdata->cd_type != SDHCI_INGENIC_CD_INTERNAL) {
-		/* clk_prepare_enable(sdhci_ing->clk_gate); */
-		clk_prepare_enable(sdhci_ing->clk_cgu);
-	}
-#endif
+	ingenic_mmc_clk_onoff(sdhci_ing, 1);
 	sdhci_remove_host(host, 1);
 
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 
-	clk_disable_unprepare(sdhci_ing->clk_cgu);
-	/* clk_disable_unprepare(sdhci_ing->clk_gate); */
+	ingenic_mmc_clk_onoff(sdhci_ing, 0);
 
-	if (pdata->sdio_clk) {
-		list_del(&sdhci_ing->list);
-		if (of_get_child_count(pdev->dev.of_node) > 0)
-			ingenic_sdio_wlan_deinit(&pdev->dev);
-	}
+	if (pdata->sdio_clk && of_get_child_count(pdev->dev.of_node) > 0)
+		ingenic_sdio_wlan_deinit(&pdev->dev);
+
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mux))
+		clk_put(sdhci_ing->clk_mux);
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mpll))
+		clk_put(sdhci_ing->clk_mpll);
+	if (!IS_ERR_OR_NULL(sdhci_ing->clk_ext))
+		clk_put(sdhci_ing->clk_ext);
+
+	iounmap(host->ioaddr);
 	sdhci_free_host(host);
 	platform_set_drvdata(pdev, NULL);
 
@@ -703,8 +849,8 @@ static void sdhci_ingenic_shutdown(struct platform_device *pdev)
 	    !(mmc->caps & MMC_CAP_NONREMOVABLE))
 		return;
 
-	clk_prepare_enable(sdhci_ing->clk_cgu);
-	clk_prepare_enable(sdhci_ing->clk_gate);
+	mmc_claim_host(mmc);
+	ingenic_mmc_clk_onoff(sdhci_ing, 1);
 
 	/*
 	 * mmc_bus_shutdown() already ran mmc_power_off(), resetting SDHCI and
@@ -726,33 +872,42 @@ static void sdhci_ingenic_shutdown(struct platform_device *pdev)
 	sdhci_writel(host, SDHCI_INT_ALL_MASK, SDHCI_INT_STATUS);
 
 	timeout = 1000;
-	while ((sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT) && --timeout)
+	while ((sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT) &&
+	       --timeout > 0)
 		udelay(10);
 
-	/* Send CMD0 (MMC_GO_IDLE_STATE, arg=0) directly to reset eMMC to Idle */
-	sdhci_writel(host, 0, SDHCI_ARGUMENT);
-	sdhci_writew(host, SDHCI_MAKE_CMD(MMC_GO_IDLE_STATE, SDHCI_CMD_RESP_NONE),
-		     SDHCI_COMMAND);
+	if (timeout <= 0) {
+		dev_warn(&pdev->dev,
+			 "eMMC shutdown CMD_INHIBIT timeout, skipping CMD0\n");
+	} else {
+		/* Send CMD0 (MMC_GO_IDLE_STATE, arg=0) directly to reset eMMC to Idle */
+		sdhci_writel(host, 0, SDHCI_ARGUMENT);
+		sdhci_writew(host,
+			     SDHCI_MAKE_CMD(MMC_GO_IDLE_STATE, SDHCI_CMD_RESP_NONE),
+			     SDHCI_COMMAND);
 
-	timeout = 2000;
-	intstat = 0;
-	while (--timeout) {
-		intstat = sdhci_readl(host, SDHCI_INT_STATUS);
-		if (intstat & (SDHCI_INT_RESPONSE | SDHCI_INT_ERROR_MASK))
-			break;
-		udelay(10);
+		timeout = 2000;
+		intstat = 0;
+		while (--timeout > 0) {
+			intstat = sdhci_readl(host, SDHCI_INT_STATUS);
+			if (intstat & (SDHCI_INT_RESPONSE | SDHCI_INT_ERROR_MASK))
+				break;
+			udelay(10);
+		}
+		sdhci_writel(host, intstat, SDHCI_INT_STATUS);
+		if (timeout <= 0 || (intstat & SDHCI_INT_ERROR_MASK))
+			dev_warn(&pdev->dev,
+				 "eMMC shutdown CMD0 status=0x%08x timeout=%d\n",
+				 intstat, timeout);
+		mdelay(2);
 	}
-	sdhci_writel(host, intstat, SDHCI_INT_STATUS);
-	if (timeout == 0 || (intstat & SDHCI_INT_ERROR_MASK))
-		dev_warn(&pdev->dev, "eMMC shutdown CMD0 status=0x%08x timeout=%d\n",
-			 intstat, timeout);
-	mdelay(2);
 
 	/* Also pulse RST_n if a hardware reset GPIO is configured in DT */
 	if (pdata->gpio && gpio_is_valid(pdata->gpio->rst.num))
 		ingenic_sdhci_hwreset(host);
 
 	sdhci_reset(host, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+	mmc_release_host(mmc);
 }
 
 #ifdef CONFIG_PM
@@ -761,6 +916,9 @@ static int sdhci_ingenic_suspend(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_ingenic *sdhci_ing = sdhci_priv(host);
 	int ret = 0;
+
+	if (!test_bit(INGENIC_MMC_CLK_ENABLED, &sdhci_ing->flags))
+		return 0;
 
 	ret = sdhci_suspend_host(host);
 
@@ -772,6 +930,9 @@ static int sdhci_ingenic_resume(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_ingenic *sdhci_ing = sdhci_priv(host);
+
+	if (!test_bit(INGENIC_MMC_CLK_ENABLED, &sdhci_ing->flags))
+		return 0;
 
 	clk_prepare_enable(sdhci_ing->clk_gate);
 	return sdhci_resume_host(host);

@@ -17,8 +17,9 @@ etc/init.d/S11module_driver_default
 etc/init.d/S20urandom
 etc/init.d/S21haveged
 
-# Unused NFS/RPC portmapper (NFS disabled on x2000_minilite).
+# Unused NFS/RPC portmapper and D-Bus init scripts (disabled on x2000_minilite).
 etc/init.d/S30rpcbind
+etc/init.d/S30dbus
 
 # Vendor NAND/MMC mount helpers (replaced by 3-domain A/B S20mount).
 etc/init.d/S21mount_ubifs
@@ -34,19 +35,22 @@ etc/init.d/S41bt_bsa_download_firmware
 etc/init.d/S43wifi_bcm_init_config
 etc/init.d/S44wifi_bcm_up
 
-# Vendor AIC8800 autostart scripts, unused helpers, dead uClibc lbh_server,
-# and unused USB firmware / broken bluetooth link installed by
-# vendor/wireless/aicsemi/aic8800d80/Makefile (S60WiFi controls WiFi).
+# Vendor AIC8800 autostart scripts, unused helpers, entire vendor aic_fw dir
+# (pruned before fs_overlay/x2000_minilite/lib/firmware/aic_fw installs the
+# exact 15 clean firmware/config files), unused bt_test, USB firmware, and
+# broken bluetooth/tmp links installed by vendor Makefiles.
 etc/init.d/S52wifi_aic_init_config
 etc/init.d/S53bt_aic_download_firmware
 etc/init.d/S54wifi_aic_up
-lib/firmware/aic_fw/lbh_server
+lib/firmware/aic_fw
 lib/firmware/aic_usb_fw
+usr/bin/bt_test
 usr/bin/bt_enable_aic.sh
 usr/bin/wifi_up.sh
 usr/bin/wifi_down.sh
 usr/bin/get_burn_partition_macaddr.sh
 var/lib/bluetooth
+tmp/tmp
 
 # Common Darwin USB script (replaced by x2000_minilite S85USB composite gadget).
 etc/init.d/S70USB

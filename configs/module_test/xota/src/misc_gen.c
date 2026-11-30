@@ -10,6 +10,21 @@
 #include <string.h>
 #include "misc_info.h"
 
+static void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s [--single-slot | --dual-slot-ready] [--1m] -o <misc.img>\n"
+            "\n"
+            "Options:\n"
+            "  --single-slot      Factory default: mark only Slot A bootable & successful\n"
+            "                     (System, App, Resource: A=1/1 active, B=0/0 unprovisioned)\n"
+            "  --dual-slot-ready  Mark both Slot A and Slot B bootable & successful (A active)\n"
+            "  --1m               Emit full 1 MiB misc image (default: 64 KiB)\n"
+            "  -o <misc.img>      Output image file path\n"
+            "  -h, --help         Show this help message\n",
+            prog);
+}
+
 int main(int argc, char *argv[])
 {
     const char *out_path = NULL;
@@ -20,17 +35,26 @@ int main(int argc, char *argv[])
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dual-slot-ready") == 0) {
             dual_slot_ready = 1;
+        } else if (strcmp(argv[i], "--single-slot") == 0) {
+            dual_slot_ready = 0;
         } else if (strcmp(argv[i], "--1m") == 0) {
             img_size = MISC_PART_SIZE;
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
-        } else if (argv[i][0] != '-') {
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Error: Unknown option '%s'\n\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        } else {
             out_path = argv[i];
         }
     }
 
     if (!out_path) {
-        fprintf(stderr, "Usage: %s [--dual-slot-ready] [--1m] -o <misc.img>\n", argv[0]);
+        print_usage(argv[0]);
         return 1;
     }
 
@@ -82,7 +106,14 @@ int main(int argc, char *argv[])
     fclose(fp);
     free(buf);
 
-    printf("Generated misc image: %s (%zu B, seq=%u, crc32=0x%08x, slot_b_bootable=%u)\n",
-           out_path, img_size, m.sequence_num, m.crc32, m.bootable_b);
+    printf("Generated misc image: %s (%zu B, mode=%s, seq=%u, crc32=0x%08x, "
+           "sys_a=%u/%u, sys_b=%u/%u, app_b=%u/%u, res_b=%u/%u)\n",
+           out_path, img_size,
+           dual_slot_ready ? "dual-slot-ready" : "single-slot-a-only",
+           m.sequence_num, m.crc32,
+           m.bootable_a, m.successful_a,
+           m.bootable_b, m.successful_b,
+           m.app_slot.bootable_b, m.app_slot.successful_b,
+           m.res_slot.bootable_b, m.res_slot.successful_b);
     return 0;
 }

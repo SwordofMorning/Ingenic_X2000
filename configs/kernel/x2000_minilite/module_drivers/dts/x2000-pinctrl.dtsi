@@ -159,6 +159,13 @@
 		msc1_4bit: msc1-4bit {
 			ingenic,pinmux = <&gpd 8 13>;
 			ingenic,pinmux-funcsel = <PINCTL_FUNCTION0>;
+			ingenic,pincfg = <&gpd 8 8 PINCFG_PACK(PINCTL_CFG_BIAS_HIGH_IMPEDANCE, 1)>, \
+					 <&gpd 9 13 PINCFG_PACK(PINCTL_CFG_BIAS_PULL_UP, 1)>;
+		};
+		msc1_4bit_off: msc1-4bit-off {
+			ingenic,pinmux = <&gpd 8 13>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCINPUT>;
+			ingenic,pincfg = <&gpd 8 13 PINCFG_PACK(PINCTL_CFG_BIAS_PULL_DOWN, 1)>;
 		};
 	};
 

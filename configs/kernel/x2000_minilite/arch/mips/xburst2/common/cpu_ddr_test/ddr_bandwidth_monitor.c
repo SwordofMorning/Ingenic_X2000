@@ -84,7 +84,7 @@ static int set_mon_chn(struct ddr_dbw_monitor *monitors, int chn)
 	if (!mon_chn)
 		return -EINVAL;
 
-	monitors->ch = mon_chn;
+	WRITE_ONCE(monitors->ch, mon_chn);
 
 	return 0;
 }
@@ -133,7 +133,10 @@ static void ddr_stat_output(struct ddr_statistics *ddr)
 	if (!period)
 		return;
 
-#define occupancy_show(title, chn, id) do { \
+#define occupancy_show(id) do { \
+		struct ddr_mon_chan *mc = READ_ONCE(ddr->dbw_monitors[id].ch); \
+		const char *title = mc ? mc->desc : "unknown"; \
+		int chn = mc ? mc->chn : -1; \
 		uint64_t w_occupancy = (uint64_t)ddr->dbw_monitors[id].write * ddr->pkg_cnt_to_cycle; \
 		uint64_t r_occupancy = (uint64_t)ddr->dbw_monitors[id].read * ddr->pkg_cnt_to_cycle; \
 		uint64_t d = 100000ULL * w_occupancy; \
@@ -150,21 +153,23 @@ static void ddr_stat_output(struct ddr_statistics *ddr)
 		       title, chn, (unsigned long long)hi, \
 		       (unsigned long long)(d - hi * 1000)); \
 	} while (0)
-	occupancy_show(ddr->dbw_monitors[0].ch->desc, ddr->dbw_monitors[0].ch->chn, 0);
-	occupancy_show(ddr->dbw_monitors[1].ch->desc, ddr->dbw_monitors[1].ch->chn, 1);
-	occupancy_show(ddr->dbw_monitors[2].ch->desc, ddr->dbw_monitors[2].ch->chn, 2);
-	occupancy_show(ddr->dbw_monitors[3].ch->desc, ddr->dbw_monitors[3].ch->chn, 3);
+	occupancy_show(0);
+	occupancy_show(1);
+	occupancy_show(2);
+	occupancy_show(3);
 #undef occupancy_show
 }
 
 static struct ddr_dbw_monitor *get_dbw_monitor(struct ddr_statistics *ddr, int chn)
 {
 	struct ddr_dbw_monitor *m;
+	struct ddr_mon_chan *mc;
 	int i;
 
 	for (i = 0; i < MAX_SUPPORTED_MONITORS; i++) {
 		m = &ddr->dbw_monitors[i];
-		if (m->ch->chn == chn)
+		mc = READ_ONCE(m->ch);
+		if (mc && mc->chn == chn)
 			return m;
 	}
 
@@ -207,27 +212,31 @@ static ssize_t ddr_write_run(struct file *file, const char __user *user_buf,
 		mutex_lock(&ddr->lock);
 
 		if (bv) {
+			int timeout = 10000;
+
 			val = readl((void *)CKSEG1ADDR(DDR_DYNAMIC_CLK));
 			val &= ~(1 << 8);
 			writel(val, (void *)CKSEG1ADDR(DDR_DYNAMIC_CLK));
 
+			WRITE_ONCE(ddr->run, 0);
 			del_timer_sync(&ddr->timer);
 			if (ddr->reg->period != ddr->periods)
 				ddr->poll_periods_ms = 0;
-			ddr->run = 1;
 			ddr->reg->period = ddr->periods;
 			val = ddr->reg->period;
 			(void)val;
 
 			ddr->reg->dbwcfg = BW_EN | BW_CLR;
-			while ((ddr->reg->dbwcfg & (BW_CLR | BW_EN)) != BW_EN)
+			while ((ddr->reg->dbwcfg & (BW_CLR | BW_EN)) != BW_EN &&
+			       --timeout > 0)
 				cpu_relax();
+			WRITE_ONCE(ddr->run, 1);
 			printk("run!\n");
 			mod_timer(&ddr->timer,
 				  jiffies + msecs_to_jiffies(ddr->poll_periods_ms));
 		} else {
+			WRITE_ONCE(ddr->run, 0);
 			del_timer_sync(&ddr->timer);
-			ddr->run = 0;
 			for (i = 0; i < MAX_SUPPORTED_MONITORS; i++) {
 				ddr->dbw_monitors[i].write = ddr->reg->chan[i].write;
 				ddr->dbw_monitors[i].read = ddr->reg->chan[i].read;
@@ -262,12 +271,19 @@ static const struct file_operations ddr_run_fops = {
 static void ddr_stat_timer_handler(struct timer_list *t)
 {
 	struct ddr_statistics *ddr = from_timer(ddr, t, timer);
-	unsigned int dbwcfg = ddr->reg->dbwcfg;
+	unsigned int dbwcfg;
 	struct ddr_dbw_monitor *m;
+	int timeout = 10000;
 	int i;
 
+	if (!READ_ONCE(ddr->run)) {
+		ddr->reg->dbwcfg = 0;
+		return;
+	}
+
+	dbwcfg = ddr->reg->dbwcfg;
 	if (dbwcfg & BW_DONE) {
-		if (ddr->run) {
+		if (READ_ONCE(ddr->run)) {
 			for (i = 0; i < MAX_SUPPORTED_MONITORS; i++) {
 				ddr->dbw_monitors[i].write = ddr->reg->chan[i].write;
 				ddr->dbw_monitors[i].read = ddr->reg->chan[i].read;
@@ -288,16 +304,20 @@ static void ddr_stat_timer_handler(struct timer_list *t)
 			dbwcfg |= BW_CLR;
 			ddr->reg->dbwcfg = dbwcfg;
 
-			while (ddr->reg->dbwcfg & BW_CLR)
+			while ((ddr->reg->dbwcfg & BW_CLR) && --timeout > 0)
 				cpu_relax();
-			mod_timer(&ddr->timer,
-				  jiffies + msecs_to_jiffies(ddr->poll_periods_ms));
+			if (READ_ONCE(ddr->run)) {
+				mod_timer(&ddr->timer,
+					  jiffies + msecs_to_jiffies(ddr->poll_periods_ms));
+			}
 		} else {
 			ddr->reg->dbwcfg = 0;
 		}
 	} else {
-		mod_timer(&ddr->timer, jiffies + msecs_to_jiffies(10));
-		ddr->poll_periods_ms += 10;
+		if (READ_ONCE(ddr->run)) {
+			ddr->poll_periods_ms += 10;
+			mod_timer(&ddr->timer, jiffies + msecs_to_jiffies(10));
+		}
 	}
 }
 
@@ -471,9 +491,11 @@ static void __exit ddr_stat_deinit(void)
 {
 	struct ddr_statistics *ddr = &ddr_statistics;
 
+	WRITE_ONCE(ddr->run, 0);
 	del_timer_sync(&ddr->timer);
 	debugfs_remove_recursive(ddr->root);
 	if (ddr->reg) {
+		ddr->reg->dbwcfg = 0;
 		iounmap((void __iomem *)ddr->reg);
 		ddr->reg = NULL;
 	}

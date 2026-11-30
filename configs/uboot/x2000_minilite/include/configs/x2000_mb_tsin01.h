@@ -47,6 +47,7 @@
  * - Environment lives in p2 env @ 8 MiB (0x800000), never touching xboot/0x4480
  */
 #define CONFIG_SYS_MONITOR_LEN		(512 * 1024)
+#define CONFIG_SYS_MMC_ENV_PART		0
 #define CONFIG_ENV_OFFSET		(8 * 1024 * 1024)
 #define CONFIG_ENV_SIZE			(64 * 1024)
 

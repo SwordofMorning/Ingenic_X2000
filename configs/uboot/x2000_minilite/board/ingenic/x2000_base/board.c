@@ -109,8 +109,9 @@ static void x2000_mb_tsin01_early_hw_init(void)
 	} early_gpios[] = {
 		{ GPIO_PORT_C,  0, 1 }, /* PC00 = 1: lock VDDIO_SD = 1.80 V */
 		{ GPIO_PORT_E, 23, 1 }, /* PE23 = 1: disable AVDEFUSE P-MOS Q2 */
+		{ GPIO_PORT_C,  5, 0 }, /* PC05 = 0: disable LASER_EN_3V3 (U14 TMI3258 EN) */
 		{ GPIO_PORT_C,  7, 0 }, /* PC07 = 0: disable MS1836S (~428 mA) */
-		{ GPIO_PORT_C, 14, 0 }, /* PC14 = 0: enable BQ25798 /CE */
+		{ GPIO_PORT_C, 14, 1 }, /* PC14 = 1: inhibit BQ25798 /CE until safe 450mA/750kHz init */
 		{ GPIO_PORT_B,  0, 0 }, /* PB00 = 0: match kernel hog default low */
 		{ GPIO_PORT_B,  1, 0 }, /* PB01 = 0: WiFi 3.3V rail default off */
 		{ GPIO_PORT_B,  7, 0 }, /* PB07 = 0: match kernel hog default low */

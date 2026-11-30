@@ -3,10 +3,18 @@
  # @file S30ota
  # @brief Crash blackbox (pstore/ramoops) archiving, Stage-1 OTA health check, and WDT handover.
  #
- # @note Archives /sys/fs/pstore/* (dmesg-ramoops-*, console-ramoops-*, pmsg-ramoops-*, etc.)
- #       to /userdata/log/crash_<timestamp>.log, syncs, and clears archived pstore entries.
- #       Starts BusyBox hardware watchdog feeder (ping=10s, timeout=45s) on /dev/watchdog.
- #       On stop, terminates the feeder and writes 'V' magic-close to /dev/watchdog.
+ # @note Key invariants (P1-03, P1-12, P2-08):
+ #   1. Archives /sys/fs/pstore/ ONLY when a genuine kernel oops/panic dump
+ #      (dmesg-ramoops-*) exists; unlinks stale console-ramoops-* / pmsg-ramoops-*
+ #      on clean warm reboots so normal reboots NEVER evict real panic logs.
+ #   2. Starts BusyBox hardware watchdog feeder (ping=10s, timeout=45s) ONLY when
+ #      Stage-1 health passes (or when already on the last remaining fallback slot
+ #      so SSH remains reachable for recovery). On an unhealthy unconfirmed slot,
+ #      executes atomic 'xota --rollback && reboot' and withholds the watchdog
+ #      feeder so U-Boot's 45s hardware WDT guarantees 3-try A/B recovery.
+ #   3. Avoids redundant /dev/watchdog re-open on clean SIGTERM stop (BusyBox
+ #      watchdog writes 'V' magic-close on SIGTERM; manual 'V' is written only if
+ #      SIGKILL was required after waiting for fd release).
  #
  # Usage: S30ota {start|stop|restart|status}
  #
@@ -36,7 +44,8 @@ archive_pstore_blackbox()
         mount -t pstore pstore "$PSTORE_DIR" 2>/dev/null || true
     fi
 
-    for f in "$PSTORE_DIR"/*; do
+    # Archive ONLY when a genuine kernel oops/panic dump (dmesg-ramoops-*) exists
+    for f in "$PSTORE_DIR"/dmesg-ramoops-*; do
         if [ -f "$f" ]; then
             has_dump=1
             break
@@ -57,8 +66,12 @@ archive_pstore_blackbox()
             echo "=== X2000 MINI-LITE CRASH BLACKBOX ARCHIVE ($ts) ==="
             cat "$PROC_CMDLINE" 2>/dev/null
             echo ""
-            for f in "$PSTORE_DIR"/*; do
+            for f in "$PSTORE_DIR"/dmesg-ramoops-* "$PSTORE_DIR"/console-ramoops-* "$PSTORE_DIR"/pmsg-ramoops-* "$PSTORE_DIR"/*; do
                 [ -f "$f" ] || continue
+                case " $seen_pstore " in
+                    *" $f "*) continue ;;
+                esac
+                seen_pstore="$seen_pstore $f"
                 echo "--- $f ---"
                 cat "$f"
                 echo ""
@@ -69,14 +82,20 @@ archive_pstore_blackbox()
             for f in "$PSTORE_DIR"/*; do
                 [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
             done
-            # Keep the most recent 16 crash logs
+            # Keep the most recent 16 real crash logs
             ls -1t "${log_dir}"/crash_*.log 2>/dev/null | sed -n '17,$p' | while IFS= read -r old; do
                 [ -n "$old" ] && rm -f "$old" 2>/dev/null || true
             done
-            echo "[S30ota] archived pstore blackbox to $log_file"
+            echo "[S30ota] archived kernel crash dump to $log_file"
         else
             echo "[S30ota] WARN: failed to write pstore archive to $log_file"
         fi
+    else
+        # Clean warm reboot (no dmesg-ramoops-*): unlink stale console/pmsg entries
+        # without generating fake crash_*.log files
+        for f in "$PSTORE_DIR"/console-ramoops-* "$PSTORE_DIR"/pmsg-ramoops-*; do
+            [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+        done
     fi
 
     if [ -w /dev/pmsg0 ]; then
@@ -85,6 +104,75 @@ archive_pstore_blackbox()
         esac
         echo "[boot] slot=${slot_tag} date=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > /dev/pmsg0 2>/dev/null || true
     fi
+}
+
+detect_active_sys_slot()
+{
+    local info="$1" cmdline
+    cmdline=$(cat "$PROC_CMDLINE" 2>/dev/null || echo "")
+    case " $cmdline " in
+        *" slot_suffix=_b "*|*" ab_slot=b "*|*" ab_slot=B "*|*" root=/dev/mmcblk0p8 "*)
+            echo "B"
+            return 0
+            ;;
+        *" slot_suffix=_a "*|*" ab_slot=a "*|*" ab_slot=A "*|*" root=/dev/mmcblk0p7 "*)
+            echo "A"
+            return 0
+            ;;
+    esac
+    if echo "$info" | grep -qiE "^Current slot:[[:space:]]*B|Active slot:[[:space:]]*_b"; then
+        echo "B"
+    else
+        echo "A"
+    fi
+}
+
+# Return 0 if any active System/App/Resource domain is unconfirmed (successful != 1)
+has_unconfirmed_domain()
+{
+    local info="$1" sys_slot sys_sec sys_succ
+    [ -n "$info" ] || return 0
+
+    sys_slot=$(detect_active_sys_slot "$info")
+    if [ "$sys_slot" = "B" ]; then
+        sys_sec=$(echo "$info" | sed -n '/^Slot B (System):/,/^App Subslot:/p')
+    else
+        sys_sec=$(echo "$info" | sed -n '/^Slot A (System):/,/^Slot B (System):/p')
+    fi
+    sys_succ=$(echo "$sys_sec" | awk -F': ' '/^[[:space:]]*Successful:/{gsub(/[ \r\n]/, "", $2); print $2; exit}')
+    [ "$sys_succ" != "1" ] && return 0
+
+    if echo "$info" | sed -n '/^App Subslot:/,/^Resource Subslot:/p' | grep -q "successful=0, active=1"; then
+        return 0
+    fi
+    if echo "$info" | sed -n '/^Resource Subslot:/,$p' | grep -q "successful=0, active=1"; then
+        return 0
+    fi
+    return 1
+}
+
+# Return 0 if an inactive fallback slot is marked bootable (so rollback has a valid target)
+has_bootable_fallback()
+{
+    local info="$1" sys_slot other_sec other_boot
+    [ -n "$info" ] || return 1
+
+    sys_slot=$(detect_active_sys_slot "$info")
+    if [ "$sys_slot" = "B" ]; then
+        other_sec=$(echo "$info" | sed -n '/^Slot A (System):/,/^Slot B (System):/p')
+    else
+        other_sec=$(echo "$info" | sed -n '/^Slot B (System):/,/^App Subslot:/p')
+    fi
+    other_boot=$(echo "$other_sec" | awk -F': ' '/^[[:space:]]*Bootable:/{gsub(/[ \r\n]/, "", $2); print $2; exit}')
+    [ "$other_boot" = "1" ] && return 0
+
+    if echo "$info" | sed -n '/^App Subslot:/,/^Resource Subslot:/p' | grep -q "bootable=1,.*active=0"; then
+        return 0
+    fi
+    if echo "$info" | sed -n '/^Resource Subslot:/,$p' | grep -q "bootable=1,.*active=0"; then
+        return 0
+    fi
+    return 1
 }
 
 validate_stage1_health()
@@ -134,54 +222,93 @@ start_watchdog_feeder()
 
 stop_watchdog_feeder()
 {
-    local w=0
+    local w=0 used_sigkill=0
     if pidof watchdog >/dev/null 2>&1; then
         killall -TERM watchdog 2>/dev/null || true
-        while [ "$w" -lt 10 ] && pidof watchdog >/dev/null 2>&1; do
+        while [ "$w" -lt 20 ] && pidof watchdog >/dev/null 2>&1; do
             usleep 50000 2>/dev/null || sleep 1
             w=$((w + 1))
         done
         if pidof watchdog >/dev/null 2>&1; then
+            used_sigkill=1
             killall -KILL watchdog 2>/dev/null || true
+            w=0
+            while [ "$w" -lt 20 ] && pidof watchdog >/dev/null 2>&1; do
+                usleep 50000 2>/dev/null || sleep 1
+                w=$((w + 1))
+            done
         fi
     fi
     rm -f "$WDT_PIDFILE"
-    if [ -c "$WDT_DEV" ]; then
+    # BusyBox watchdog writes 'V' magic-close on SIGTERM; only write 'V' manually
+    # if SIGKILL was required (after waiting for the killed process to release fd)
+    if [ "$used_sigkill" -eq 1 ] && [ -c "$WDT_DEV" ]; then
         printf 'V' > "$WDT_DEV" 2>/dev/null || true
     fi
 }
 
 do_start()
 {
-    local ota_tool slot_info
+    local ota_tool slot_info=""
     echo "[S30ota] starting Stage-1 OTA validation and blackbox archive"
     archive_pstore_blackbox
 
     ota_tool=$(find_ota_tool)
     if [ -n "$ota_tool" ]; then
         slot_info=$("$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true)
-        if [ -z "$slot_info" ]; then
-            if validate_stage1_health; then
-                echo "[S30ota] misc uninitialized; initializing via $ota_tool --init-misc"
-                "$ota_tool" --init-misc 2>/dev/null || true
-            fi
+        if [ -z "$slot_info" ] && validate_stage1_health; then
+            echo "[S30ota] misc uninitialized; initializing via $ota_tool --init-misc"
+            "$ota_tool" --init-misc 2>/dev/null || true
+            slot_info=$("$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true)
         fi
     else
         echo "[S30ota] WARN: xota binary not installed"
     fi
 
-    if ! validate_stage1_health; then
-        echo "[S30ota] WARN: Stage-1 health check reported errors (deferring confirmation)"
+    if validate_stage1_health; then
+        if [ -n "$ota_tool" ] && [ -n "$slot_info" ] && ! has_unconfirmed_domain "$slot_info"; then
+            "$ota_tool" --clear-in-progress >/dev/null 2>&1 || true
+        fi
+        start_watchdog_feeder
+        return 0
     fi
 
+    # Stage-1 health check FAILED
+    if [ -n "$slot_info" ] && has_unconfirmed_domain "$slot_info"; then
+        echo "[S30ota] CRITICAL: Stage-1 health check failed on unconfirmed OTA slot!"
+        if [ -n "$ota_tool" ] && "$ota_tool" --rollback; then
+            echo "[S30ota] atomic rollback committed; rebooting into fallback slot ..."
+            sync
+            reboot
+            return 1
+        fi
+        if has_bootable_fallback "$slot_info"; then
+            echo "[S30ota] withholding watchdog feeder so 45s hardware WDT triggers A/B rollback ..."
+            sync
+            reboot
+            return 1
+        fi
+        echo "[S30ota] WARN: no bootable fallback slot exists; starting watchdog feeder to keep SSH reachable for recovery"
+        start_watchdog_feeder
+        return 1
+    fi
+
+    if [ -n "$slot_info" ] && has_bootable_fallback "$slot_info" && [ -n "$ota_tool" ] && "$ota_tool" --rollback; then
+        echo "[S30ota] CRITICAL: Stage-1 health check failed; rolled back to bootable fallback slot, rebooting ..."
+        sync
+        reboot
+        return 1
+    fi
+
+    echo "[S30ota] WARN: Stage-1 health check failed on last remaining slot; starting watchdog feeder so SSH stays reachable for recovery"
     start_watchdog_feeder
-    return 0
+    return 1
 }
 
 do_stop()
 {
     stop_watchdog_feeder
-    echo "[S30ota] watchdog stopped and magic-closed"
+    echo "[S30ota] watchdog feeder stopped"
     return 0
 }
 

@@ -39,6 +39,8 @@
  #   JOBS=N                  parallel build jobs (default: nproc)
  #   X2000_TOOLCHAINS_DIR=   override the toolchain directory (default: <repo>/toolchains)
  #   BR2_DL_CACHE=           optional extra offline Buildroot dl/ cache directory
+ #                           (default tracked LFS cache: <repo>/configs/dl_cache)
+ #   MISC_DUAL_SLOT_READY=1  mark both Slot A & B ready in factory misc.bin (default: 0, Slot A only)
  #
 set -euo pipefail
 umask 022
@@ -46,7 +48,7 @@ umask 022
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_ROOT="$REPO_ROOT/build"         # parent of per-product sandboxes & release/ (gitignored)
 VENDOR_DIR="$REPO_ROOT/vendor"        # immutable vendor baseline (git tracked)
-CONFIGS_DIR="$REPO_ROOT/configs"      # our product configs (git tracked)
+CONFIGS_DIR="$REPO_ROOT/configs"      # our product configs & tracked dl_cache (git tracked)
 PRODUCTS_DIR="$REPO_ROOT/products"    # product descriptions (git tracked)
 SCRIPTS_DIR="$REPO_ROOT/scripts"
 TOOLCHAINS_DIR="${X2000_TOOLCHAINS_DIR:-$REPO_ROOT/toolchains}"
@@ -56,8 +58,10 @@ JOBS="${JOBS:-$(nproc)}"
 BUILD_DIR="$BUILD_ROOT/$PRODUCT"
 REL_DIR="$BUILD_ROOT/release/$PRODUCT"
 
-# Verified SHA-256 of upstream e2fsprogs-1.45.5.tar.gz (bundled in dl_cache/ and Hi3559V200 SDK).
+# Verified SHA-256 digests of required offline Buildroot archives in configs/dl_cache/ (Git LFS).
 E2FSPROGS_1455_TGZ_SHA256="91e72a2f6fee21b89624d8ece5a4b3751a17b28775d32cd048921050b4760ed9"
+HOSTAPD_29_TGZ_SHA256="881d7d6a90b2428479288d64233151448f8990ab4958e0ecaca7eeb3c9db2bd7"
+IW_53_TXZ_SHA256="04afe857bc8dea67e461946de30ae1b012954b6965839c5c3fda7d0ed15505d5"
 
 ##
  # @brief Print an error message and abort.
@@ -364,10 +368,11 @@ overlay_tree() {
 ##
  # @brief Inject offline Buildroot dl/ tarballs into the sandbox without touching vendor/.
  #
- # @note Syncs $REPO_ROOT/dl_cache/ (and optional $BR2_DL_CACHE) into
- #       $BUILD_DIR/buildroot/buildroot/dl/. Also supports offline e2fsprogs-1.45.5.tar.gz
- #       (from dl_cache/ or sibling Hi3559V200 SDK) when official .tar.xz is absent,
- #       rewriting only the sandbox copy of package/e2fsprogs/{e2fsprogs.mk,e2fsprogs.hash}.
+ # @note Syncs $CONFIGS_DIR/dl_cache (Git LFS tracked), optional $REPO_ROOT/dl_cache,
+ #       and optional $BR2_DL_CACHE into $BUILD_DIR/buildroot/buildroot/dl/.
+ #       Supports both per-package subdir (<pkg>/<archive>) and flat (<archive>)
+ #       layouts, and adapts sandbox e2fsprogs.{mk,hash} once (zero churn on repeat
+ #       syncs) when e2fsprogs-1.45.5.tar.gz is used instead of .tar.xz.
  #
 sync_offline_dl() {
     local br_root="$BUILD_DIR/buildroot/buildroot"
@@ -375,45 +380,65 @@ sync_offline_dl() {
     mkdir -p "$br_dl"
 
     local cache_dir
-    for cache_dir in "$REPO_ROOT/dl_cache" "${BR2_DL_CACHE:-}"; do
+    for cache_dir in "$CONFIGS_DIR/dl_cache" "$REPO_ROOT/dl_cache" "${BR2_DL_CACHE:-}"; do
         [ -n "$cache_dir" ] || continue
         [ -d "$cache_dir" ] || continue
-        if [ "$cache_dir" != "$REPO_ROOT/dl_cache" ] || [ -n "$(ls -A "$cache_dir" 2>/dev/null)" ]; then
+        if [ -n "$(ls -A "$cache_dir" 2>/dev/null)" ]; then
             info "injecting offline Buildroot dl cache: ${cache_dir#$REPO_ROOT/} -> buildroot/buildroot/dl"
             rsync -a "$cache_dir/" "$br_dl/"
         fi
     done
 
-    # Offline e2fsprogs 1.45.5 fallback (.tar.gz -> sandbox e2fsprogs.{mk,hash})
+    # Normalize flat <br_dl>/<archive> into <br_dl>/<pkg>/<archive> if needed
+    local pkg arch
+    for spec in \
+        "e2fsprogs:e2fsprogs-1.45.5.tar.xz" \
+        "e2fsprogs:e2fsprogs-1.45.5.tar.gz" \
+        "hostapd:hostapd-2.9.tar.gz" \
+        "iw:iw-5.3.tar.xz"; do
+        pkg="${spec%%:*}"
+        arch="${spec#*:}"
+        if [ ! -f "$br_dl/$pkg/$arch" ] && [ -f "$br_dl/$arch" ]; then
+            mkdir -p "$br_dl/$pkg"
+            cp -f "$br_dl/$arch" "$br_dl/$pkg/$arch"
+        fi
+    done
+
+    # Offline e2fsprogs 1.45.5 (.tar.gz -> sandbox e2fsprogs.{mk,hash}, idempotent)
     local e2fs_mk="$br_root/package/e2fsprogs/e2fsprogs.mk"
     local e2fs_hash="$br_root/package/e2fsprogs/e2fsprogs.hash"
-    if [ ! -f "$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] && \
-       [ ! -f "$br_dl/e2fsprogs-1.45.5.tar.xz" ] && \
-       [ -f "$e2fs_mk" ] && grep -q '^E2FSPROGS_VERSION = 1\.45\.5$' "$e2fs_mk"; then
-        local tgz_dst="$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.gz"
-        local hi_tgz="${HI3559_SDK_DIR:-$REPO_ROOT/../Hi3559V200_SDK_V2.0.1.0}/open_source/e2fsprogs/e2fsprogs-1.45.5.tar.gz"
-        if [ ! -f "$tgz_dst" ] && [ -f "$hi_tgz" ]; then
-            local hi_sha
-            hi_sha="$(sha256sum "$hi_tgz" | cut -d' ' -f1)"
-            if [ "$hi_sha" = "$E2FSPROGS_1455_TGZ_SHA256" ]; then
-                mkdir -p "$br_dl/e2fsprogs"
-                info "injecting offline e2fsprogs-1.45.5.tar.gz from Hi3559V200 SDK"
-                cp -f "$hi_tgz" "$tgz_dst"
-            fi
+    local vendor_e2fs_mk="$VENDOR_DIR/buildroot/buildroot/package/e2fsprogs/e2fsprogs.mk"
+    local vendor_e2fs_hash="$VENDOR_DIR/buildroot/buildroot/package/e2fsprogs/e2fsprogs.hash"
+    if [ -f "$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] || [ -f "$br_dl/e2fsprogs-1.45.5.tar.xz" ]; then
+        if [ -f "$e2fs_mk" ] && grep -q 'e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.gz' "$e2fs_mk"; then
+            [ -f "$vendor_e2fs_mk" ] && cp -f "$vendor_e2fs_mk" "$e2fs_mk"
+            [ -f "$vendor_e2fs_hash" ] && cp -f "$vendor_e2fs_hash" "$e2fs_hash"
         fi
-        if [ -f "$tgz_dst" ]; then
+    elif [ -f "$e2fs_mk" ] && grep -q '^E2FSPROGS_VERSION = 1\.45\.5$' "$e2fs_mk"; then
+        local tgz_src=""
+        if [ -f "$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.gz" ]; then
+            tgz_src="$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.gz"
+        elif [ -f "$br_dl/e2fsprogs-1.45.5.tar.gz" ]; then
+            tgz_src="$br_dl/e2fsprogs-1.45.5.tar.gz"
+        fi
+        if [ -n "$tgz_src" ]; then
             local got_sha
-            got_sha="$(sha256sum "$tgz_dst" | cut -d' ' -f1)"
+            got_sha="$(sha256sum "$tgz_src" | cut -d' ' -f1)"
             if [ "$got_sha" = "$E2FSPROGS_1455_TGZ_SHA256" ]; then
+                local patched=0
                 if grep -q 'e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.xz' "$e2fs_mk"; then
-                    info "adapting sandbox e2fsprogs.{mk,hash} for offline e2fsprogs-1.45.5.tar.gz"
                     sed -i 's/e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.xz/e2fsprogs-$(E2FSPROGS_VERSION).tar.gz/' "$e2fs_mk"
+                    patched=1
                 fi
                 if [ -f "$e2fs_hash" ] && ! grep -q 'e2fsprogs-1\.45\.5\.tar\.gz' "$e2fs_hash"; then
                     printf 'sha256  %s  e2fsprogs-1.45.5.tar.gz\n' "$got_sha" >> "$e2fs_hash"
+                    patched=1
+                fi
+                if [ "$patched" = "1" ]; then
+                    info "adapted sandbox e2fsprogs.{mk,hash} for offline e2fsprogs-1.45.5.tar.gz"
                 fi
             else
-                echo "  [warn] $tgz_dst sha256 mismatch ($got_sha), leaving e2fsprogs.mk unchanged"
+                echo "  [warn] $tgz_src sha256 mismatch ($got_sha), leaving e2fsprogs.mk unchanged"
             fi
         fi
     fi
@@ -421,11 +446,86 @@ sync_offline_dl() {
 # End-func sync_offline_dl
 
 ##
- # @brief Copy vendor/ into the per-product sandbox, overlay configs/, inject offline dl/,
- #        and link the toolchains.
+ # @brief Record all sandbox-relative paths currently overlaid from configs/ for $PRODUCT.
  #
- # @note No --delete: build artifacts in the sandbox are intentionally kept so
- #       incremental builds work. Use "clean" to start over.
+ # @param $1 output manifest file path (sorted, unique)
+ #
+collect_overlay_manifest() {
+    local out_file="$1"
+    local tmp_f="${out_file}.raw"
+    : > "$tmp_f"
+    local layer src k_rel
+    k_rel="$(sb_path "$KERNEL_DIR")"
+
+    for layer in common "$PRODUCT"; do
+        src="$CONFIGS_DIR/build/$layer"
+        if [ -d "$src" ]; then
+            find "$src" -path "$src/patches" -prune -o \( -type f -o -type l \) -printf '%P\n' \
+                | awk 'NF {print "build/" $0}' >> "$tmp_f"
+        fi
+        src="$CONFIGS_DIR/build/$layer/patches"
+        if [ -d "$src" ]; then
+            find "$src" \( -type f -o -type l \) -printf '%P\n' \
+                | awk 'NF {print "buildroot/buildroot_patch/patchs/" $0}' >> "$tmp_f"
+        fi
+        src="$CONFIGS_DIR/kernel/$layer"
+        if [ -d "$src" ]; then
+            find "$src" \( -type f -o -type l \) -printf '%P\n' \
+                | awk -v p="${k_rel}/" 'NF {print p $0}' >> "$tmp_f"
+        fi
+        src="$CONFIGS_DIR/uboot/$layer"
+        if [ -d "$src" ]; then
+            find "$src" \( -type f -o -type l \) -printf '%P\n' \
+                | awk 'NF {print "bootloader/uboot-x2000/" $0}' >> "$tmp_f"
+        fi
+        src="$CONFIGS_DIR/module_driver/$layer"
+        if [ -d "$src" ]; then
+            find "$src" \( -type f -o -type l \) -printf '%P\n' \
+                | awk 'NF {print "module_driver/" $0}' >> "$tmp_f"
+        fi
+        src="$CONFIGS_DIR/third_party/$layer"
+        if [ -d "$src" ]; then
+            find "$src" \( -type f -o -type l \) -printf '%P\n' \
+                | awk 'NF {print "third_party/" $0}' >> "$tmp_f"
+        fi
+    done
+
+    LC_ALL=C sort -u "$tmp_f" > "$out_file"
+    rm -f "$tmp_f"
+}
+# End-func collect_overlay_manifest
+
+##
+ # @brief Remove immediate compiled object artifacts when an overlay source is added/reverted.
+ #
+ # @param $1 sandbox-relative source path
+ #
+purge_overlay_build_artifacts() {
+    local rel="$1"
+    case "$rel" in
+        *.c|*.S|*.s|*.cpp|*.cc)
+            local base="${rel%.*}"
+            rm -f "$BUILD_DIR/${base}.o" \
+                  "$BUILD_DIR/$(dirname "$base")/.$(basename "$base").o.cmd"
+            case "$rel" in
+                third_party/usb_mtp/src/*)
+                    rm -f "$BUILD_DIR/third_party/usb_mtp/obj/$(basename "$base").o" \
+                          "$BUILD_DIR/third_party/usb_mtp/umtprd"
+                    ;;
+            esac
+            ;;
+    esac
+}
+# End-func purge_overlay_build_artifacts
+
+##
+ # @brief Copy vendor/ into the per-product sandbox, reconcile overlay_manifest.txt,
+ #        overlay configs/, inject offline dl/, and link the toolchains.
+ #
+ # @note Tracks overlaid paths in $BUILD_DIR/.stamps/overlay_manifest.txt so
+ #       removing/reverting an overlay restores vendor/ with a fresh mtime (or
+ #       deletes newly-added orphan files/patches) without requiring "clean" and
+ #       without wiping incremental build objects (such as third_party/usb_mtp/obj/).
  #
 sync_sources() {
     require_vendor
@@ -433,9 +533,87 @@ sync_sources() {
 
     command -v rsync >/dev/null || die "rsync not found"
 
+    local stamps="$BUILD_DIR/.stamps"
+    mkdir -p "$BUILD_DIR" "$stamps"
+
+    local old_manifest="$stamps/overlay_manifest.txt"
+    local new_manifest="$stamps/overlay_manifest.new"
+    local reverted_file="$stamps/reverted_overlays.txt"
+    local rsync_excl="$stamps/vendor_rsync.exclude"
+
+    collect_overlay_manifest "$new_manifest"
+
+    # Prune reverted_overlays.txt entries that are now overlaid again or absent in vendor/
+    if [ -f "$reverted_file" ]; then
+        local rev_tmp="$stamps/reverted_overlays.new"
+        : > "$rev_tmp"
+        local rpath
+        while IFS= read -r rpath || [ -n "$rpath" ]; do
+            [ -n "$rpath" ] || continue
+            if grep -Fxq -- "$rpath" "$new_manifest"; then
+                continue
+            fi
+            if [ -e "$VENDOR_DIR/$rpath" ] || [ -L "$VENDOR_DIR/$rpath" ]; then
+                printf '%s\n' "$rpath" >> "$rev_tmp"
+            fi
+        done < "$reverted_file"
+        mv -f "$rev_tmp" "$reverted_file"
+    fi
+
+    # Reconcile paths present in previous overlay_manifest.txt that are no longer overlaid
+    if [ -f "$old_manifest" ]; then
+        local stale_rel
+        while IFS= read -r stale_rel || [ -n "$stale_rel" ]; do
+            [ -n "$stale_rel" ] || continue
+            if [ -e "$VENDOR_DIR/$stale_rel" ] || [ -L "$VENDOR_DIR/$stale_rel" ]; then
+                info "overlay reverted -> restoring vendor/$stale_rel (refreshing mtime)"
+                mkdir -p "$(dirname "$BUILD_DIR/$stale_rel")"
+                cp -fd --preserve=mode "$VENDOR_DIR/$stale_rel" "$BUILD_DIR/$stale_rel"
+                [ -L "$BUILD_DIR/$stale_rel" ] || touch "$BUILD_DIR/$stale_rel"
+                printf '%s\n' "$stale_rel" >> "$reverted_file"
+            else
+                if [ -e "$BUILD_DIR/$stale_rel" ] || [ -L "$BUILD_DIR/$stale_rel" ]; then
+                    info "overlay removed -> deleting orphan $stale_rel"
+                    rm -f "$BUILD_DIR/$stale_rel"
+                    rmdir --ignore-fail-on-non-empty -p "$(dirname "$BUILD_DIR/$stale_rel")" 2>/dev/null || true
+                    mkdir -p "$BUILD_DIR"
+                fi
+            fi
+            purge_overlay_build_artifacts "$stale_rel"
+        done < <(LC_ALL=C comm -23 "$old_manifest" "$new_manifest")
+
+        if [ -f "$reverted_file" ]; then
+            LC_ALL=C sort -u -o "$reverted_file" "$reverted_file"
+        fi
+
+        # Drop stale vendor .o when a brand-new source overlay is added to an existing sandbox
+        local added_rel
+        while IFS= read -r added_rel || [ -n "$added_rel" ]; do
+            [ -n "$added_rel" ] || continue
+            purge_overlay_build_artifacts "$added_rel"
+        done < <(LC_ALL=C comm -13 "$old_manifest" "$new_manifest")
+    fi
+
+    # Exclude active overlays, reverted-mtime vendor files, and already-patched
+    # sandbox e2fsprogs.{mk,hash} so vendor/ rsync never churns or backdates them.
+    {
+        printf '/.git\n'
+        sed 's/[][*?\\]/\\&/g; s|^|/|' "$new_manifest"
+        if [ -f "$reverted_file" ]; then
+            sed 's/[][*?\\]/\\&/g; s|^|/|' "$reverted_file"
+        fi
+        local sb_e2mk="$BUILD_DIR/buildroot/buildroot/package/e2fsprogs/e2fsprogs.mk"
+        local sb_e2hash="$BUILD_DIR/buildroot/buildroot/package/e2fsprogs/e2fsprogs.hash"
+        if [ -f "$sb_e2mk" ] && [ -f "$sb_e2hash" ] && \
+           grep -q 'e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.gz' "$sb_e2mk" && \
+           grep -q 'e2fsprogs-1\.45\.5\.tar\.gz' "$sb_e2hash"; then
+            printf '/buildroot/buildroot/package/e2fsprogs/e2fsprogs.mk\n'
+            printf '/buildroot/buildroot/package/e2fsprogs/e2fsprogs.hash\n'
+        fi
+    } > "$rsync_excl"
+
     info "syncing vendor tree -> $BUILD_DIR"
-    mkdir -p "$BUILD_DIR"
-    rsync -a --exclude='/.git' "$VENDOR_DIR/" "$BUILD_DIR/"
+    rsync -a --exclude-from="$rsync_excl" "$VENDOR_DIR/" "$BUILD_DIR/"
 
     # The vendor framework copies finished images into build/output/.
     # Only its "all" target creates that directory, so we create it here for the
@@ -469,14 +647,11 @@ sync_sources() {
     # 4) configs/module_driver/ -> $BUILD_DIR/module_driver/ (full recursive subtree)
     overlay_tree "$CONFIGS_DIR/module_driver" "$BUILD_DIR/module_driver"
 
-    # 5) configs/third_party/ -> $BUILD_DIR/third_party/ (strictly layered: common -> $PRODUCT)
-    #    Cleanly reset third_party/usb_mtp from vendor/ first so stale product
-    #    overlays or objects never leak across products (e.g. darwin_v211 vs x2000_minilite).
-    if [ -d "$VENDOR_DIR/third_party/usb_mtp" ]; then
-        mkdir -p "$BUILD_DIR/third_party/usb_mtp"
-        rsync -a --delete "$VENDOR_DIR/third_party/usb_mtp/" "$BUILD_DIR/third_party/usb_mtp/"
-    fi
+    # 5) configs/third_party/ -> $BUILD_DIR/third_party/ (layered: common -> $PRODUCT;
+    #    overlay_manifest.txt reconciles reverts without wiping compiled umtprd objects)
     overlay_tree "$CONFIGS_DIR/third_party" "$BUILD_DIR/third_party"
+
+    mv -f "$new_manifest" "$old_manifest"
 
     # 6) Offline Buildroot dl/ injection (keeps vendor/ untouched)
     sync_offline_dl
@@ -690,6 +865,91 @@ ensure_config() {
 # End-func ensure_config
 
 ##
+ # @brief Build in-tree '=m' kernel modules (when enabled for x2000_minilite) and
+ #        stage active modules from modules.order into target/module_driver/.
+ #
+ # @note darwin_v211 is intentionally untouched so its rootfs stays identical.
+ #       pack_images.sh strips *.ko with --strip-debug during image staging.
+ #
+ # @param $1 set to 1 (default) to invoke "make ... modules", or 0 to re-stage only
+ #
+stage_kernel_modules() {
+    load_product
+    local run_make="${1:-1}"
+    if [ "$PRODUCT" != "x2000_minilite" ] && [ "${STAGE_KERNEL_MODULES:-n}" != "y" ]; then
+        return 0
+    fi
+
+    local k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
+    local target_dir="$BUILD_DIR/buildroot/buildroot/output/target"
+    local target_md="$target_dir/module_driver"
+    local stamp_file="$BUILD_DIR/.stamps/kernel_staged_modules.txt"
+    mkdir -p "$BUILD_DIR/.stamps"
+
+    [ -f "$k_dir/.config" ] || return 0
+
+    if ! grep -q '=m$' "$k_dir/.config"; then
+        if [ -f "$stamp_file" ] && [ -d "$target_md" ]; then
+            local old_ko
+            while IFS= read -r old_ko || [ -n "$old_ko" ]; do
+                [ -n "$old_ko" ] && rm -f "$target_md/$old_ko"
+            done < "$stamp_file"
+            rm -f "$stamp_file"
+        fi
+        return 0
+    fi
+
+    local tc_bin="$TOOLCHAINS_DIR/mips-gcc930-glibc228/bin"
+    local cross="$tc_bin/mips-linux-gnu-"
+    [ -x "${cross}gcc" ] || die "toolchain mips-gcc930-glibc228 not extracted (run: ./build.sh toolchain setup)"
+
+    if [ "$run_make" = "1" ] || [ ! -f "$k_dir/modules.order" ]; then
+        info "building in-tree kernel '=m' modules (ARCH=mips, jobs=$JOBS)"
+        PATH="$tc_bin:$PATH" make -C "$k_dir" ARCH=mips CROSS_COMPILE="$cross" modules -j"$JOBS" --no-print-directory
+    fi
+
+    [ -d "$target_dir" ] || return 0
+    [ -f "$k_dir/modules.order" ] || return 0
+    mkdir -p "$target_md"
+
+    local new_stamp="${stamp_file}.new"
+    : > "$new_stamp"
+    local mod_rel mod_base staged_list=""
+    while IFS= read -r mod_rel || [ -n "$mod_rel" ]; do
+        [ -n "$mod_rel" ] || continue
+        [ -f "$k_dir/$mod_rel" ] || die "expected kernel module missing: $k_dir/$mod_rel"
+        mod_base="$(basename "$mod_rel")"
+        cp -f "$k_dir/$mod_rel" "$target_md/$mod_base"
+        chmod 0644 "$target_md/$mod_base"
+        printf '%s\n' "$mod_base" >> "$new_stamp"
+        staged_list="$staged_list $mod_base"
+    done < "$k_dir/modules.order"
+
+    LC_ALL=C sort -u -o "$new_stamp" "$new_stamp"
+
+    if [ -f "$stamp_file" ]; then
+        local stale_ko
+        while IFS= read -r stale_ko || [ -n "$stale_ko" ]; do
+            [ -n "$stale_ko" ] && rm -f "$target_md/$stale_ko"
+        done < <(LC_ALL=C comm -23 "$stamp_file" "$new_stamp")
+    fi
+    mv -f "$new_stamp" "$stamp_file"
+
+    [ -n "$staged_list" ] && info "staged in-tree kernel modules -> target/module_driver:${staged_list}"
+    return 0
+}
+# End-func stage_kernel_modules
+
+##
+ # @brief Build kernel image + in-tree '=m' modules and stage them if applicable.
+ #
+do_kernel() {
+    do_vendor_make kernel
+    stage_kernel_modules 1
+}
+# End-func do_kernel
+
+##
  # @brief Rebuild the kernel driver modules only (the module_driver package).
  #
 do_module_driver() {
@@ -697,6 +957,7 @@ do_module_driver() {
     ensure_config
     info "make apps packages=module_driver (jobs=$JOBS)"
     vendor_make_nosync apps packages=module_driver
+    stage_kernel_modules 0
 }
 # End-func do_module_driver
 
@@ -752,13 +1013,42 @@ build_module_test() {
     [ -x "$tc_bin/mips-linux-gnu-gcc" ] || die "toolchain mips-gcc930-glibc228 not extracted (run: ./build.sh toolchain setup)"
 
     info "syncing configs/module_test -> ${mt_build#$REPO_ROOT/}"
-    rm -rf "$mt_build"
     mkdir -p "$mt_build"
-    rsync -a "$mt_src/" "$mt_build/"
+    if [ $# -eq 0 ]; then
+        local existing_entry entry_name
+        for existing_entry in "$mt_build"/*; do
+            [ -e "$existing_entry" ] || [ -L "$existing_entry" ] || continue
+            entry_name="$(basename "$existing_entry")"
+            [ -e "$mt_src/$entry_name" ] || rm -rf "$existing_entry"
+        done
+        rsync -a "$mt_src/" "$mt_build/"
+    else
+        cp -f "$mt_src/Makefile" "$mt_build/Makefile"
+        local req_tool
+        for req_tool in "$@"; do
+            [ -d "$mt_src/$req_tool" ] || die "module_test subdir not found: $mt_src/$req_tool"
+            mkdir -p "$mt_build/$req_tool"
+            rsync -a "$mt_src/$req_tool/" "$mt_build/$req_tool/"
+        done
+    fi
+
+    # Generate sysroot + MIPS32r5+MSA compiler wrappers so sub-Makefiles that
+    # override CFLAGS := ... still retain --sysroot and -march=mips32r5 -mmsa.
+    local wrap_dir="$mt_build/.tc_wrap"
+    mkdir -p "$wrap_dir"
+    cat > "$wrap_dir/mips-linux-gnu-gcc" <<EOF
+#!/bin/sh
+exec "$tc_bin/mips-linux-gnu-gcc" -EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa --sysroot="$sysroot" -I"$sysroot/usr/include" "\$@"
+EOF
+    cat > "$wrap_dir/mips-linux-gnu-g++" <<EOF
+#!/bin/sh
+exec "$tc_bin/mips-linux-gnu-g++" -EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa --sysroot="$sysroot" -I"$sysroot/usr/include" "\$@"
+EOF
+    chmod 0755 "$wrap_dir/mips-linux-gnu-gcc" "$wrap_dir/mips-linux-gnu-g++"
 
     local cross="$tc_bin/mips-linux-gnu-"
-    local cc="${cross}gcc"
-    local cxx="${cross}g++"
+    local cc="$wrap_dir/mips-linux-gnu-gcc"
+    local cxx="$wrap_dir/mips-linux-gnu-g++"
     local ar="${cross}ar"
     local strip="${cross}strip"
     local cflags="-EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa -D_FILE_OFFSET_BITS=64 -O2 -Wall --sysroot=$sysroot -I$sysroot/usr/include"
@@ -781,6 +1071,7 @@ build_module_test() {
         CXX="$cxx" \
         AR="$ar" \
         STRIP="$strip" \
+        BASE_CFLAGS="$cflags" \
         CFLAGS="$cflags" \
         CXXFLAGS="$cflags" \
         LDFLAGS="$ldflags" \
@@ -795,18 +1086,35 @@ build_module_test() {
             CXX="$cxx" \
             AR="$ar" \
             STRIP="$strip" \
+            BASE_CFLAGS="$cflags" \
             DESTDIR="$target_dir" \
             TARGET_DIR="$target_dir" \
             ${make_extra[@]+"${make_extra[@]}"} \
             install
 
-    # Build xota host-tools (misc_gen) if present to produce factory misc.bin
-    if [ -f "$mt_build/xota/Makefile" ] && grep -q '^host-tools:' "$mt_build/xota/Makefile"; then
+    # Build xota host-tools (misc_gen) to produce factory misc.bin (Slot A ready by default;
+    # set MISC_DUAL_SLOT_READY=1 only when factory burn flashes both _a and _b slots).
+    local want_misc=0
+    if [ $# -eq 0 ] || [ ! -f "$BUILD_DIR/build/output/misc.bin" ]; then
+        want_misc=1
+    else
+        local arg_t
+        for arg_t in "$@"; do
+            [ "$arg_t" = "xota" ] && want_misc=1
+        done
+    fi
+    if [ "$want_misc" = "1" ] && [ -f "$mt_src/xota/Makefile" ] && grep -q '^host-tools:' "$mt_src/xota/Makefile"; then
+        mkdir -p "$mt_build/xota"
+        rsync -a "$mt_src/xota/" "$mt_build/xota/"
         make -C "$mt_build/xota" HOSTCC="gcc" host-tools
         if [ -x "$mt_build/xota/misc_gen" ]; then
             mkdir -p "$BUILD_DIR/build/output"
-            "$mt_build/xota/misc_gen" --dual-slot-ready -o "$BUILD_DIR/build/output/misc.bin"
-            info "generated factory A/B metadata: build/output/misc.bin"
+            local -a misc_flags=()
+            if [ "${MISC_DUAL_SLOT_READY:-0}" = "1" ]; then
+                misc_flags+=(--dual-slot-ready)
+            fi
+            "$mt_build/xota/misc_gen" ${misc_flags[@]+"${misc_flags[@]}"} -o "$BUILD_DIR/build/output/misc.bin"
+            info "generated factory A/B metadata: build/output/misc.bin (dual_slot_ready=${MISC_DUAL_SLOT_READY:-0})"
         fi
     fi
 }
@@ -1060,14 +1368,16 @@ pack_images() {
 # End-func pack_images
 
 ##
- # @brief Rebuild the board root filesystem only (module_test + overlay + images).
+ # @brief Rebuild the board root filesystem only (kernel '=m' modules + module_test + overlay + images).
  #
 do_fs() {
     sync_sources
+    ensure_config
     load_product
     local target_dir="$BUILD_DIR/buildroot/buildroot/output/target"
     local sysroot="$BUILD_DIR/buildroot/buildroot/output/staging"
     [ -d "$target_dir" ] || die "buildroot target dir not found ($target_dir); run ./build.sh -p $PRODUCT all first"
+    stage_kernel_modules 1
     if [ "$MODULE_TEST" = "y" ] && [ -f "$CONFIGS_DIR/module_test/Makefile" ] && [ -d "$sysroot" ]; then
         build_module_test
     fi
@@ -1097,7 +1407,8 @@ do_all() {
     if [ "$MEDIA" = "nand" ] && grep -q '^APP_system_overlay_bootfs=y' "$BUILD_DIR/build/.config.in" 2>/dev/null; then
         vendor_make_nosync overlay_bootfs
     fi
-    info "phase 4/4: module_test, product overlay, image packing"
+    info "phase 4/4: kernel '=m' modules, module_test, product overlay, image packing"
+    stage_kernel_modules 1
     if [ "$MODULE_TEST" = "y" ] && [ -f "$CONFIGS_DIR/module_test/Makefile" ]; then
         build_module_test
     fi
@@ -1193,7 +1504,58 @@ do_release() {
 # End-func do_release
 
 ##
- # @brief Self-test: product conf, vendor tree, wireless dir, toolchains, host tools, git cleanliness.
+ # @brief Locate a required offline Buildroot archive across tracked/external dl dirs
+ #        (supporting both <dir>/<pkg>/<archive> and flat <dir>/<archive>), verify it
+ #        is not an unhydrated Git LFS pointer, and optionally check its SHA-256.
+ #
+ # @param $1 package subdir name (e.g. e2fsprogs)
+ # @param $2 archive filename (e.g. e2fsprogs-1.45.5.tar.gz)
+ # @param $3 optional expected SHA-256 hex digest
+ #
+check_offline_dl_archive() {
+    local pkg="$1"
+    local arch="$2"
+    local want_sha="${3:-}"
+    local found="" dir cand
+
+    for dir in "${BR2_DL_CACHE:-}" "$REPO_ROOT/dl_cache" "$CONFIGS_DIR/dl_cache" "$VENDOR_DIR/buildroot/buildroot/dl"; do
+        [ -n "$dir" ] && [ -d "$dir" ] || continue
+        for cand in "$dir/$pkg/$arch" "$dir/$arch"; do
+            if [ -f "$cand" ]; then
+                found="$cand"
+                break 2
+            fi
+        done
+    done
+
+    if [ -z "$found" ]; then
+        echo "  [MISS] offline dl archive: $pkg/$arch (missing from configs/dl_cache/ and vendor/buildroot/buildroot/dl/)"
+        return 1
+    fi
+
+    if head -c 48 "$found" 2>/dev/null | grep -q '^version https://git-lfs\.github\.com/spec/'; then
+        echo "  [FAIL] $pkg/$arch is an unhydrated Git LFS pointer (${found#$REPO_ROOT/}) -> run: git lfs pull"
+        return 1
+    fi
+
+    if [ -n "$want_sha" ]; then
+        local got_sha
+        got_sha="$(sha256sum "$found" | cut -d' ' -f1)"
+        if [ "$got_sha" != "$want_sha" ]; then
+            echo "  [FAIL] $pkg/$arch sha256 mismatch (${found#$REPO_ROOT/})"
+            echo "         expect $want_sha"
+            echo "         actual $got_sha"
+            return 1
+        fi
+    fi
+
+    echo "  [ OK ] offline dl: $pkg/$arch (${found#$REPO_ROOT/})"
+    return 0
+}
+# End-func check_offline_dl_archive
+
+##
+ # @brief Self-test: product conf, defconfigs, vendor tree, offline dl, toolchains, host tools.
  #
 do_check() {
     local rc=0
@@ -1204,6 +1566,57 @@ do_check() {
         echo "         sandbox=$BUILD_DIR  release=$REL_DIR"
         echo "         apps=$APP_CONFIG"
         echo "         kernel=$KERNEL_CONFIG uboot=$UBOOT_CONFIG buildroot=$ROOTFS_CONFIG"
+
+        # Verify all 4 product configuration sources resolve in configs/ or vendor/
+        local found_app="" found_k="" found_br="" found_ub=0 p
+        for p in "$CONFIGS_DIR/build/$PRODUCT/configs/$APP_CONFIG" \
+                 "$CONFIGS_DIR/build/common/configs/$APP_CONFIG" \
+                 "$VENDOR_DIR/build/configs/$APP_CONFIG"; do
+            [ -f "$p" ] && { found_app="$p"; break; }
+        done
+        if [ -n "$found_app" ]; then
+            echo "  [ OK ] app defconfig: ${found_app#$REPO_ROOT/}"
+        else
+            echo "  [FAIL] app defconfig not found: $APP_CONFIG"; rc=1
+        fi
+
+        local k_rel
+        k_rel="$(sb_path "$KERNEL_DIR")"
+        for p in "$CONFIGS_DIR/kernel/$PRODUCT/arch/mips/configs/$KERNEL_CONFIG" \
+                 "$CONFIGS_DIR/kernel/common/arch/mips/configs/$KERNEL_CONFIG" \
+                 "$VENDOR_DIR/$k_rel/arch/mips/configs/$KERNEL_CONFIG"; do
+            [ -f "$p" ] && { found_k="$p"; break; }
+        done
+        if [ -n "$found_k" ]; then
+            echo "  [ OK ] kernel defconfig: ${found_k#$REPO_ROOT/}"
+        else
+            echo "  [FAIL] kernel defconfig not found: $KERNEL_CONFIG"; rc=1
+        fi
+
+        for p in "$CONFIGS_DIR/uboot/$PRODUCT/boards.cfg" \
+                 "$CONFIGS_DIR/uboot/common/boards.cfg" \
+                 "$VENDOR_DIR/bootloader/uboot-x2000/boards.cfg"; do
+            if [ -f "$p" ] && awk -v c="$UBOOT_CONFIG" '$0 !~ /^[[:space:]]*#/ && $1 == c {f=1} END{exit !f}' "$p"; then
+                echo "  [ OK ] uboot board entry '$UBOOT_CONFIG' in ${p#$REPO_ROOT/}"
+                found_ub=1
+                break
+            fi
+        done
+        if [ "$found_ub" = "0" ]; then
+            echo "  [FAIL] uboot board entry not found in boards.cfg: $UBOOT_CONFIG"; rc=1
+        fi
+
+        for p in "$CONFIGS_DIR/build/$PRODUCT/configs/buildroot/$ROOTFS_CONFIG" \
+                 "$CONFIGS_DIR/build/common/configs/buildroot/$ROOTFS_CONFIG" \
+                 "$VENDOR_DIR/build/configs/buildroot/$ROOTFS_CONFIG" \
+                 "$VENDOR_DIR/buildroot/buildroot/configs/$ROOTFS_CONFIG"; do
+            [ -f "$p" ] && { found_br="$p"; break; }
+        done
+        if [ -n "$found_br" ]; then
+            echo "  [ OK ] buildroot defconfig: ${found_br#$REPO_ROOT/}"
+        else
+            echo "  [FAIL] buildroot defconfig not found: $ROOTFS_CONFIG"; rc=1
+        fi
     else
         echo "  [FAIL] missing $PRODUCTS_DIR/$PRODUCT.conf"; rc=1
     fi
@@ -1253,19 +1666,43 @@ do_check() {
         if [ -d "$REPO_ROOT/$ov" ]; then
             echo "  [ OK ] $ov"
         else
-            echo "  [warn] missing fs overlay dir: $ov"
+            echo "  [FAIL] missing fs overlay dir: $ov"; rc=1
         fi
     done
     if [ -f "$CONFIGS_DIR/module_test/Makefile" ]; then
         echo "  [ OK ] configs/module_test/Makefile (MODULE_TEST=${MODULE_TEST:-n})"
+    elif [ "${MODULE_TEST:-n}" = "y" ]; then
+        echo "  [FAIL] configs/module_test/Makefile missing while MODULE_TEST=y"; rc=1
     else
         echo "  [info] configs/module_test/Makefile not present"
     fi
-    if [ -d "$REPO_ROOT/dl_cache" ]; then
-        echo "  [ OK ] dl_cache/ ($(find "$REPO_ROOT/dl_cache" -type f | wc -l) cached archive(s))"
+    if [ -d "$CONFIGS_DIR/dl_cache" ]; then
+        echo "  [ OK ] configs/dl_cache/ ($(find "$CONFIGS_DIR/dl_cache" -type f | wc -l) Git-LFS archive(s))"
     else
-        echo "  [info] dl_cache/ not present (using vendor/buildroot/buildroot/dl/)"
+        echo "  [warn] configs/dl_cache/ directory missing"
     fi
+    if [ -d "$REPO_ROOT/dl_cache" ]; then
+        echo "  [info] external dl_cache/ override present ($(find "$REPO_ROOT/dl_cache" -type f | wc -l) archive(s))"
+    fi
+    if [ -n "${BR2_DL_CACHE:-}" ]; then
+        if [ -d "$BR2_DL_CACHE" ]; then
+            echo "  [info] BR2_DL_CACHE=$BR2_DL_CACHE ($(find "$BR2_DL_CACHE" -type f | wc -l) archive(s))"
+        else
+            echo "  [FAIL] BR2_DL_CACHE directory not found: $BR2_DL_CACHE"; rc=1
+        fi
+    fi
+
+    # Verify required offline Buildroot archives (absent from vendor/buildroot/buildroot/dl/)
+    if [ -f "$VENDOR_DIR/buildroot/buildroot/dl/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] || \
+       [ -f "$CONFIGS_DIR/dl_cache/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] || \
+       [ -f "${BR2_DL_CACHE:-/nonexistent}/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] || \
+       [ -f "${BR2_DL_CACHE:-/nonexistent}/e2fsprogs-1.45.5.tar.xz" ]; then
+        check_offline_dl_archive "e2fsprogs" "e2fsprogs-1.45.5.tar.xz" "" || rc=1
+    else
+        check_offline_dl_archive "e2fsprogs" "e2fsprogs-1.45.5.tar.gz" "$E2FSPROGS_1455_TGZ_SHA256" || rc=1
+    fi
+    check_offline_dl_archive "hostapd" "hostapd-2.9.tar.gz" "$HOSTAPD_29_TGZ_SHA256" || rc=1
+    check_offline_dl_archive "iw" "iw-5.3.tar.xz" "$IW_53_TXZ_SHA256" || rc=1
 
     echo "--- toolchains ---"
     local t
@@ -1408,7 +1845,7 @@ case "$TARGET" in
     config)        acquire_product_lock; do_config ;;
     all)           acquire_product_lock; do_all ;;
     uboot)         acquire_product_lock; do_vendor_make uboot ;;
-    kernel)        acquire_product_lock; do_vendor_make kernel ;;
+    kernel)        acquire_product_lock; do_kernel ;;
     buildroot)     acquire_product_lock; do_vendor_make buildroot ;;
     apps)          acquire_product_lock; do_vendor_make apps ;;
     module_driver) acquire_product_lock; do_module_driver ;;

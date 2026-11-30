@@ -1,21 +1,23 @@
 #!/bin/sh
 ##
  # @file S10ko
- # @brief Load X2000H out-of-tree multimedia/helper kernel modules in dependency order.
+ # @brief Safe-boot-first kernel module loader for Ingenic X2000H Mini-Lite.
  #
- # @note Replaces vendor S11module_driver_default so module parameters and ordering
- #       match A-PCB-MB-TSIN01 hardware invariants:
- #         1. utils.ko
- #         2. soc_utils.ko (optional; RTC32K disabled to protect PE23 EFUSE_N)
- #         3. rmem_manager.ko (64 MiB @ 0x0c000000, parsed from /proc/cmdline rmem=)
- #         4. soc_rotator.ko
- #         5. soc_fb_layer_mixer.ko (symbol dependency of soc_fb.ko)
- #         6. soc_fb.ko (L0/L1 frames=0, L2 frames=2, alpha=255; tolerates Stage 1 no panel)
- #         7. soc_camera.ko (VIC0 ISP-bypass, vic0_mclk_io=-1, 5 frames)
- #       WiFi modules (aic8800_bsp.ko / aic8800_fdrv.ko) are intentionally NOT loaded
- #       here — S60WiFi manages WiFi power-on and module loading.
+ # @note Safe-Boot Default (User Directive #3):
+ #   `S10ko start` (invoked automatically by rcS at boot) is a SAFE NO-OP by
+ #   default unless `/manufacturer/enable_boot_ko` exists or `STAGE1_BOOT_LOAD_KO=1`,
+ #   ensuring 100% peripheral-free boot into Linux + USB/SSH even if optional
+ #   sub-boards or display/camera peripherals are unpopulated.
  #
- # Usage: S10ko {start|stop|restart|status}
+ # @note Interactive On-Demand Subcommands (over SSH / UART):
+ #   - load-periph : bq25798_charger.ko + icm20948.ko
+ #   - load-core   : utils.ko + soc_utils.ko + rmem_manager.ko (64 MiB @ 0x0c000000)
+ #   - load-media  : load-core + soc_rotator.ko + soc_fb_layer_mixer.ko +
+ #                   soc_fb.ko + soc_camera.ko + optional lcd_sy049wdm01.ko
+ #   - load-all    : load-periph + load-media
+ #   WiFi modules (aic8800_bsp.ko / aic8800_fdrv.ko) are managed by S60WiFi.
+ #
+ # Usage: S10ko {start|stop|restart|status|load-periph|load-core|load-media|load-all}
  #
 
 RMEM_START_DEFAULT="0x0c000000"
@@ -23,18 +25,33 @@ RMEM_SIZE_DEFAULT="0x04000000"
 FB_IS_SRDMA="${FB_IS_SRDMA:-0}"
 FB_MIXER_ENABLE="${FB_MIXER_ENABLE:-0}"
 FB_SRDMA_FRAMES="${FB_SRDMA_FRAMES:-0}"
+BOOT_KO_FLAG="/manufacturer/enable_boot_ko"
 
 find_ko()
 {
     local name="$1"
-    local kver d
+    local kver d found
     kver=$(uname -r 2>/dev/null || echo "")
-    for d in /module_driver "/lib/modules/${kver}" /lib/modules /ko; do
+    for d in \
+        /module_driver \
+        "/lib/modules/${kver}" \
+        "/lib/modules/${kver}/extra" \
+        "/lib/modules/${kver}/kernel/drivers/power/supply" \
+        "/lib/modules/${kver}/kernel/drivers/misc/icm20948" \
+        /lib/modules \
+        /ko; do
         if [ -f "${d}/${name}" ]; then
             echo "${d}/${name}"
             return 0
         fi
     done
+    if [ -n "$kver" ] && [ -d "/lib/modules/${kver}" ]; then
+        found=$(find "/lib/modules/${kver}" -type f -name "$name" 2>/dev/null | head -n 1)
+        if [ -n "$found" ] && [ -f "$found" ]; then
+            echo "$found"
+            return 0
+        fi
+    fi
     return 1
 }
 
@@ -60,7 +77,7 @@ load_mod()
     }
 
     if insmod "$ko_path" "$@" 2>/dev/null; then
-        echo "[S10ko] loaded $ko_name"
+        echo "[S10ko] loaded $ko_name ($ko_path)"
         return 0
     else
         echo "[S10ko] WARN: insmod $ko_name failed (tolerated in Stage 1)"
@@ -90,11 +107,19 @@ parse_rmem_cmdline()
     done
 }
 
-do_start()
+do_load_periph()
+{
+    load_mod bq25798_charger.ko
+    load_mod icm20948.ko
+    echo "[S10ko] peripheral modules processed (bq25798_charger, icm20948)"
+    return 0
+}
+
+do_load_core()
 {
     parse_rmem_cmdline
 
-    # 1. Core utilities (required by rmem_manager, rotator, fb, camera, aic8800)
+    # 1. Core utilities (used by rmem_manager, rotator, fb, camera, aic8800)
     load_mod utils.ko
     load_mod soc_utils.ko
 
@@ -102,6 +127,14 @@ do_start()
     load_mod rmem_manager.ko \
         "rmem_start=${RMEM_START}" \
         "rmem_size=${RMEM_SIZE}"
+
+    echo "[S10ko] core modules processed (rmem=${RMEM_SIZE}@${RMEM_START})"
+    return 0
+}
+
+do_load_media()
+{
+    do_load_core
 
     # 3. Display pipeline dependencies (soc_fb imports symbols from rotator & fb_layer_mixer)
     load_mod soc_rotator.ko
@@ -138,14 +171,32 @@ do_start()
         load_mod lcd_sy049wdm01.ko
     fi
 
-    echo "[S10ko] kernel modules initialized (rmem=${RMEM_SIZE}@${RMEM_START})"
+    echo "[S10ko] media modules processed"
     return 0
+}
+
+do_load_all()
+{
+    do_load_periph
+    do_load_media
+    return 0
+}
+
+do_start()
+{
+    if [ "${STAGE1_BOOT_LOAD_KO:-0}" != "1" ] && [ ! -e "$BOOT_KO_FLAG" ]; then
+        echo "[S10ko] Safe-boot default: peripheral/media .ko modules deferred (use 'S10ko load-periph|load-core|load-media|load-all' over SSH)"
+        return 0
+    fi
+
+    echo "[S10ko] boot module loading enabled (${BOOT_KO_FLAG} / STAGE1_BOOT_LOAD_KO=1)"
+    do_load_all
 }
 
 do_stop()
 {
     local mod
-    for mod in lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager soc_utils utils; do
+    for mod in icm20948 bq25798_charger lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager soc_utils utils; do
         if is_loaded "$mod"; then
             rmmod "$mod" 2>/dev/null || true
         fi
@@ -157,7 +208,7 @@ do_stop()
 do_status()
 {
     local mod
-    for mod in utils soc_utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb soc_camera lcd_sy049wdm01; do
+    for mod in bq25798_charger icm20948 utils soc_utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb soc_camera lcd_sy049wdm01; do
         if is_loaded "$mod"; then
             echo "[S10ko] $mod: LOADED"
         else
@@ -167,12 +218,16 @@ do_status()
 }
 
 case "$1" in
-    start)   do_start ;;
-    stop)    do_stop ;;
-    restart) do_stop; do_start ;;
-    status)  do_status ;;
+    start)                   do_start ;;
+    stop)                    do_stop ;;
+    restart)                 do_stop; do_start ;;
+    status)                  do_status ;;
+    load-periph|load_periph) do_load_periph ;;
+    load-core|load_core)     do_load_core ;;
+    load-media|load_media)   do_load_media ;;
+    load-all|load_all)       do_load_all ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status}"
+        echo "Usage: $0 {start|stop|restart|status|load-periph|load-core|load-media|load-all}"
         exit 1
         ;;
 esac

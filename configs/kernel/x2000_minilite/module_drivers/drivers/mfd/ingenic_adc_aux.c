@@ -24,6 +24,7 @@
 #include <linux/spinlock.h>
 #include <linux/delay.h>
 #include <linux/clk.h>
+#include <linux/capability.h>
 #include <linux/proc_fs.h>
 #include <linux/mfd/core.h>
 #include <linux/vmalloc.h>
@@ -80,6 +81,12 @@ struct ingenic_adc_aux {
 	struct miscdevice mdev;
 };
 
+struct ingenic_adc_aux_file {
+	struct ingenic_adc_aux *adc_aux;
+	unsigned int enable_count;
+	struct mutex lock;
+};
+
 enum aux_ch {
 	SADC_AUX0,
 	SADC_AUX1,
@@ -90,6 +97,7 @@ enum aux_ch {
 };
 
 static struct ingenic_adc_aux *g_sadc_aux_devs[INGENIC_SADC_MAX_AUX];
+static DEFINE_MUTEX(g_sadc_devs_lock);
 
 static irqreturn_t ingenic_adc_aux_irq_handler(int irq, void *devid)
 {
@@ -145,7 +153,7 @@ static int ingenic_adc_aux_sample_raw(struct ingenic_adc_aux *aux,
 		else
 			raw = (readl(aux->base - 2) & AUX_VOLT_HIGH) >> 16;
 		raw &= AUX_VOLT_LOW;
-		mv = (raw * VREF_ADC) / AUXCONST;
+		mv = (raw * READ_ONCE(VREF_ADC)) / AUXCONST;
 		aux->voltage = mv;
 	} else {
 		ret = -ETIMEDOUT;
@@ -185,15 +193,21 @@ EXPORT_SYMBOL_GPL(ingenic_adc_aux_sample_volt);
 int ingenic_sadc_read_raw(int ch, unsigned int *raw_out, unsigned int *mv_out)
 {
 	struct ingenic_adc_aux *aux;
+	int ret;
 
 	if (ch < 0 || ch >= INGENIC_SADC_MAX_AUX)
 		return -EINVAL;
 
+	mutex_lock(&g_sadc_devs_lock);
 	aux = READ_ONCE(g_sadc_aux_devs[ch]);
-	if (!aux)
+	if (!aux) {
+		mutex_unlock(&g_sadc_devs_lock);
 		return -ENODEV;
+	}
+	ret = ingenic_adc_aux_sample_raw(aux, raw_out, mv_out);
+	mutex_unlock(&g_sadc_devs_lock);
 
-	return ingenic_adc_aux_sample_raw(aux, raw_out, mv_out);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ingenic_sadc_read_raw);
 
@@ -212,22 +226,59 @@ EXPORT_SYMBOL_GPL(ingenic_sadc_read_mv);
 
 int ingenic_adc_aux_open(struct inode *inode, struct file *filp)
 {
-	/* Power management (ADENA BIT(15)) is refcounted in ingenic_adc_v13.c */
+	struct miscdevice *mdev = filp->private_data;
+	struct ingenic_adc_aux *aux;
+	struct ingenic_adc_aux_file *af;
+
+	if (!mdev)
+		return -ENODEV;
+	aux = container_of(mdev, struct ingenic_adc_aux, mdev);
+
+	af = kzalloc(sizeof(*af), GFP_KERNEL);
+	if (!af)
+		return -ENOMEM;
+
+	af->adc_aux = aux;
+	af->enable_count = 0;
+	mutex_init(&af->lock);
+	filp->private_data = af;
 	return 0;
 }
 
 int ingenic_adc_aux_release(struct inode *inode, struct file *filp)
 {
+	struct ingenic_adc_aux_file *af = filp->private_data;
+	struct ingenic_adc_aux *adc_aux;
+
+	if (!af)
+		return 0;
+
+	mutex_lock(&af->lock);
+	adc_aux = af->adc_aux;
+	while (af->enable_count > 0) {
+		if (adc_aux && adc_aux->cell && adc_aux->cell->disable) {
+			mutex_lock(&adc_aux->lock);
+			adc_aux->cell->disable(adc_aux->pdev);
+			mutex_unlock(&adc_aux->lock);
+		}
+		af->enable_count--;
+	}
+	mutex_unlock(&af->lock);
+
+	filp->private_data = NULL;
+	kfree(af);
 	return 0;
 }
 
 ssize_t ingenic_adc_aux_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
 {
-	struct miscdevice *dev = filp->private_data;
-	struct ingenic_adc_aux *aux = container_of(dev, struct ingenic_adc_aux, mdev);
+	struct ingenic_adc_aux_file *af = filp->private_data;
+	struct ingenic_adc_aux *aux = af ? af->adc_aux : NULL;
 	unsigned int mv = 0;
 	int ret;
 
+	if (!aux)
+		return -ENODEV;
 	if (len < sizeof(int))
 		return -EINVAL;
 
@@ -247,24 +298,53 @@ static long ingenic_adc_aux_ioctl(struct file *filp, unsigned int cmd, unsigned 
 {
 	int ret = 0;
 	unsigned int vref;
-	struct miscdevice *dev = filp->private_data;
-	struct ingenic_adc_aux *adc_aux = container_of(dev, struct ingenic_adc_aux, mdev);
+	struct ingenic_adc_aux_file *af = filp->private_data;
+	struct ingenic_adc_aux *adc_aux = af ? af->adc_aux : NULL;
+
+	if (!adc_aux)
+		return -ENODEV;
 
 	if (_IOC_TYPE(cmd) == ADC_MAGIC_NUMBER) {
 		switch (cmd) {
 		case ADC_ENABLE:
+			if (!capable(CAP_SYS_ADMIN))
+				return -EPERM;
+			mutex_lock(&af->lock);
+			if (af->enable_count == UINT_MAX) {
+				mutex_unlock(&af->lock);
+				return -EOVERFLOW;
+			}
+			mutex_lock(&adc_aux->lock);
 			ret = adc_aux->cell->enable(adc_aux->pdev);
+			mutex_unlock(&adc_aux->lock);
+			if (!ret)
+				af->enable_count++;
+			mutex_unlock(&af->lock);
 			break;
 		case ADC_DISABLE:
+			if (!capable(CAP_SYS_ADMIN))
+				return -EPERM;
+			mutex_lock(&af->lock);
+			if (af->enable_count == 0) {
+				mutex_unlock(&af->lock);
+				return -EINVAL;
+			}
+			mutex_lock(&adc_aux->lock);
 			ret = adc_aux->cell->disable(adc_aux->pdev);
+			mutex_unlock(&adc_aux->lock);
+			if (!ret)
+				af->enable_count--;
+			mutex_unlock(&af->lock);
 			break;
 		case ADC_SET_VREF:
+			if (!capable(CAP_SYS_ADMIN))
+				return -EPERM;
 			if (copy_from_user(&vref, (void __user *)arg, sizeof(vref)))
 				return -EFAULT;
 			if (vref == 0 || vref > 5000)
 				return -EINVAL;
-			VREF_ADC = vref;
-			dev_info(&adc_aux->pdev->dev, "VREF_ADC=%u\n", VREF_ADC);
+			WRITE_ONCE(VREF_ADC, vref);
+			dev_info(&adc_aux->pdev->dev, "VREF_ADC=%u\n", vref);
 			break;
 		default:
 			ret = -ENOTTY;
@@ -285,6 +365,9 @@ static const struct file_operations ingenic_adc_aux_fops = {
 	.release	= ingenic_adc_aux_release,
 	.read		= ingenic_adc_aux_read,
 	.unlocked_ioctl	= ingenic_adc_aux_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl	= ingenic_adc_aux_ioctl,
+#endif
 };
 
 #ifdef CONFIG_ADC_BASED_KEY_FUN
@@ -369,7 +452,9 @@ static int ingenic_adc_aux_probe(struct platform_device *pdev)
 		goto err_free_irq;
 	}
 
+	mutex_lock(&g_sadc_devs_lock);
 	WRITE_ONCE(g_sadc_aux_devs[aux->channel], aux);
+	mutex_unlock(&g_sadc_devs_lock);
 
 #ifdef CONFIG_ADC_BASED_KEY_FUN
 	if (!strcmp(aux->name, "ingenic_adc_aux_1"))
@@ -399,7 +484,9 @@ static int ingenic_adc_aux_remove(struct platform_device *pdev)
 	if (!aux)
 		return 0;
 
+	mutex_lock(&g_sadc_devs_lock);
 	WRITE_ONCE(g_sadc_aux_devs[aux->channel], NULL);
+	mutex_unlock(&g_sadc_devs_lock);
 	misc_deregister(&aux->mdev);
 	free_irq(aux->irq, aux);
 	iounmap(aux->base);

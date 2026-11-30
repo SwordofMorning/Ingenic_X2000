@@ -91,6 +91,7 @@ USB_MUTEX_DIR="/tmp/run/usb_switch.lock"
 USB_MUTEX_PID_FILE="/tmp/run/usb_switch.lock/pid"
 USB_LOG_FILE="/tmp/usb_gadget.log"
 USB_SCRIPT_TAG=$(basename "$0")
+USB_CUR_PID="$$"
 
 # Network configuration (aligned with Hi3559V200 S85USB & /etc/net/udhcpdusb.conf)
 RNDIS_IP="${RNDIS_IP:-192.168.8.168}"
@@ -237,7 +238,7 @@ Func_IsUsbScriptPid()
 # Brief: Atomically write a single-line PID file via rename
 Func_WritePidFileAtomic()
 {
-    local dst="$1" pid="$2" tmp="${1}.tmp.$$"
+    local dst="$1" pid="$2" tmp="${1}.tmp.${USB_CUR_PID}"
     mkdir -p "$(dirname "$dst")" 2>/dev/null
     printf '%s\n' "$pid" > "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null
 }
@@ -246,10 +247,10 @@ Func_WritePidFileAtomic()
 #        (prevents tty_hangup SIGHUP abort AND self-holder D-state deadlock in gserial_free_port)
 Func_ProtectFromSerialHangup()
 {
-    local fd_link fd target detached=0
+    local fd_link fd target detached=0 self_pid="${USB_CUR_PID:-$$}"
     trap '' HUP
     for fd in 0 1 2; do
-        target=$(readlink "/proc/$$/fd/$fd" 2>/dev/null || true)
+        target=$(readlink "/proc/${self_pid}/fd/$fd" 2>/dev/null || true)
         case "$target" in
             /dev/ttyGS*)
                 mkdir -p /tmp 2>/dev/null
@@ -259,12 +260,15 @@ Func_ProtectFromSerialHangup()
                 ;;
         esac
     done
-    for fd_link in /proc/$$/fd/[3-9]; do
+    for fd_link in "/proc/${self_pid}/fd/"*; do
         [ -L "$fd_link" ] || continue
+        fd="${fd_link##*/}"
+        case "$fd" in
+            0|1|2|*[!0-9]*) continue ;;
+        esac
         target=$(readlink "$fd_link" 2>/dev/null || true)
         case "$target" in
             /dev/ttyGS*)
-                fd="${fd_link##*/}"
                 eval "exec ${fd}>&-" 2>/dev/null || true
                 detached=1
                 ;;
@@ -278,7 +282,7 @@ Func_ProtectFromSerialHangup()
 # Brief: Release USB switch mutex & /tmp/run/usb_switching only if owned by $1
 Func_ReleaseSwitchLock()
 {
-    local expected="${1:-$$}" cur_owner sw_owner
+    local expected="${1:-$USB_CUR_PID}" cur_owner sw_owner
     cur_owner=$(head -n 1 "$USB_MUTEX_PID_FILE" 2>/dev/null | tr -dc '0-9')
     sw_owner=$(head -n 1 "$USB_SWITCH_LOCK" 2>/dev/null | tr -dc '0-9')
     if [ "$cur_owner" = "$expected" ]; then
@@ -295,7 +299,7 @@ Func_StopAsyncWorker()
     local pid i=0 cur_owner
     if [ -f "$USB_ASYNC_PID_FILE" ]; then
         pid=$(head -n 1 "$USB_ASYNC_PID_FILE" 2>/dev/null | tr -dc '0-9')
-        if [ -n "$pid" ] && [ "$pid" != "$$" ] && Func_IsUsbScriptPid "$pid"; then
+        if [ -n "$pid" ] && [ "$pid" != "$USB_CUR_PID" ] && Func_IsUsbScriptPid "$pid"; then
             kill -TERM "$pid" 2>/dev/null || true
             while [ "$i" -lt 20 ]; do
                 Func_IsUsbScriptPid "$pid" || break
@@ -324,7 +328,7 @@ Func_StopAsyncWorker()
 # Brief: Acquire atomic mkdir mutex + PID-bearing /tmp/run/usb_switching with stale-lock recovery
 Func_AcquireSwitchLock()
 {
-    local owner="${1:-$$}" tries=0 holder async_p
+    local owner="${1:-$USB_CUR_PID}" tries=0 holder async_p
     mkdir -p /tmp/run 2>/dev/null
     while [ "$tries" -lt 300 ]; do
         if mkdir "$USB_MUTEX_DIR" 2>/dev/null; then
@@ -337,7 +341,7 @@ Func_AcquireSwitchLock()
         if [ -f "$USB_ASYNC_PID_FILE" ]; then
             async_p=$(head -n 1 "$USB_ASYNC_PID_FILE" 2>/dev/null | tr -dc '0-9')
             holder=$(head -n 1 "$USB_MUTEX_PID_FILE" 2>/dev/null | tr -dc '0-9')
-            if [ -n "$async_p" ] && [ "$async_p" != "$$" ] && [ "$holder" = "$async_p" ]; then
+            if [ -n "$async_p" ] && [ "$async_p" != "$USB_CUR_PID" ] && [ "$holder" = "$async_p" ]; then
                 Func_StopAsyncWorker
                 continue
             fi
@@ -381,7 +385,7 @@ Func_ReleaseSerialHolders()
                 /dev/ttyGS*)
                     pid="${fd_link#/proc/}"
                     pid="${pid%%/fd/*}"
-                    [ "$pid" = "$$" ] && continue
+                    [ "$pid" = "$USB_CUR_PID" ] && continue
                     case " $holders " in
                         *" $pid "*) ;;
                         *) holders="$holders $pid" ;;
@@ -477,7 +481,7 @@ Func_KillByCmdline()
     local pat="$1" p pid cmd matched=""
     for p in /proc/[0-9]*; do
         pid="${p#/proc/}"
-        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "$USB_CUR_PID" ] && continue
         [ -r "$p/cmdline" ] || continue
         cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
         case "$cmd" in
@@ -538,7 +542,7 @@ Func_GadgetCleanup()
 
     mkdir -p /tmp/run 2>/dev/null
     if [ ! -s "$USB_SWITCH_LOCK" ]; then
-        Func_WritePidFileAtomic "$USB_SWITCH_LOCK" "$$"
+        Func_WritePidFileAtomic "$USB_SWITCH_LOCK" "$USB_CUR_PID"
     fi
     cd / 2>/dev/null || true
 
@@ -877,6 +881,57 @@ Func_WaitFfsReady()
     return 1
 }
 
+# Brief: Return 0 if mass_storage is currently configured in ConfigFS or active mode
+Func_WasMassStorageActive()
+{
+    local g
+    if grep -q "storage" "$USB_ACTIVE_MODE_FILE" 2>/dev/null; then
+        return 0
+    fi
+    for g in "$USB_GADGET"/*; do
+        [ -d "$g/functions/mass_storage.0" ] && return 0
+    done
+    return 1
+}
+
+# Brief: Ensure /userdata (mmcblk0p15) is mounted before MTP starts or after UMS stops,
+#        so umtprd NEVER exports the 128 MiB rootfs.ext4:/userdata mountpoint directory!
+Func_EnsureUserdataMounted()
+{
+    local mp="${MTP_STORAGE%/}"
+    [ -z "$mp" ] && mp="/userdata"
+
+    if [ "$mp" != "/userdata" ]; then
+        mkdir -p "$MTP_STORAGE" 2>/dev/null || true
+        return 0
+    fi
+
+    if grep -q " /userdata " /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+
+    Func_Log "/userdata is unmounted; invoking S20mount mount_userdata ..."
+    if [ -x /etc/init.d/S20mount ]; then
+        if /etc/init.d/S20mount mount_userdata; then
+            grep -q " /userdata " /proc/mounts 2>/dev/null && return 0
+        fi
+    fi
+
+    # Safe direct mount fallback (never auto-formats)
+    if [ -b "$STORAGE_FILE" ]; then
+        mkdir -p /userdata 2>/dev/null || true
+        mount -t ext4 -o rw,noatime "$STORAGE_FILE" /userdata 2>/dev/null || \
+            mount -t vfat -o rw,noatime,utf8,umask=0,flush,errors=remount-ro "$STORAGE_FILE" /userdata 2>/dev/null || \
+            mount -o ro,noatime "$STORAGE_FILE" /userdata 2>/dev/null || true
+    fi
+
+    if ! grep -q " /userdata " /proc/mounts 2>/dev/null; then
+        Func_Log "ERROR: /userdata is not mounted; refusing to export rootfs:/userdata over MTP"
+        return 1
+    fi
+    return 0
+}
+
 # Brief: Setup ffs.mtp, mount /dev/usb-ffs/mtp, start umtprd, wait for ep1
 Func_SetupAndRunMtp()
 {
@@ -886,7 +941,7 @@ Func_SetupAndRunMtp()
         return 1
     }
 
-    mkdir -p "$MTP_STORAGE" 2>/dev/null || true
+    Func_EnsureUserdataMounted || return 1
     mkdir functions/ffs.mtp || return 1
     ln -s functions/ffs.mtp configs/c.1/ffs.mtp || return 1
 
@@ -1176,7 +1231,12 @@ API_ApplyFunctions()
     fi
 
     # Tear down old gadget and initialize new ConfigFS tree
+    local was_ums=0
+    Func_WasMassStorageActive && was_ums=1
     Func_GadgetCleanup || return 4
+    if [ "$was_ums" -eq 1 ] && [ "$has_ums" -eq 0 ]; then
+        Func_EnsureUserdataMounted || true
+    fi
     Func_GadgetInit "$GADGET_NAME" "$RESOLVED_VID" "$RESOLVED_PID" \
         "$RESOLVED_CLS" "$RESOLVED_SUB" "$RESOLVED_PROTO" "$canon" || return 4
 
@@ -1367,7 +1427,7 @@ API_StartAsync()
     local req_mode="${1:-}" async_pid handoff_file="$USB_MUTEX_DIR/handoff"
     Func_ProtectFromSerialHangup
     Func_StopAsyncWorker
-    Func_AcquireSwitchLock "$$" || return 1
+    Func_AcquireSwitchLock "$USB_CUR_PID" || return 1
     touch "$handoff_file" 2>/dev/null
 
     (
@@ -1379,9 +1439,10 @@ API_StartAsync()
         done
         my_pid=$(head -n 1 "$USB_ASYNC_PID_FILE" 2>/dev/null | tr -dc '0-9')
         [ -z "$my_pid" ] && my_pid=$(awk '/^PPid:/{print $2; exit}' /proc/self/status 2>/dev/null || echo "$$")
-        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$my_pid"' EXIT
-        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$my_pid"; exit 143' TERM
-        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$my_pid"; exit 130' INT
+        USB_CUR_PID="$my_pid"
+        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$USB_CUR_PID"' EXIT
+        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$USB_CUR_PID"; exit 143' TERM
+        trap 'rm -f "$USB_ASYNC_PID_FILE" 2>/dev/null; Func_ReleaseSwitchLock "$USB_CUR_PID"; exit 130' INT
         API_StartSync "$req_mode"
     ) </dev/null >"$USB_LOG_FILE" 2>&1 &
     async_pid=$!
@@ -1423,8 +1484,14 @@ API_SetMode()
 
 API_Stop()
 {
+    local was_ums=0 rc
+    Func_WasMassStorageActive && was_ums=1
     Func_GadgetCleanup
-    return $?
+    rc=$?
+    if [ "$was_ums" -eq 1 ]; then
+        Func_EnsureUserdataMounted || true
+    fi
+    return "$rc"
 }
 
 API_Status()
@@ -1506,10 +1573,10 @@ Func_BeginSyncLock()
 {
     Func_ProtectFromSerialHangup
     Func_StopAsyncWorker
-    Func_AcquireSwitchLock "$$" || return 1
-    trap 'Func_ReleaseSwitchLock "$$"' EXIT
-    trap 'Func_ReleaseSwitchLock "$$"; exit 143' TERM
-    trap 'Func_ReleaseSwitchLock "$$"; exit 130' INT
+    Func_AcquireSwitchLock "$USB_CUR_PID" || return 1
+    trap 'Func_ReleaseSwitchLock "$USB_CUR_PID"' EXIT
+    trap 'Func_ReleaseSwitchLock "$USB_CUR_PID"; exit 143' TERM
+    trap 'Func_ReleaseSwitchLock "$USB_CUR_PID"; exit 130' INT
     return 0
 }
 
@@ -1588,7 +1655,7 @@ main()
     esac
 
     if [ "$async_spawned" -eq 0 ] && [ "$lock_owned" -eq 1 ]; then
-        Func_ReleaseSwitchLock "$$"
+        Func_ReleaseSwitchLock "$USB_CUR_PID"
     fi
     return "$ret"
 }

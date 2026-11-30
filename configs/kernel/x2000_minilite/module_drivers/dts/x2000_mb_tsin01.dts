@@ -148,7 +148,7 @@
 };
 
 &cpufreq {
-	status = "okay";
+	status = "disabled";
 	operating-points = <
 		/* kHz   uV */
 		1200000 900000
@@ -197,11 +197,37 @@
 		line-name = "vddio-sd-1v8-en";
 	};
 
+	/* PC05: MB CON5.4 <-> CNT CON1.98 -> USB CON7.19 U14 TMI3258 EN (5V PWR_LASER buck off) */
+	laser-en-off-hog {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
+		output-low;
+		line-name = "laser-en-off";
+	};
+
 	ms1836-en-hog {
 		gpio-hog;
 		gpios = <7 GPIO_ACTIVE_HIGH INGENIC_GPIO_NOBIAS>;
 		output-low;
 		line-name = "ms1836s-pwr-off";
+	};
+};
+
+&gpe {
+	/* PE22: MB CON7.6 -> OLED CON2.35 LCD_RST (keep low in Stage 1 headless mode) */
+	lcd-rst-low-hog {
+		gpio-hog;
+		gpios = <22 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
+		output-low;
+		line-name = "lcd-rst-low";
+	};
+
+	/* PE23: MB Q2 CJ3139K P-MOS gate EFUSE_N (active-low -> high keeps AVDEFUSE off) */
+	efuse-pwr-off-hog {
+		gpio-hog;
+		gpios = <23 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
+		output-high;
+		line-name = "efuse-pwr-off";
 	};
 };
 
@@ -265,7 +291,7 @@
 	/*
 	 * TDK InvenSense ICM-20948 9-axis IMU on THG-CNT_VA p.5 (AD0 -> GND via R27 1K => 0x68):
 	 *   SCL = PC27 (MB CON5.11 <-> CNT CON1.89), SDA = PC28 (MB CON5.7 <-> CNT CON1.93)
-	 *   INT1 = PE05 (MB CON5.61 <-> CNT CON1.39 -> 20948_INT_1V8, active-low OD, R73 2.2K PU to 1.8V)
+	 *   INT1 = PE05 (MB CON5.61 <-> CNT CON1.39 -> 20948_INT_1V8, active-low OD, R26 2.2K PU to 1.8V)
 	 */
 	icm20948: icm20948@68 {
 		compatible = "invensense,icm20948";
@@ -296,13 +322,16 @@
 /*
  * MSC1: AIC8800D80 (BL-M8800DS2) 1.8V 4-bit SDIO WiFi on PD08..PD13.
  *   - ingenic,sdio_clk = <1> adds msc1 (pdev->id == 1) to manual_list for ingenic_mmc_manual_detect(1, 1|0).
- *   - Neither non-removable nor broken-cd is set so idle boot has 0 polling AND S60WiFi stop/start
- *     cleanly removes and re-enumerates the SDIO card via ingenic_mmc_manual_detect(1, 0|1).
+ *   - Default/disable pinctrl state holds PD08..PD13 in input pull-down (0V) so 1.8V SDIO pull-ups
+ *     never back-power unpowered BL-M8800DS2 when WiFi rails are at 0V; ingenic_mmc_manual_detect(1, 1)
+ *     switches to "enable" (msc1_4bit) with internal 1.8V pull-ups on CMD/DAT0..3.
  */
 &msc1 {
 	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&msc1_4bit>;
+	pinctrl-names = "default", "enable", "disable";
+	pinctrl-0 = <&msc1_4bit_off>;
+	pinctrl-1 = <&msc1_4bit>;
+	pinctrl-2 = <&msc1_4bit_off>;
 	bus-width = <4>;
 	max-frequency = <50000000>;
 	cap-sd-highspeed;
@@ -405,6 +434,10 @@
 };
 
 &nemc {
+	status = "disabled";
+};
+
+&efuse {
 	status = "disabled";
 };
 

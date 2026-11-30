@@ -60,10 +60,18 @@
 /* Hibernate control register (HCR) */
 #define HCR_PD			BIT(0)
 
-/* Hibernate wakeup filter counter register (HWFCR) */
+/*
+ * Hibernate wakeup filter counter register (HWFCR):
+ * Bits [15:5] set upper 11 bits of 16-bit 32768 Hz counter (1 LSB = 32/32768 s).
+ * 1000 ms -> 1024 << 5 = 0x8000 (32768 cycles = 1.000 s exact); max = 0xFFE0 (~1999 ms).
+ */
 #define HWFCR_LSB		5
 #define HWFCR_MASK		BITS_H2L(15, HWFCR_LSB)
-#define HWFCR_WAIT_TIME(ms)	(((ms) << HWFCR_LSB) > HWFCR_MASK ? HWFCR_MASK : ((ms) << HWFCR_LSB))
+#define HWFCR_WAIT_TIME(ms)	\
+	((long)(ms) <= 0 ? 0U : \
+	 ((unsigned long)(ms) >= 2000UL ? HWFCR_MASK : \
+	  (((((unsigned int)(ms) * 1024U + 500U) / 1000U) << HWFCR_LSB) > HWFCR_MASK ? \
+	   HWFCR_MASK : ((((unsigned int)(ms) * 1024U + 500U) / 1000U) << HWFCR_LSB))))
 
 /* Hibernate reset counter register (HRCR) */
 #define HRCR_LSB		11

@@ -31,7 +31,8 @@ do_start()
 
     mkdir -p /dev/pts /dev/shm
     is_mounted /dev/pts || mount -t devpts -o defaults,gid=5,mode=620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || true
-    is_mounted /dev/shm || mount -t tmpfs -o mode=0777 tmpfs /dev/shm 2>/dev/null || true
+    is_mounted /dev/shm || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+    chmod 1777 /dev/shm 2>/dev/null || true
 
     [ -e /dev/fd ]     || ln -sf /proc/self/fd /dev/fd 2>/dev/null || true
     [ -e /dev/stdin ]  || ln -sf /proc/self/fd/0 /dev/stdin 2>/dev/null || true
@@ -43,6 +44,11 @@ do_start()
 
     mkdir -p /tmp/run /tmp/log /tmp/umtprd /tmp/etc /var/run /var/lib/misc
     touch /tmp/run/utmp /tmp/resolv.conf 2>/dev/null || true
+
+    # Bring up loopback unconditionally before SSH and local IPC services
+    ifconfig lo 127.0.0.1 netmask 255.0.0.0 up 2>/dev/null || \
+        ifconfig lo 127.0.0.1 up 2>/dev/null || \
+        ip link set lo up 2>/dev/null || true
 
     # Initialize /etc/TZ (and /tmp/TZ) so /etc/profile.d/tz.sh exports a valid
     # POSIX TZ on glibc 2.28 shells; preserve existing /etc/TZ written by rtc_test.

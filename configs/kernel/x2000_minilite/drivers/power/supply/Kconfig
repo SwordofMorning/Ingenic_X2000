@@ -635,9 +635,12 @@ config CHARGER_BQ25798
 	depends on GPIOLIB || COMPILE_TEST
 	select REGMAP_I2C
 	help
-	  Say Y to enable support for the TI BQ25798 dual-input buck-boost
+	  Say Y or M to enable support for the TI BQ25798 dual-input buck-boost
 	  battery charger on Ingenic X2000 Mini-Lite (2S 16340 internal +
 	  2S 18650 external battery telemetry via X2000 SADC).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called bq25798_charger.
 
 config CHARGER_BQ25890
 	tristate "TI BQ25890 battery charger driver"

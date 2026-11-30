@@ -30,6 +30,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -119,6 +122,103 @@ static void detect_sysfs_base(void)
 		snprintf(g_sysfs_base, sizeof(g_sysfs_base), "%s", SYSFS_BASE_CLASS);
 	else
 		snprintf(g_sysfs_base, sizeof(g_sysfs_base), "%s", SYSFS_BASE_PLAT);
+}
+
+static int find_ko_recursive(const char *dir_path, const char *ko_name,
+			     int depth, char *out, size_t out_sz)
+{
+	DIR *dir;
+	struct dirent *de;
+
+	if (depth > 5)
+		return -1;
+	dir = opendir(dir_path);
+	if (!dir)
+		return -1;
+
+	while ((de = readdir(dir)) != NULL) {
+		char child[512];
+		struct stat st;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
+		if (strcmp(de->d_name, ko_name) == 0 && access(child, R_OK) == 0) {
+			snprintf(out, out_sz, "%s", child);
+			closedir(dir);
+			return 0;
+		}
+		if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+			if (find_ko_recursive(child, ko_name, depth + 1, out, out_sz) == 0) {
+				closedir(dir);
+				return 0;
+			}
+		}
+	}
+	closedir(dir);
+	return -1;
+}
+
+static int locate_icm20948_ko(char *out, size_t out_sz)
+{
+	const char *direct = "/module_driver/icm20948.ko";
+	struct utsname uts;
+
+	if (access(direct, R_OK) == 0) {
+		snprintf(out, out_sz, "%s", direct);
+		return 0;
+	}
+	if (uname(&uts) == 0 && uts.release[0]) {
+		char mod_root[256];
+
+		snprintf(mod_root, sizeof(mod_root), "/lib/modules/%s", uts.release);
+		if (find_ko_recursive(mod_root, "icm20948.ko", 0, out, out_sz) == 0)
+			return 0;
+	}
+	return -1;
+}
+
+static int run_insmod_ko(const char *ko_path)
+{
+	pid_t pid = fork();
+	int status = 0;
+
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		char * const args_sbin[] = { (char *)"/sbin/insmod", (char *)ko_path, NULL };
+		char * const args_bin[]  = { (char *)"/bin/insmod",  (char *)ko_path, NULL };
+		char * const args_path[] = { (char *)"insmod",       (char *)ko_path, NULL };
+
+		execv("/sbin/insmod", args_sbin);
+		execv("/bin/insmod", args_bin);
+		execvp("insmod", args_path);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static void maybe_autoload_icm20948_ko(void)
+{
+	char ko_path[512];
+	int i;
+
+	if (access(DEV_PATH, F_OK) == 0 || geteuid() != 0)
+		return;
+	if (locate_icm20948_ko(ko_path, sizeof(ko_path)) != 0)
+		return;
+
+	(void)run_insmod_ko(ko_path);
+	for (i = 0; i < 6; i++) {
+		if (access(DEV_PATH, F_OK) == 0)
+			break;
+		usleep(25000);
+	}
+	detect_sysfs_base();
 }
 
 static int read_text_file(const char *path, char *buf, size_t sz)
@@ -578,7 +678,9 @@ static int run_abi_selftest(int fd)
 		return 1;
 	}
 	poll(&pfd, 1, 200);
-	(void)read(fd, &all, sizeof(all));
+	if (read(fd, &all, sizeof(all)) < 0) {
+		/* non-fatal drain before timed 50Hz test */
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (i = 0; i < 5; i++) {
 		if (poll(&pfd, 1, 200) <= 0 ||
@@ -690,6 +792,7 @@ int main(int argc, char **argv)
 			return 1;
 		ctx.backend = BACKEND_I2C_DIRECT;
 	} else {
+		maybe_autoload_icm20948_ko();
 		ctx.fd = open(DEV_PATH, O_RDWR);
 		if (ctx.fd >= 0) {
 			ctx.backend = BACKEND_CHARDEV;

@@ -11,15 +11,18 @@
  #         p9: app_a         p10: app_b        p11: resource_a   p12: resource_b
  #         p13: manufacturer p14: refactory    p15: userdata
  #
- # @note PR #22 rw,noatime policy:
+ # @note PR #22 rw,noatime & P0-02 non-blank data protection policy:
  #         /, /app, /resource, /manufacturer -> ext4 rw,noatime (e2fsck -p before mount)
  #         /refactory -> UNMOUNTED by default (mounted ext4 rw,noatime via mount_refactory
  #                       or recovery=1/mini_recovery=1 kernel cmdline flag)
- #         /userdata  -> auto-detect ext4 vs vfat, fsck, auto-format if blank/unformatted
+ #         /userdata  -> auto-detect ext4 vs vfat (with utf8), fsck; auto-format as
+ #                       journaled ext4 (-O ^64bit,^metadata_csum -L MINI_DATA) ONLY
+ #                       when strictly blank (all 0x00/0xFF). Non-blank partitions are
+ #                       NEVER auto-formatted on mount failure!
  #         /tmp       -> 8M tmpfs (size=8m,nosuid,nodev)
  #         VM tuning  -> dirty_background_bytes=2097152, dirty_bytes=6291456
  #
- # Usage: S20mount {start|stop|restart|status|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}
+ # Usage: S20mount {start|stop|restart|status|mount_userdata|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}
  #
 
 PROC_CMDLINE="/proc/cmdline"
@@ -28,6 +31,9 @@ RES_MOUNT="/resource"
 MANUF_MOUNT="/manufacturer"
 REFACTORY_MOUNT="/refactory"
 USERDATA_MOUNT="/userdata"
+USERDATA_DEFAULT_FSTYPE="${USERDATA_DEFAULT_FSTYPE:-ext4}"
+VFAT_RW_OPTS="rw,noatime,utf8,umask=0,flush,errors=remount-ro"
+VFAT_RO_OPTS="ro,noatime,utf8,umask=0"
 
 find_ota_tool()
 {
@@ -129,7 +135,9 @@ is_mounted()
     grep -q " $1 " /proc/mounts 2>/dev/null
 }
 
-# Verify dd actually read 4096 bytes before testing for all-0x00 / all-0xFF blank pattern
+# Verify dd read exact 4096-byte window(s) and ALL bytes are 0x00 or 0xFF.
+# Checks both offset 0 (FAT BPB + ext4 primary superblock @ +1024) and offset +32768
+# (backup boot/superblock region) so header-only corruption never looks blank!
 is_blank_device()
 {
     local tmp_chk="/tmp/.blank_chk_$$"
@@ -146,7 +154,19 @@ is_blank_device()
     fi
     non_blank=$(tr -d '\000\377' < "$tmp_chk" 2>/dev/null | wc -c | tr -d ' ')
     rm -f "$tmp_chk"
-    [ "${non_blank:-1}" -eq 0 ]
+    [ "${non_blank:-1}" -eq 0 ] || return 1
+
+    # Secondary sample at +32 KiB (if partition >= 36 KiB)
+    if dd if="$1" of="$tmp_chk" bs=512 skip=64 count=8 2>/dev/null; then
+        sz=$(wc -c < "$tmp_chk" 2>/dev/null | tr -d ' ')
+        if [ "${sz:-0}" -eq 4096 ]; then
+            non_blank=$(tr -d '\000\377' < "$tmp_chk" 2>/dev/null | wc -c | tr -d ' ')
+            rm -f "$tmp_chk"
+            [ "${non_blank:-1}" -eq 0 ] || return 1
+        fi
+    fi
+    rm -f "$tmp_chk"
+    return 0
 }
 
 detect_fstype()
@@ -178,9 +198,11 @@ format_ext4_dev()
     local dev="$1"
     local label="$2"
     if command -v mke2fs >/dev/null 2>&1; then
-        mke2fs -t ext4 -F -L "$label" -O ^64bit "$dev" >/dev/null 2>&1
+        mke2fs -t ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
     elif command -v mkfs.ext4 >/dev/null 2>&1; then
-        mkfs.ext4 -F -L "$label" -O ^64bit "$dev" >/dev/null 2>&1
+        mkfs.ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
     else
         return 1
     fi
@@ -189,10 +211,12 @@ format_ext4_dev()
 format_userdata_dev()
 {
     local dev="$1"
-    if command -v mkfs.vfat >/dev/null 2>&1; then
-        mkfs.vfat -n MINI_DATA "$dev" >/dev/null 2>&1 && return 0
+    if [ "$USERDATA_DEFAULT_FSTYPE" = "vfat" ]; then
+        if command -v mkfs.vfat >/dev/null 2>&1; then
+            mkfs.vfat -n MINI_DATA "$dev" >/dev/null 2>&1 && return 0
+        fi
     fi
-    format_ext4_dev "$dev" "userdata"
+    format_ext4_dev "$dev" "MINI_DATA"
 }
 
 mount_ext4_rw()
@@ -225,37 +249,80 @@ mount_userdata_rw()
             if command -v fsck.vfat >/dev/null 2>&1; then
                 fsck.vfat -a "$dev" >/dev/null 2>&1 || true
             fi
-            mount -t vfat -o rw,noatime,umask=0,flush,errors=remount-ro "$dev" "$mp" 2>/dev/null && return 0
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
             ;;
         *)
-            # Probe ext4 then vfat when blkid TYPE= is absent
-            run_e2fsck "$dev"
-            mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
-            if command -v fsck.vfat >/dev/null 2>&1; then
-                fsck.vfat -a "$dev" >/dev/null 2>&1 || true
+            # Probe ext4 then vfat when blkid TYPE= is absent on a non-blank partition
+            if ! is_blank_device "$dev"; then
+                run_e2fsck "$dev"
+                mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+                if command -v fsck.vfat >/dev/null 2>&1; then
+                    fsck.vfat -a "$dev" >/dev/null 2>&1 || true
+                fi
+                mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
+                mount -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
             fi
-            mount -t vfat -o rw,noatime,umask=0,flush,errors=remount-ro "$dev" "$mp" 2>/dev/null && return 0
-            mount -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
             ;;
     esac
 
-    # Unformatted, blank, or irreparably corrupted userdata: auto-format and mount
-    if is_blank_device "$dev" || [ -z "$fstype" ]; then
-        echo "[S20mount] unformatted/blank userdata detected on $dev, formatting ..."
-    else
-        echo "[S20mount] WARN: corrupted userdata ($fstype) on $dev could not be mounted, reformatting ..."
+    # P0-02 CRITICAL GUARD: ONLY format when the partition is strictly blank (all 0x00/0xFF)!
+    if ! is_blank_device "$dev"; then
+        echo "[S20mount] ERROR: non-blank userdata (${fstype:-unknown}) on $dev failed rw mount; refusing destructive format!"
+        case "$fstype" in
+            ext4|ext3|ext2)
+                if mount -t ext4 -o ro,noatime,noload "$dev" "$mp" 2>/dev/null || \
+                   mount -t ext4 -o ro,noatime "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+            vfat|msdos|fat*)
+                if mount -t vfat -o "$VFAT_RO_OPTS" "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+            *)
+                if mount -t ext4 -o ro,noatime,noload "$dev" "$mp" 2>/dev/null || \
+                   mount -t vfat -o "$VFAT_RO_OPTS" "$dev" "$mp" 2>/dev/null || \
+                   mount -o ro,noatime "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+        esac
+        return 1
     fi
 
+    echo "[S20mount] blank userdata detected on $dev, formatting as ${USERDATA_DEFAULT_FSTYPE} (MINI_DATA) ..."
     if format_userdata_dev "$dev"; then
         fstype=$(detect_fstype "$dev")
-        if [ "$fstype" = "ext4" ]; then
-            mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+        if [ "$fstype" = "vfat" ]; then
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
         else
-            mount -t vfat -o rw,noatime,umask=0,flush,errors=remount-ro "$dev" "$mp" 2>/dev/null && return 0
             mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
         fi
     fi
 
+    return 1
+}
+
+do_mount_userdata()
+{
+    resolve_all_partitions
+    if is_mounted "$USERDATA_MOUNT"; then
+        return 0
+    fi
+    if [ ! -b "$USERDATA_DEV" ]; then
+        echo "[S20mount] ERROR: $USERDATA_DEV block device not found"
+        return 1
+    fi
+    if mount_userdata_rw "$USERDATA_DEV" "$USERDATA_MOUNT"; then
+        echo "[S20mount] mounted $USERDATA_DEV on $USERDATA_MOUNT"
+        return 0
+    fi
+    echo "[S20mount] ERROR: Failed to mount $USERDATA_DEV on $USERDATA_MOUNT"
     return 1
 }
 
@@ -345,6 +412,11 @@ do_start()
         mount -o remount,rw,noatime "$MANUF_MOUNT" 2>/dev/null || true
     fi
 
+    # Honor persistent /manufacturer/enable_boot_ko opt-in now that /manufacturer is mounted
+    if [ -e "${MANUF_MOUNT}/enable_boot_ko" ] && [ -x /etc/init.d/S10ko ]; then
+        /etc/init.d/S10ko start || true
+    fi
+
     # 4. /refactory stays UNMOUNTED during normal boot unless recovery boot flag is active
     cmdline=$(cat "$PROC_CMDLINE" 2>/dev/null || echo "")
     case " $cmdline " in
@@ -353,7 +425,7 @@ do_start()
             ;;
     esac
 
-    # 5. Mount /userdata (auto-detect ext4/vfat, fsck, auto-format if blank/unformatted)
+    # 5. Mount /userdata (auto-detect ext4/vfat, fsck, auto-format ONLY if strictly blank)
     if [ -b "$USERDATA_DEV" ] && ! is_mounted "$USERDATA_MOUNT"; then
         if ! mount_userdata_rw "$USERDATA_DEV" "$USERDATA_MOUNT"; then
             echo "[S20mount] WARN: Failed to mount $USERDATA_DEV on $USERDATA_MOUNT"
@@ -462,8 +534,9 @@ do_remount()
         resource|/resource)         mp="$RES_MOUNT" ;;
         manufacturer|/manufacturer) mp="$MANUF_MOUNT" ;;
         refactory|/refactory)       mp="$REFACTORY_MOUNT" ;;
+        userdata|/userdata)         mp="$USERDATA_MOUNT" ;;
         *)
-            echo "Usage: $0 remount_${mode} [all|root|app|resource|manufacturer|refactory]"
+            echo "Usage: $0 remount_${mode} [all|root|app|resource|manufacturer|refactory|userdata]"
             return 1
             ;;
     esac
@@ -499,13 +572,14 @@ case "$1" in
     stop)             do_stop ;;
     restart)          do_stop; do_start ;;
     status)           do_status ;;
+    mount_userdata)   do_mount_userdata ;;
     mount_refactory)  do_mount_refactory "$2" ;;
     umount_refactory) do_umount_refactory ;;
     remount_rw)       do_remount rw "$2" ;;
     remount_ro)       do_remount ro "$2" ;;
     format)           do_format "$2" ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}"
+        echo "Usage: $0 {start|stop|restart|status|mount_userdata|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}"
         exit 1
         ;;
 esac

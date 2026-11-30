@@ -6,13 +6,21 @@ CONFIG_AIC_WLAN_SUPPORT ?= m
 
 CONFIG_AIC_FW_PATH ?= /lib/firmware/aic_fw
 export CONFIG_AIC_FW_PATH
+export CONFIG_USE_FW_REQUEST = n
+export CONFIG_PREALLOC_RX_SKB = y
+export CONFIG_PREALLOC_TXQ = y
+export CONFIG_OOB = n
+export CONFIG_GPIO_WAKEUP = n
+export CONFIG_RESV_MEM_SUPPORT = y
+export CONFIG_USE_5G = y
 
 obj-$(CONFIG_AIC8800_BTLPM_SUPPORT) += aic8800_btlpm/
-obj-$(CONFIG_AIC8800_WLAN_SUPPORT) += aic8800_fdrv/
 obj-$(CONFIG_AIC_WLAN_SUPPORT) += aic8800_bsp/
+obj-$(CONFIG_AIC8800_WLAN_SUPPORT) += aic8800_fdrv/
 
 # Platform support list
 CONFIG_PLATFORM_ROCKCHIP ?= n
+CONFIG_PLATFORM_ROCKCHIP2 ?= n
 CONFIG_PLATFORM_ALLWINNER ?= n
 CONFIG_PLATFORM_INGENIC_TXX ?= y
 CONFIG_PLATFORM_AMLOGIC ?= n
@@ -45,4 +53,4 @@ uninstall:
 clean:
 	$(MAKE) -C aic8800_bsp clean
 	$(MAKE) -C aic8800_fdrv clean
-	rm -rf modules.order Module.symvers .tmp_versions/
+	rm -rf modules.order Module.symvers .modules.order.cmd .Module.symvers.cmd .tmp_versions/

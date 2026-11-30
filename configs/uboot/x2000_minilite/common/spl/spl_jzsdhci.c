@@ -1404,7 +1404,7 @@ extern int secure_scboot (void *, void *);
 
 static int mmc_load_image_raw(unsigned long sector)
 {
-	int err = 0;
+	u32 blks;
 	u32 image_size_sectors;
 	struct image_header *header;
 
@@ -1412,9 +1412,9 @@ static int mmc_load_image_raw(unsigned long sector)
 					 sizeof(struct image_header));
 
 	/* read image header to find the image size & load address */
-	err = mmc_block_read(sector, 1, header);
-	if (err < 0)
-		goto end;
+	blks = mmc_block_read(sector, 1, (u32 *)header);
+	if (blks == 0 || blks != 1)
+		goto err_out;
 
 #if defined(CONFIG_SPL_OS_BOOT) && defined(CONFIG_JZ_SECURE_SUPPORT)
 	header = (struct image_header *)(CONFIG_SYS_SC_TEXT_BASE -
@@ -1429,14 +1429,18 @@ static int mmc_load_image_raw(unsigned long sector)
 
 	/* convert size to sectors - round up */
 	image_size_sectors = (spl_image.size + 0x200 - 1) / 0x200;
+	if (image_size_sectors == 0)
+		goto err_out;
 
 #if defined(CONFIG_SPL_OS_BOOT) && defined(CONFIG_JZ_SECURE_SUPPORT)
 	spl_image.load_addr -= 2048;
 #endif
 
 	/* Read the header too to avoid extra memcpy */
-	err = mmc_block_read(sector, image_size_sectors,
-			     (void *)spl_image.load_addr);
+	blks = mmc_block_read(sector, image_size_sectors,
+			      (u32 *)spl_image.load_addr);
+	if (blks == 0 || blks != image_size_sectors)
+		goto err_out;
 
 #ifdef DEBUG_DDR_CONTENT
 	dump_ddr_content(spl_image.load_addr, 200);
@@ -1451,12 +1455,12 @@ static int mmc_load_image_raw(unsigned long sector)
 	}
 #endif
 
-end:
-#ifdef CONFIG_SPL_LIBCOMMON_SUPPORT
-	if (err < 0)
-		msc_debug("spl: mmc blk read err - %lu\n", err);
-#endif
-	return err;
+	return 0;
+
+err_out:
+	printf("SPL: mmc blk read err @ %d\n", (int)sector);
+	hang();
+	return -1;
 }
 
 #if defined(CONFIG_SPL_OS_BOOT) && (!defined(CONFIG_CMD_AB_BOOT) || defined(CONFIG_JZSD_OTA_VERSION20))
@@ -1746,8 +1750,8 @@ static void spl_mmc_cfg_os_args(char *kernel_name, char *cmdargs)
 					 sizeof(struct image_header));
 
 	/* read image header to find the image size & load address */
-	ret = mmc_block_read(offset_sector, 1, header);
-	if (ret < 0)
+	ret = mmc_block_read(offset_sector, 1, (u32 *)header);
+	if (ret == 0 || ret != 1)
 		hang();
 
 #ifdef CONFIG_JZ_SECURE_SUPPORT

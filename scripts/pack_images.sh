@@ -123,13 +123,14 @@ fit_ext4_size_arg() {
     [ -n "$used_kb" ] || used_kb=0
 
     # Account for ext4 metadata + journal (4M journal below 128M, 16M at >=128M)
+    # plus ~5% block/inode metadata headroom (allows ~102.8M content in 128M rootfs.ext4).
     if [ "$req_kb" -lt 131072 ]; then
-        min_kb=$((used_kb + used_kb / 5 + 8192))
+        min_kb=$((used_kb + used_kb / 20 + 6144))
         if [ "$min_kb" -ge 131072 ]; then
-            min_kb=$((used_kb + used_kb / 5 + 24576))
+            min_kb=$((used_kb + used_kb / 20 + 20480))
         fi
     else
-        min_kb=$((used_kb + used_kb / 5 + 24576))
+        min_kb=$((used_kb + used_kb / 20 + 20480))
     fi
 
     if [ "$req_kb" -lt "$min_kb" ]; then
@@ -203,13 +204,15 @@ else
     cp -a "$TARGET/." "$STAGE/"
     rm -f "$STAGE/THIS_IS_NOT_YOUR_ROOT_FILESYSTEM"
 fi
+# Remove any dangling host-path symlink /tmp/tmp left by vendor build rules
+rm -rf "$STAGE/tmp/tmp"
 
 # ---------------------------------------------------------------------------
 # 1) Strip binaries in $STAGE (Buildroot target-finalize policy)
 #    Runs BEFORE ownership/makedevs so GNU strip never drops SUID bits (e.g.
 #    /bin/busybox 4755) or leaves non-root ownership on rewritten files.
-#      - strip executables (mode +x) and shared objects
-#      - never strip kernel modules (*.ko)
+#      - strip executables (mode +x) and shared objects (-s)
+#      - strip kernel modules (*.ko) with --strip-debug only (preserving relocs/symbols)
 #      - ld-*.so* and libpthread*.so* keep non-debug symbols (--strip-debug)
 # ---------------------------------------------------------------------------
 stripcmd=""
@@ -223,18 +226,22 @@ else
 fi
 
 if [ "$(cfg BR2_STRIP_strip)" = "y" ] && [ -x "$stripcmd" ] && command -v file >/dev/null 2>&1; then
-    log "stripping binaries in staging tree (keeping *.ko intact)"
-    find "$STAGE" -type f \( -perm /111 -o -name '*.so*' \) -not -name '*.ko' -print0 \
-        | xargs -0 -r file 2>/dev/null \
-        | grep -E ': *ELF ' | cut -d: -f1 \
-        | while IFS= read -r f; do
-              case "$f" in
-                  */ld-*.so*|*/libpthread*.so*)
-                      "$stripcmd" --strip-debug "$f" 2>/dev/null || true ;;
-                  *)
-                      "$stripcmd" -s "$f" 2>/dev/null || true ;;
-              esac
-          done
+    log "stripping binaries in staging tree (*.ko and ld/libpthread with --strip-debug)"
+    find "$STAGE" -type f \( -perm /111 -o -name '*.so*' -o -name '*.ko' \) -exec sh -c '
+        stripcmd="$1"; shift
+        for f do
+            case "$(file -b "$f" 2>/dev/null)" in
+                ELF*)
+                    case "$f" in
+                        *.ko|*/ld-*.so*|*/libpthread*.so*)
+                            "$stripcmd" --strip-debug "$f" 2>/dev/null || true ;;
+                        *)
+                            "$stripcmd" -s "$f" 2>/dev/null || true ;;
+                    esac
+                    ;;
+            esac
+        done
+    ' sh "$stripcmd" {} +
 else
     log "WARNING: not stripping (strip=${stripcmd:-missing}, BR2_STRIP_strip=$(cfg BR2_STRIP_strip), file=$(command -v file || echo missing))"
 fi
@@ -249,7 +256,8 @@ log "stripping group/world-write bits in staging tree"
 find "$STAGE" -not -type l -exec chmod go-w {} +
 
 if [ -f "$USERS_TABLE" ] && [ -x "$BR/support/scripts/mkusers" ]; then
-    user_cnt="$(grep -c '[^[:space:]]' "$USERS_TABLE" 2>/dev/null || echo 0)"
+    user_cnt="$(grep -c '[^[:space:]]' "$USERS_TABLE" 2>/dev/null || true)"
+    user_cnt="${user_cnt:-0}"
     if [ "$user_cnt" -gt 0 ]; then
         log "applying users table ($user_cnt entries: $(awk 'NF && $1 !~ /^#/{print $1}' "$USERS_TABLE" | tr '\n' ' '))"
         mkusers_script="$WORK/mkusers_chown.sh"
@@ -357,6 +365,10 @@ if [ -n "$logo_file" ] && [ -f "$logo_file" ]; then
     chmod 644 "$IMAGES/logo.img"
     log "logo.jpg + logo.img (${logo_actual_bytes}B -> ${LOGO_SIZE})"
 fi
+
+# Strip raw boot-partition logo.jpg from staging rootfs BEFORE packing any
+# NAND (squashfs/ubifs) or eMMC (ext4) filesystem image.
+rm -f "$STAGE/logo.jpg"
 
 # ---------------------------------------------------------------------------
 # 5) Media-aware image generation

@@ -14,7 +14,8 @@
 # 3) original vendor material lives outside the repository
 /original_bsp/
 
-# 3b) optional external offline Buildroot dl/ cache
+# 3b) optional external override Buildroot dl/ cache (default tracked LFS cache
+#     lives in configs/dl_cache/)
 /dl_cache/
 
 # 4) vendor build leftovers that must never enter git (belt and braces; the

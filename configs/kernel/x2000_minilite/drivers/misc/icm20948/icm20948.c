@@ -31,6 +31,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
@@ -81,9 +82,14 @@ struct icm20948_dev {
 	u8 mag_mode;		/* AK09916 CNTL2 mode (default 0x02 = 10Hz) */
 	u8 saved_mag_mode;	/* Saved AK09916 mode across sleep/wake */
 	bool sleeping;		/* On-demand low-power sleep (default false) */
+	bool pm_suspended;
+	bool pre_suspend_sleeping;
+	bool pre_suspend_dmp_enabled;
 	bool irq_enabled;	/* User IRQ enable switch (default true) */
 	bool irq_registered;
 	bool irq_force_sysfs;	/* Keep IRQ running with 0 open FDs when explicitly requested via sysfs */
+	bool misc_sysfs_created;
+	bool i2c_sysfs_created;
 	bool removing;
 	unsigned int open_count;
 
@@ -1069,6 +1075,10 @@ static ssize_t sample_rate_hz_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	if (icm->sleeping) {
 		mutex_unlock(&icm->lock);
 		return -EBUSY;
@@ -1116,10 +1126,14 @@ static ssize_t irq_enable_store(struct device *dev,
 		return ret;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	WRITE_ONCE(icm->irq_enabled, en);
 	icm->irq_force_sysfs = en;
 	icm->storm_window_irqs = 0;
-	ret = icm20948_update_irq_mask_locked(icm);
+	ret = icm->sleeping ? 0 : icm20948_update_irq_mask_locked(icm);
 	mutex_unlock(&icm->lock);
 
 	if (ret == 0 && !en)
@@ -1167,6 +1181,10 @@ static ssize_t accel_fs_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	if (icm->sleeping) {
 		mutex_unlock(&icm->lock);
 		return -EBUSY;
@@ -1205,6 +1223,10 @@ static ssize_t gyro_fs_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	if (icm->sleeping) {
 		mutex_unlock(&icm->lock);
 		return -EBUSY;
@@ -1241,6 +1263,10 @@ static ssize_t mag_mode_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	if (icm->sleeping) {
 		mutex_unlock(&icm->lock);
 		return -EBUSY;
@@ -1287,7 +1313,10 @@ static ssize_t dmp_enable_store(struct device *dev,
 		return ret;
 
 	mutex_lock(&icm->lock);
-	ret = icm20948_set_dmp_enable_locked(icm, en);
+	if (!icm->hw_ready || icm->removing)
+		ret = -ENODEV;
+	else
+		ret = icm20948_set_dmp_enable_locked(icm, en);
 	mutex_unlock(&icm->lock);
 	return ret ? ret : count;
 }
@@ -1303,7 +1332,12 @@ static ssize_t fifo_count_show(struct device *dev,
 	if (!icm || READ_ONCE(icm->removing))
 		return -ENODEV;
 	mutex_lock(&icm->lock);
-	ret = icm20948_get_fifo_count_locked(icm, &cnt);
+	if (!icm->hw_ready || icm->removing)
+		ret = -ENODEV;
+	else if (icm->sleeping)
+		ret = -EBUSY;
+	else
+		ret = icm20948_get_fifo_count_locked(icm, &cnt);
 	mutex_unlock(&icm->lock);
 	if (ret)
 		return ret;
@@ -1335,7 +1369,12 @@ static ssize_t sleep_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 
 	mutex_lock(&icm->lock);
-	ret = icm20948_set_sleep_locked(icm, sleep);
+	if (!icm->hw_ready || icm->removing)
+		ret = -ENODEV;
+	else if (icm->pm_suspended)
+		ret = -EBUSY;
+	else
+		ret = icm20948_set_sleep_locked(icm, sleep);
 	mutex_unlock(&icm->lock);
 
 	return ret ? ret : count;
@@ -1415,6 +1454,10 @@ static ssize_t dmp_firmware_write(struct file *filp, struct kobject *kobj,
 
 	load_addr = (u16)(ICM20948_DMP_LOAD_OFFSET + off);
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
 	ret = icm20948_load_dmp_fw_locked(icm, (const u8 *)buf, (u32)count,
 					  ICM20948_DMP_DEFAULT_START_ADDR,
 					  load_addr);
@@ -1515,7 +1558,8 @@ static int icm20948_misc_release(struct inode *inode, struct file *file)
 		mutex_lock(&icm->lock);
 		if (icm->open_count > 0)
 			icm->open_count--;
-		if (icm->open_count == 0 && icm->hw_ready)
+		if (icm->open_count == 0 && icm->hw_ready &&
+		    !icm->removing && !icm->sleeping)
 			icm20948_update_irq_mask_locked(icm);
 		mutex_unlock(&icm->lock);
 	}
@@ -1598,6 +1642,14 @@ static int icm20948_ioctl_read_fifo(struct icm20948_dev *icm, unsigned long arg)
 		return -EINVAL;
 
 	mutex_lock(&icm->lock);
+	if (!icm->hw_ready || icm->removing) {
+		mutex_unlock(&icm->lock);
+		return -ENODEV;
+	}
+	if (icm->sleeping) {
+		mutex_unlock(&icm->lock);
+		return -EBUSY;
+	}
 	ret = icm20948_get_fifo_count_locked(icm, &avail);
 	if (ret || avail == 0) {
 		mutex_unlock(&icm->lock);
@@ -1653,7 +1705,7 @@ static int icm20948_ioctl_load_dmp(struct icm20948_dev *icm, unsigned long arg)
 		return PTR_ERR(fw_buf);
 
 	mutex_lock(&icm->lock);
-	if (icm->removing) {
+	if (!icm->hw_ready || icm->removing) {
 		mutex_unlock(&icm->lock);
 		kfree(fw_buf);
 		return -ENODEV;
@@ -1720,7 +1772,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (copy_from_user(&mode, (void __user *)arg, sizeof(mode)))
 			return -EFAULT;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1758,7 +1810,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (rate != 0 && (rate < 5 || rate > 500))
 			return -EINVAL;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1796,7 +1848,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (fs != 2 && fs != 4 && fs != 8 && fs != 16)
 			return -EINVAL;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1818,7 +1870,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (fs != 250 && fs != 500 && fs != 1000 && fs != 2000)
 			return -EINVAL;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1838,7 +1890,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (copy_from_user(&en, (void __user *)arg, sizeof(en)))
 			return -EFAULT;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1865,7 +1917,7 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		if (copy_from_user(&en, (void __user *)arg, sizeof(en)))
 			return -EFAULT;
 		mutex_lock(&icm->lock);
-		if (icm->removing) {
+		if (!icm->hw_ready || icm->removing) {
 			mutex_unlock(&icm->lock);
 			return -ENODEV;
 		}
@@ -1878,7 +1930,12 @@ static long icm20948_misc_ioctl(struct file *file, unsigned int cmd,
 		u16 cnt = 0;
 
 		mutex_lock(&icm->lock);
-		ret = icm20948_get_fifo_count_locked(icm, &cnt);
+		if (!icm->hw_ready || icm->removing)
+			ret = -ENODEV;
+		else if (icm->sleeping)
+			ret = -EBUSY;
+		else
+			ret = icm20948_get_fifo_count_locked(icm, &cnt);
 		mutex_unlock(&icm->lock);
 		if (ret == 0 && copy_to_user((void __user *)arg, &cnt, sizeof(cnt)))
 			ret = -EFAULT;
@@ -2033,11 +2090,15 @@ static int icm20948_probe(struct i2c_client *client,
 		if (sysfs_create_group(&icm->miscdev.this_device->kobj,
 				       &icm20948_attr_group))
 			dev_warn(dev, "misc sysfs group attach warning\n");
+		else
+			icm->misc_sysfs_created = true;
 	}
 
 	/* 4. Expose attributes on /sys/bus/i2c/devices/5-0068/ */
 	if (sysfs_create_group(&dev->kobj, &icm20948_attr_group))
 		dev_warn(dev, "i2c client sysfs group attach warning\n");
+	else
+		icm->i2c_sysfs_created = true;
 
 	icm_info(dev,
 		 "ICM-20948 ready (WHO_AM_I=0x%02X, mag=%s, rate=%uHz, irq=%d)\n",
@@ -2054,16 +2115,18 @@ err_class:
 err_pdev:
 	platform_device_unregister(icm->pdev);
 err_disable_irq:
-	mutex_lock(&icm->lock);
-	WRITE_ONCE(icm->removing, true);
-	WRITE_ONCE(icm->irq_enabled, false);
-	icm20948_update_irq_mask_locked(icm);
-	mutex_unlock(&icm->lock);
 	if (icm->irq_registered && client->irq > 0) {
 		disable_irq(client->irq);
 		devm_free_irq(&client->dev, client->irq, icm);
 		WRITE_ONCE(icm->irq_registered, false);
 	}
+	mutex_lock(&icm->lock);
+	WRITE_ONCE(icm->removing, true);
+	WRITE_ONCE(icm->irq_enabled, false);
+	if (icm->hw_ready && !icm->sleeping)
+		icm20948_set_sleep_locked(icm, true);
+	icm->hw_ready = false;
+	mutex_unlock(&icm->lock);
 	g_icm20948 = NULL;
 	return ret;
 }
@@ -2075,12 +2138,8 @@ static int icm20948_remove(struct i2c_client *client)
 	if (!icm)
 		return 0;
 
-	mutex_lock(&icm->lock);
 	WRITE_ONCE(icm->removing, true);
-	icm->hw_ready = false;
 	WRITE_ONCE(icm->irq_enabled, false);
-	icm20948_update_irq_mask_locked(icm);
-	mutex_unlock(&icm->lock);
 
 	if (icm->irq_registered && client->irq > 0) {
 		disable_irq(client->irq);
@@ -2088,12 +2147,25 @@ static int icm20948_remove(struct i2c_client *client)
 		WRITE_ONCE(icm->irq_registered, false);
 	}
 
+	mutex_lock(&icm->lock);
+	if (icm->hw_ready && !icm->sleeping)
+		icm20948_set_sleep_locked(icm, true);
+	else if (icm->hw_ready)
+		icm20948_update_irq_mask_locked(icm);
+	icm->hw_ready = false;
+	mutex_unlock(&icm->lock);
+
 	wake_up_interruptible(&icm->waitq);
 
-	sysfs_remove_group(&client->dev.kobj, &icm20948_attr_group);
-	if (icm->miscdev.this_device)
+	if (icm->i2c_sysfs_created) {
+		sysfs_remove_group(&client->dev.kobj, &icm20948_attr_group);
+		icm->i2c_sysfs_created = false;
+	}
+	if (icm->misc_sysfs_created && icm->miscdev.this_device) {
 		sysfs_remove_group(&icm->miscdev.this_device->kobj,
 				   &icm20948_attr_group);
+		icm->misc_sysfs_created = false;
+	}
 	misc_deregister(&icm->miscdev);
 
 	if (icm->class_dev && icm->imu_class)
@@ -2109,6 +2181,107 @@ static int icm20948_remove(struct i2c_client *client)
 	g_icm20948 = NULL;
 	return 0;
 }
+
+static void icm20948_shutdown(struct i2c_client *client)
+{
+	struct icm20948_dev *icm = i2c_get_clientdata(client);
+
+	if (!icm)
+		return;
+
+	WRITE_ONCE(icm->removing, true);
+	WRITE_ONCE(icm->irq_enabled, false);
+
+	if (icm->irq_registered && client->irq > 0)
+		disable_irq(client->irq);
+
+	mutex_lock(&icm->lock);
+	if (icm->hw_ready && !icm->sleeping)
+		icm20948_set_sleep_locked(icm, true);
+	else if (icm->hw_ready)
+		icm20948_update_irq_mask_locked(icm);
+	icm->hw_ready = false;
+	mutex_unlock(&icm->lock);
+
+	wake_up_interruptible(&icm->waitq);
+}
+
+static int __maybe_unused icm20948_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct icm20948_dev *icm = i2c_get_clientdata(client);
+	int ret = 0;
+
+	if (!icm)
+		return 0;
+
+	if (icm->irq_registered && client->irq > 0)
+		disable_irq(client->irq);
+
+	mutex_lock(&icm->lock);
+	icm->pm_suspended = true;
+	icm->pre_suspend_sleeping = icm->sleeping;
+	icm->pre_suspend_dmp_enabled = icm->dmp_enabled;
+	if (icm->hw_ready && !icm->sleeping) {
+		ret = icm20948_set_sleep_locked(icm, true);
+		if (ret) {
+			icm->pm_suspended = false;
+			mutex_unlock(&icm->lock);
+			if (icm->irq_registered && client->irq > 0)
+				enable_irq(client->irq);
+			return ret;
+		}
+	}
+	mutex_unlock(&icm->lock);
+	return 0;
+}
+
+static int __maybe_unused icm20948_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct icm20948_dev *icm = i2c_get_clientdata(client);
+	int ret = 0;
+
+	if (!icm)
+		return 0;
+
+	mutex_lock(&icm->lock);
+	if (icm->hw_ready && !icm->pre_suspend_sleeping) {
+		ret = icm20948_set_sleep_locked(icm, false);
+		if (ret) {
+			u8 want_mag = icm->saved_mag_mode;
+
+			WRITE_ONCE(icm->sleeping, false);
+			icm->mag_mode = want_mag;
+			ret = icm20948_hw_init_locked(icm);
+		} else {
+			u8 int_cfg = 0;
+
+			/* Re-run full init if VDD cycled during deep suspend */
+			if (icm20948_select_bank_locked(icm, ICM20948_BANK_0) == 0 &&
+			    icm20948_read_regs_locked(icm, ICM20948_REG_INT_PIN_CFG,
+						      &int_cfg, 1) == 0 &&
+			    !(int_cfg & ICM20948_BIT_INT1_ACTL)) {
+				icm->mag_mode = icm->saved_mag_mode;
+				ret = icm20948_hw_init_locked(icm);
+			} else if (icm->pre_suspend_dmp_enabled && icm->dmp_loaded) {
+				icm20948_set_dmp_enable_locked(icm, true);
+			}
+		}
+	}
+	icm->pm_suspended = false;
+	icm->storm_window_init = false;
+	icm->storm_window_irqs = 0;
+	mutex_unlock(&icm->lock);
+
+	if (icm->irq_registered && client->irq > 0)
+		enable_irq(client->irq);
+
+	wake_up_interruptible(&icm->waitq);
+	return ret;
+}
+
+static SIMPLE_DEV_PM_OPS(icm20948_pm_ops, icm20948_suspend, icm20948_resume);
 
 static const struct i2c_device_id icm20948_i2c_ids[] = {
 	{ ICM20948_DRV_NAME, 0 },
@@ -2127,9 +2300,11 @@ static struct i2c_driver icm20948_driver = {
 	.driver = {
 		.name = ICM20948_DRV_NAME,
 		.of_match_table = icm20948_of_match,
+		.pm = &icm20948_pm_ops,
 	},
 	.probe = icm20948_probe,
 	.remove = icm20948_remove,
+	.shutdown = icm20948_shutdown,
 	.id_table = icm20948_i2c_ids,
 };
 module_i2c_driver(icm20948_driver);

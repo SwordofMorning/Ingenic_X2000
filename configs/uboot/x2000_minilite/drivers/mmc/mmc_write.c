@@ -9,8 +9,13 @@
 #include <errno.h>
 #include <config.h>
 #include <common.h>
+#include <malloc.h>
 #include <part.h>
 #include "mmc_private.h"
+
+#ifndef ARCH_DMA_MINALIGN
+#define ARCH_DMA_MINALIGN	64
+#endif
 
 /*
  * X2000 Trap 4 guard: burner_x2000 writes burned_ddr_id at byte 0x4480..0x4483
@@ -20,12 +25,22 @@
 #define X2000_DDR_ID_LBA	34
 #define X2000_DDR_ID_OFF	0x80
 #define X2000_SECTOR_SIZE	512
+#define X2000_BOUNCE_BLOCKS	64
 
 static inline int x2000_ddr_id_valid(u32 id)
 {
 	return (id != 0x00000000U) &&
 	       (id != 0xFFFFFFFFU) &&
 	       ((id & 0xFFFFU) == (id >> 16));
+}
+
+static inline int x2000_is_emmc_user_area(int dev_num, const struct mmc *mmc)
+{
+	if (dev_num != 0 || !mmc)
+		return 0;
+	if (mmc->part_config != MMCPART_NOAVAILABLE)
+		return ((mmc->part_config & PART_ACCESS_MASK) == 0);
+	return (mmc->part_num == 0);
 }
 
 static ulong mmc_erase_t(struct mmc *mmc, ulong start, lbaint_t blkcnt)
@@ -90,7 +105,8 @@ unsigned long mmc_berase(int dev_num, lbaint_t start, lbaint_t blkcnt)
 	if (!mmc || blkcnt == 0)
 		return 0;
 
-	max_lba = mmc->capacity / MMC_MAX_BLOCK_LEN;
+	max_lba = mmc->block_dev.lba ? mmc->block_dev.lba :
+		  (lbaint_t)(mmc->capacity / MMC_MAX_BLOCK_LEN);
 	if (start >= max_lba)
 		return 0;
 	if (blkcnt > max_lba - start)
@@ -122,7 +138,7 @@ unsigned long mmc_berase(int dev_num, lbaint_t start, lbaint_t blkcnt)
 	 * to wipe LBA 34 (burned_ddr_id @ 0x4480..0x4483 + MBR/GPT/SPL).
 	 * Callers updating SPL/U-Boot must use 'mmc write', which preserves 0x4480.
 	 */
-	if (dev_num == 0 && mmc->part_num == 0 &&
+	if (x2000_is_emmc_user_area(dev_num, mmc) &&
 	    blk <= X2000_DDR_ID_LBA &&
 	    (X2000_DDR_ID_LBA - blk) < blk_r) {
 		printf("MMC: [Trap 4] refusing erase 0x" LBAF "~0x" LBAF
@@ -151,15 +167,17 @@ static ulong mmc_write_blocks(struct mmc *mmc, lbaint_t start,
 	struct mmc_data data;
 	int timeout = 1000;
 
-	if ((start + blkcnt) > mmc->block_dev.lba) {
-		printf("MMC: block number 0x" LBAF " exceeds max(0x" LBAF ")\n",
-		       start + blkcnt, mmc->block_dev.lba);
+	if (blkcnt == 0)
+		return 0;
+
+	/* Overflow-safe bounds check (prevents 32-bit start + blkcnt wraparound) */
+	if (start > mmc->block_dev.lba || blkcnt > (mmc->block_dev.lba - start)) {
+		printf("MMC: block range [0x" LBAF ", +0x" LBAF ") exceeds max(0x" LBAF ")\n",
+		       start, blkcnt, mmc->block_dev.lba);
 		return 0;
 	}
 
-	if (blkcnt == 0)
-		return 0;
-	else if (blkcnt == 1)
+	if (blkcnt == 1)
 		cmd.cmdidx = MMC_CMD_WRITE_SINGLE_BLOCK;
 	else
 		cmd.cmdidx = MMC_CMD_WRITE_MULTIPLE_BLOCK;
@@ -210,13 +228,57 @@ static ulong mmc_bwrite_raw(struct mmc *mmc, lbaint_t start,
 	if (blkcnt == 0)
 		return 0;
 
+	/*
+	 * Bounce unaligned source buffers through an ARCH_DMA_MINALIGN buffer:
+	 * sdhci_transfer_pio() dereferences *(u32 *)offs (MIPS32 AdEL fault on
+	 * unaligned addresses) and SDMA requires cacheline-aligned buffers.
+	 */
+	if (((ulong)buf & (ARCH_DMA_MINALIGN - 1UL)) != 0UL) {
+		ALLOC_CACHE_ALIGN_BUFFER(u8, stack_sec, MMC_MAX_BLOCK_LEN);
+		lbaint_t bounce_max = (blkcnt > X2000_BOUNCE_BLOCKS) ?
+				      X2000_BOUNCE_BLOCKS : blkcnt;
+		u8 *bounce;
+
+		if (bounce_max > mmc->b_max)
+			bounce_max = mmc->b_max;
+		if (bounce_max == 0)
+			bounce_max = 1;
+
+		bounce = (u8 *)memalign(ARCH_DMA_MINALIGN,
+					(size_t)bounce_max * mmc->write_bl_len);
+		if (!bounce) {
+			bounce = stack_sec;
+			bounce_max = 1;
+		}
+
+		do {
+			size_t bytes;
+
+			cur = (blocks_todo > bounce_max) ? bounce_max : blocks_todo;
+			bytes = (size_t)cur * mmc->write_bl_len;
+			memcpy(bounce, buf, bytes);
+			if (mmc_write_blocks(mmc, start, cur, bounce) != cur) {
+				if (bounce != stack_sec)
+					free(bounce);
+				return 0;
+			}
+			blocks_todo -= cur;
+			start += cur;
+			buf += bytes;
+		} while (blocks_todo > 0);
+
+		if (bounce != stack_sec)
+			free(bounce);
+		return blkcnt;
+	}
+
 	do {
 		cur = (blocks_todo > mmc->b_max) ? mmc->b_max : blocks_todo;
 		if (mmc_write_blocks(mmc, start, cur, buf) != cur)
 			return 0;
 		blocks_todo -= cur;
 		start += cur;
-		buf += cur * mmc->write_bl_len;
+		buf += (size_t)cur * mmc->write_bl_len;
 	} while (blocks_todo > 0);
 
 	return blkcnt;
@@ -228,11 +290,18 @@ ulong mmc_bwrite(int dev_num, lbaint_t start, lbaint_t blkcnt, const void *src)
 	if (!mmc || blkcnt == 0)
 		return 0;
 
+	/* Upfront total bounds & 32-bit overflow check BEFORE prefix/LBA34 writes */
+	if (start > mmc->block_dev.lba || blkcnt > (mmc->block_dev.lba - start)) {
+		printf("MMC: block range [0x" LBAF ", +0x" LBAF ") exceeds max(0x" LBAF ")\n",
+		       start, blkcnt, mmc->block_dev.lba);
+		return 0;
+	}
+
 	/*
 	 * Trap 4 guard: protect burned_ddr_id @ 0x4480..0x4483 (LBA 34 + 0x80)
 	 * on eMMC dev 0 User Data Area when incoming data lacks a valid ID.
 	 */
-	if (dev_num == 0 && mmc->part_num == 0 &&
+	if (x2000_is_emmc_user_area(dev_num, mmc) &&
 	    mmc->write_bl_len == X2000_SECTOR_SIZE &&
 	    start <= X2000_DDR_ID_LBA &&
 	    blkcnt > (X2000_DDR_ID_LBA - start)) {

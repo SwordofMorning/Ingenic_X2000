@@ -24,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/ctype.h>
 #include <linux/clk.h>
+#include <linux/capability.h>
 #include <linux/bitops.h>
 #include <linux/math64.h>
 #include <linux/of.h>
@@ -84,13 +85,14 @@ static inline int rtc_periodic_alarm(struct rtc_time *tm)
 
 static unsigned int ingenic_rtc_readl(struct ingenic_rtc *dev, int offset)
 {
-	unsigned int data, timeout = 0x100000;
+	unsigned int data;
+	int timeout = 0x100000;
 
 	do {
 		data = readl(dev->iomem + offset);
-	} while (readl(dev->iomem + offset) != data && timeout--);
-	if (timeout == 0)
-		pr_warn("ingenic_rtc: rtc_read_reg(0x%x) timeout!\n", offset);
+	} while (readl(dev->iomem + offset) != data && --timeout > 0);
+	if (timeout <= 0)
+		pr_warn_ratelimited("ingenic_rtc: rtc_read_reg(0x%x) timeout!\n", offset);
 	return data;
 }
 
@@ -98,10 +100,10 @@ static inline void wait_write_ready(struct ingenic_rtc *dev)
 {
 	int timeout = 0x100000;
 
-	while (!(ingenic_rtc_readl(dev, RTC_RTCCR) & RTCCR_WRDY) && timeout--)
+	while (!(ingenic_rtc_readl(dev, RTC_RTCCR) & RTCCR_WRDY) && --timeout > 0)
 		cpu_relax();
 	if (timeout <= 0)
-		pr_warn("ingenic_rtc: %s timeout!\n", __func__);
+		pr_warn_ratelimited("ingenic_rtc: %s timeout!\n", __func__);
 }
 
 static void ingenic_rtc_writel(struct ingenic_rtc *dev, int offset, unsigned int value)
@@ -112,10 +114,10 @@ static void ingenic_rtc_writel(struct ingenic_rtc *dev, int offset, unsigned int
 	wait_write_ready(dev);
 	writel(WENR_WENPAT_WRITABLE, dev->iomem + RTC_WENR);
 	wait_write_ready(dev);
-	while (!(ingenic_rtc_readl(dev, RTC_WENR) & WENR_WEN) && timeout--)
+	while (!(ingenic_rtc_readl(dev, RTC_WENR) & WENR_WEN) && --timeout > 0)
 		cpu_relax();
 	if (timeout <= 0)
-		pr_warn("ingenic_rtc: wait_writable timeout!\n");
+		pr_warn_ratelimited("ingenic_rtc: wait_writable timeout!\n");
 	wait_write_ready(dev);
 	writel(value, dev->iomem + offset);
 	wait_write_ready(dev);
@@ -396,33 +398,67 @@ static int ingenic_rtc_ioctl(struct device *dev, unsigned int cmd,
 
 	switch (cmd) {
 	case SET_PD_STEP:
+		if (!capable(CAP_SYS_BOOT))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		enter_hib_mode(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_DDRBUFER_EN:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		wkuppincr_on(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_DDRBUFER_DISEN:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		wkuppincr_off(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_RTCCR_1HZIE_ON:
+		if (!capable(CAP_SYS_TIME))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		set_1hzie_on(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_RTCCR_1HZIE_OFF:
+		if (!capable(CAP_SYS_TIME))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		set_1hzie_off(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_WKUPPINCR_P_RST_EN:
+		if (!capable(CAP_SYS_BOOT))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		set_extend_press_reset_en(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case SET_WKUPPINCR_P_RST_OFF:
+		if (!capable(CAP_SYS_BOOT))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		set_extend_press_reset_off(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case PRINT_INFO:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		mutex_lock(&rtc->mutexlock);
 		ingenic_rtc_dump(rtc);
+		mutex_unlock(&rtc->mutexlock);
 		return 0;
 	case RTC_PLL_SET: {
 		struct rtc_pll_info pll_info = {0};
 		int coef, ppm;
 
+		if (!capable(CAP_SYS_TIME))
+			return -EPERM;
 		if (copy_from_user(&pll_info, (void __user *)arg, sizeof(pll_info)))
 			return -EFAULT;
 		if (pll_info.pll_value > FREQ_MAX_VAL || pll_info.pll_value < FREQ_MIN_VAL)
@@ -531,8 +567,10 @@ static int ingenic_rtc_set_alarm_locked(struct ingenic_rtc *rtc,
 		tmp &= ~RTCCR_AF;
 		tmp |= RTCCR_AIE | RTCCR_AE;
 		ingenic_rtc_writel(rtc, RTC_RTCCR, tmp);
-		if (wake_hibernate)
+		if (wake_hibernate) {
+			ingenic_rtc_clrl(rtc, RTC_HWRSR, HWRSR_ALM);
 			ingenic_rtc_setl(rtc, RTC_HWCR, HWCR_EALM);
+		}
 	} else {
 		ingenic_rtc_clrl(rtc, RTC_RTCCR, RTCCR_AIE | RTCCR_AE | RTCCR_AF);
 		ingenic_rtc_clrl(rtc, RTC_HWCR, HWCR_EALM);
@@ -545,10 +583,11 @@ static int ingenic_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 {
 	struct ingenic_rtc *rtc = dev_get_drvdata(dev);
 	time64_t seconds = rtc_tm_to_time64(&alrm->time);
+	bool enabled = !!alrm->enabled;
 	int ret;
 
 	mutex_lock(&rtc->mutexlock);
-	ret = ingenic_rtc_set_alarm_locked(rtc, seconds, !!alrm->enabled, false);
+	ret = ingenic_rtc_set_alarm_locked(rtc, seconds, enabled, enabled);
 	mutex_unlock(&rtc->mutexlock);
 	return ret;
 }
@@ -577,10 +616,13 @@ static int ingenic_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled
 		tmp &= ~RTCCR_AF;
 		tmp |= RTCCR_AIE | RTCCR_AE;
 		ingenic_rtc_writel(rtc, RTC_RTCCR, tmp);
+		ingenic_rtc_clrl(rtc, RTC_HWRSR, HWRSR_ALM);
+		ingenic_rtc_setl(rtc, RTC_HWCR, HWCR_EALM);
 	} else {
 		tmp = ingenic_rtc_readl(rtc, RTC_RTCCR);
 		tmp &= ~(RTCCR_AF | RTCCR_AE | RTCCR_AIE);
 		ingenic_rtc_writel(rtc, RTC_RTCCR, tmp);
+		ingenic_rtc_clrl(rtc, RTC_HWCR, HWCR_EALM);
 	}
 	mutex_unlock(&rtc->mutexlock);
 	return 0;

@@ -32,6 +32,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -238,6 +241,126 @@ static const char *find_bq_sysfs_dir(char *buf, size_t sz)
 		return buf;
 	}
 	return NULL;
+}
+
+static bool has_bq25798_sysfs(void)
+{
+	char base[128];
+	DIR *dir;
+	struct dirent *de;
+
+	if (find_bq_sysfs_dir(base, sizeof(base)) != NULL)
+		return true;
+	if (access(PSY_BAT_DIR, R_OK) == 0)
+		return true;
+
+	dir = opendir(PSY_CLASS_DIR);
+	if (dir) {
+		while ((de = readdir(dir)) != NULL) {
+			if (strncmp(de->d_name, "bq25798", 7) == 0) {
+				closedir(dir);
+				return true;
+			}
+		}
+		closedir(dir);
+	}
+	return false;
+}
+
+static int find_ko_recursive(const char *dir_path, const char *ko_name,
+			     int depth, char *out, size_t out_sz)
+{
+	DIR *dir;
+	struct dirent *de;
+
+	if (depth > 5)
+		return -1;
+	dir = opendir(dir_path);
+	if (!dir)
+		return -1;
+
+	while ((de = readdir(dir)) != NULL) {
+		char child[512];
+		struct stat st;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
+		if (strcmp(de->d_name, ko_name) == 0 && access(child, R_OK) == 0) {
+			snprintf(out, out_sz, "%s", child);
+			closedir(dir);
+			return 0;
+		}
+		if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+			if (find_ko_recursive(child, ko_name, depth + 1, out, out_sz) == 0) {
+				closedir(dir);
+				return 0;
+			}
+		}
+	}
+	closedir(dir);
+	return -1;
+}
+
+static int locate_bq25798_ko(char *out, size_t out_sz)
+{
+	const char *direct = "/module_driver/bq25798_charger.ko";
+	struct utsname uts;
+
+	if (access(direct, R_OK) == 0) {
+		snprintf(out, out_sz, "%s", direct);
+		return 0;
+	}
+	if (uname(&uts) == 0 && uts.release[0]) {
+		char mod_root[256];
+
+		snprintf(mod_root, sizeof(mod_root), "/lib/modules/%s", uts.release);
+		if (find_ko_recursive(mod_root, "bq25798_charger.ko", 0, out, out_sz) == 0)
+			return 0;
+	}
+	return -1;
+}
+
+static int run_insmod_ko(const char *ko_path)
+{
+	pid_t pid = fork();
+	int status = 0;
+
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		char * const args_sbin[] = { (char *)"/sbin/insmod", (char *)ko_path, NULL };
+		char * const args_bin[]  = { (char *)"/bin/insmod",  (char *)ko_path, NULL };
+		char * const args_path[] = { (char *)"insmod",       (char *)ko_path, NULL };
+
+		execv("/sbin/insmod", args_sbin);
+		execv("/bin/insmod", args_bin);
+		execvp("insmod", args_path);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static void maybe_autoload_bq25798_ko(void)
+{
+	char ko_path[512];
+	int i;
+
+	if (has_bq25798_sysfs() || geteuid() != 0)
+		return;
+	if (locate_bq25798_ko(ko_path, sizeof(ko_path)) != 0)
+		return;
+
+	(void)run_insmod_ko(ko_path);
+	for (i = 0; i < 12; i++) {
+		if (has_bq25798_sysfs())
+			break;
+		usleep(25000);
+	}
 }
 
 static int write_sysfs_str(const char *attr, const char *val)
@@ -762,6 +885,7 @@ int main(int argc, char **argv)
 	bool single_shot = false;
 	bool dashboard = false;
 	bool sadc_only = false;
+	bool self_test = false;
 	bool use_color = isatty(STDOUT_FILENO) != 0;
 	const char *set_chg = NULL;
 	const char *set_pwr = NULL;
@@ -801,7 +925,8 @@ int main(int argc, char **argv)
 			use_color = false;
 			break;
 		case 't':
-			return run_self_test();
+			self_test = true;
+			break;
 		case 'h':
 		default:
 			usage(argv[0]);
@@ -813,6 +938,11 @@ int main(int argc, char **argv)
 
 	if (sadc_only)
 		return run_sadc_direct_dump(max_count, interval_ms);
+
+	maybe_autoload_bq25798_ko();
+
+	if (self_test)
+		return run_self_test();
 
 	if (set_pwr && write_sysfs_str("power_source", set_pwr) != 0)
 		return 1;
@@ -833,7 +963,8 @@ int main(int argc, char **argv)
 	chg_fd = open(CHG_DEV_PATH, O_RDONLY | O_NONBLOCK);
 	if (chg_fd >= 0) {
 		unsigned char dummy;
-		(void)read(chg_fd, &dummy, 1);
+		ssize_t nr = read(chg_fd, &dummy, 1);
+		(void)nr;
 	}
 
 	if (load_snapshot(&cur) != 0) {
@@ -897,7 +1028,8 @@ int main(int argc, char **argv)
 
 			if (pr > 0 && (pfd.revents & POLLIN)) {
 				unsigned char code_byte = 0;
-				(void)read(chg_fd, &code_byte, 1);
+				ssize_t nr = read(chg_fd, &code_byte, 1);
+				(void)nr;
 			}
 		} else {
 			struct timespec ts;

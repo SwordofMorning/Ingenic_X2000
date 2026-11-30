@@ -1,5 +1,7 @@
 # 烧录说明（Darwin_X2000_V2.1.1 / X2000H / SPI-NAND）
 
+> **说明**：本文档针对默认产品 `darwin_v211`（SPI-NAND）；`x2000_minilite`（64 GB eMMC）交付物位于 `build/release/x2000_minilite/`（分区表见同目录 `partitions.tab` 与 `docs/target/TODO_X2000_MINILITE_PORTING.md`）。
+
 ## 0. 交付物
 
 `./build.sh release` 生成 `build/release/darwin_v211/`：
@@ -13,7 +15,7 @@
 | `rootfs.squashfs` (~30 MB) | rootfs | 只读回退方案（需配套旧的 `rootfstype=squashfs ro` 启动参数） |
 | `md5sum.txt` / `notes.txt` | — | 校验与构建记录 |
 
-> 启动参数由 u-boot 生成（见 `configs/uboot/x2000_base_common.h` 覆盖）：
+> 启动参数由 u-boot 生成（见 `configs/uboot/darwin_v211/include/configs/x2000_base_common.h` 覆盖）：
 > `ubi.mtd=rootfs root=ubi0:rootfs rootwait rootfstype=ubifs rw`。
 > 因此 rootfs 分区需要 ≥64 MB（镜像 42 MB + 运行期写入余量）。
 

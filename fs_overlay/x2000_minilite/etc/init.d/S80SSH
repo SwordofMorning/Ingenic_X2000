@@ -1,13 +1,14 @@
 #!/bin/sh
 ##
  # @file S80SSH
- # @brief OpenSSH 8.1p1 daemon manager with persistent host keys in /manufacturer/ssh.
+ # @brief OpenSSH 8.1p1 daemon manager with persistent atomic host keys in /manufacturer/ssh.
  #
  # @note Validates every host key (rsa, ecdsa, ed25519) for non-zero size (-s) and
- #       parseability via ssh-keygen -l; automatically deletes and regenerates
- #       missing, zero-byte, or corrupt keys with chmod 600 and sync.
- #       Works seamlessly on rw,noatime rootfs and survives A/B rootfs OTA swaps
- #       because host keys reside on /manufacturer/ssh (mmcblk0p13).
+ #       parseability via ssh-keygen -l; generates missing or corrupt keys atomically
+ #       via temporary files (${key}.tmp -> mv) with chmod 600 and sync so power cuts
+ #       never leave zero-byte or partial host keys.
+ #       On stop/restart, signals ONLY the master listener PID in /var/run/sshd.pid
+ #       instead of 'killall sshd', preserving active SSH debugging sessions!
  #
  # Usage: S80SSH {start|stop|restart|status|keys|debug|authorized}
  #
@@ -19,6 +20,7 @@ SSHD="${SSHD:-/usr/sbin/sshd}"
 SSH_KEYGEN="${SSH_KEYGEN:-/usr/bin/ssh-keygen}"
 PRIVSEP_DIR="${PRIVSEP_DIR:-/var/empty}"
 RUN_DIR="${RUN_DIR:-/run/sshd}"
+PID_FILE="${PID_FILE:-/var/run/sshd.pid}"
 SHADOW_FILE="${SHADOW_FILE:-/etc/shadow}"
 SEED_FILE="${SEED_FILE:-/manufacturer/random-seed}"
 AUTH_KEYS_DST="${AUTH_KEYS_DST:-/root/.ssh/authorized_keys}"
@@ -30,6 +32,37 @@ log() { echo "[S80SSH] $*"; }
 Func_running()
 {
     pidof "$1" >/dev/null 2>&1
+}
+
+# Resolve ONLY the master listener sshd PID (never child session sshd processes)
+Func_listener_pid()
+{
+    local pid="" p ppid cmd
+    if [ -r "$PID_FILE" ]; then
+        pid=$(head -n 1 "$PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            if [ ! -r "/proc/$pid/comm" ] || grep -q "sshd" "/proc/$pid/comm" 2>/dev/null; then
+                printf '%s' "$pid"
+                return 0
+            fi
+        fi
+    fi
+
+    # Fallback if pidfile was removed while listener sshd (PPid=1, non-session) is alive
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        [ -r "$p/comm" ] || continue
+        grep -qx "sshd" "$p/comm" 2>/dev/null || continue
+        ppid=$(awk '/^PPid:/{print $2; exit}' "$p/status" 2>/dev/null)
+        [ "$ppid" = "1" ] || continue
+        cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)
+        case "$cmd" in
+            *"sshd: "*) continue ;;
+        esac
+        printf '%s' "$pid"
+        return 0
+    done
+    return 1
 }
 
 Func_perms()
@@ -67,7 +100,7 @@ Func_seed_urandom_if_available()
 
 Func_keys_ensure()
 {
-    local ktype keyfile generated=0
+    local ktype keyfile tmpkey generated=0 old_umask
 
     if ! grep -q " /manufacturer " /proc/mounts 2>/dev/null; then
         log "WARN: /manufacturer is not mounted; storing keys under $KEY_DIR on rootfs"
@@ -79,6 +112,8 @@ Func_keys_ensure()
 
     for ktype in $KEY_TYPES; do
         keyfile="${KEY_DIR}/ssh_host_${ktype}_key"
+        tmpkey="${keyfile}.tmp"
+        rm -f "$tmpkey" "${tmpkey}.pub" 2>/dev/null || true
 
         if [ -e "$keyfile" ] && ! Func_key_usable "$keyfile"; then
             log "removing zero-byte or corrupt host key $(basename "$keyfile")"
@@ -87,11 +122,35 @@ Func_keys_ensure()
 
         if [ ! -s "$keyfile" ]; then
             Func_seed_urandom_if_available
-            log "generating ${ktype} host key in $KEY_DIR"
-            rm -f "$keyfile" "${keyfile}.pub"
-            if ! "$SSH_KEYGEN" -q -t "$ktype" -f "$keyfile" -N ""; then
+            log "generating ${ktype} host key atomically in $KEY_DIR"
+            old_umask=$(umask)
+            umask 077
+            if ! "$SSH_KEYGEN" -q -t "$ktype" -f "$tmpkey" -N ""; then
+                umask "$old_umask"
                 log "ERROR: ssh-keygen failed for ${ktype} ($keyfile)"
-                rm -f "$keyfile" "${keyfile}.pub"
+                rm -f "$tmpkey" "${tmpkey}.pub"
+                return 1
+            fi
+            umask "$old_umask"
+
+            if ! Func_key_usable "$tmpkey"; then
+                log "ERROR: temporary host key $tmpkey failed validation"
+                rm -f "$tmpkey" "${tmpkey}.pub"
+                return 1
+            fi
+
+            chown 0:0 "$tmpkey" 2>/dev/null || true
+            chmod 600 "$tmpkey"
+            if [ -f "${tmpkey}.pub" ]; then
+                chown 0:0 "${tmpkey}.pub" 2>/dev/null || true
+                chmod 644 "${tmpkey}.pub"
+                if ! mv -f "${tmpkey}.pub" "${keyfile}.pub"; then
+                    rm -f "$tmpkey" "${tmpkey}.pub"
+                    return 1
+                fi
+            fi
+            if ! mv -f "$tmpkey" "$keyfile"; then
+                rm -f "$tmpkey" "${tmpkey}.pub" "$keyfile"
                 return 1
             fi
             generated=1
@@ -161,11 +220,14 @@ Func_port_listening()
 {
     local hexport
     hexport=$(printf '%04X' "$SSH_PORT")
-    grep -q -i ":${hexport} " /proc/net/tcp /proc/net/tcp6 2>/dev/null
+    # Match LISTEN state (0A) on local :PORT so active ESTABLISHED sessions don't mask a stopped listener
+    awk -v p=":${hexport}" 'toupper($2) ~ (p "$") && $4 == "0A" { found=1; exit } END { exit !found }' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 
 Func_start()
 {
+    local lpid=""
     if [ ! -x "$SSHD" ]; then
         log "ERROR: $SSHD not found"
         return 1
@@ -175,8 +237,9 @@ Func_start()
     Func_config_check
     Func_authorized_install
 
-    if Func_port_listening; then
-        log "sshd already listening on port $SSH_PORT"
+    lpid=$(Func_listener_pid || true)
+    if [ -n "$lpid" ] && Func_port_listening; then
+        log "sshd listener already running (pid $lpid) on port $SSH_PORT"
         return 0
     fi
 
@@ -192,29 +255,39 @@ Func_start()
 
 Func_stop()
 {
-    if ! Func_running sshd; then
-        log "sshd is not running"
+    local lpid="" i=0
+    lpid=$(Func_listener_pid || true)
+    if [ -z "$lpid" ]; then
+        rm -f "$PID_FILE" 2>/dev/null || true
+        log "sshd listener is not running (active SSH sessions preserved)"
         return 0
     fi
 
-    log "stopping sshd"
-    killall sshd 2>/dev/null || true
-    sleep 1
-    if Func_running sshd; then
-        killall -KILL sshd 2>/dev/null || true
+    log "stopping sshd listener (pid $lpid; active SSH sessions preserved)"
+    kill -TERM "$lpid" 2>/dev/null || true
+    while [ "$i" -lt 20 ] && kill -0 "$lpid" 2>/dev/null; do
+        usleep 50000 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if kill -0 "$lpid" 2>/dev/null; then
+        kill -KILL "$lpid" 2>/dev/null || true
     fi
-    rm -f /var/run/sshd.pid
+    rm -f "$PID_FILE" 2>/dev/null || true
     return 0
 }
 
 Func_status()
 {
-    local rc=0 ktype keyfile
+    local rc=0 ktype keyfile lpid=""
 
-    if Func_running sshd; then
-        log "process: running (pid $(pidof sshd | awk '{print $1}'))"
+    lpid=$(Func_listener_pid || true)
+    if [ -n "$lpid" ]; then
+        log "listener: running (pid $lpid)"
+    elif Func_running sshd; then
+        log "listener: NOT running (active session sshd pids: $(pidof sshd))"
+        rc=1
     else
-        log "process: NOT running"
+        log "listener: NOT running"
         rc=1
     fi
 

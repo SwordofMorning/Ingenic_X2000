@@ -12,7 +12,9 @@
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/kthread.h>
 #include <linux/sched.h>
+#include <linux/smp.h>
 #include <linux/pm.h>
 #include <linux/reboot.h>
 #include <linux/syscalls.h>
@@ -76,8 +78,11 @@ struct gpio_keys_drvdata {
 	/* Two-stage 10s + 3s emergency kernel forced power-off for KEY_POWER */
 	struct timer_list power_off_timer;
 	struct work_struct power_off_work;
+	struct task_struct *emerg_poweroff_task;
+	bool emerg_poweroff_req;
 	bool power_off_triggered;
 	bool shutting_down;
+	bool removing;
 	unsigned int power_off_stage;
 
 	/* Optional /sys/devices/platform/gpio_keys compat symlink if DT node differs */
@@ -480,13 +485,44 @@ static void gpio_keys_power_off_work_func(struct work_struct *work)
 	struct gpio_keys_drvdata *ddata =
 		container_of(work, struct gpio_keys_drvdata, power_off_work);
 
-	if (READ_ONCE(ddata->shutting_down))
+	if (READ_ONCE(ddata->removing) || READ_ONCE(ddata->shutting_down))
 		return;
 #ifndef MODULE
 	/* Synchronously flush dirty filesystem pages before power-off (+3s fallback guards hangs) */
 	ksys_sync();
 #endif
 	kernel_power_off();
+}
+
+static int gpio_keys_emerg_poweroff_kthread(void *data)
+{
+	struct gpio_keys_drvdata *ddata = data;
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (READ_ONCE(ddata->emerg_poweroff_req) ||
+		    kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
+	__set_current_state(TASK_RUNNING);
+
+	if (READ_ONCE(ddata->emerg_poweroff_req) && !kthread_should_stop()) {
+		pr_emerg("gpio-keys: graceful shutdown timed out (+3s), forcing hardware poweroff from kthread!\n");
+#ifdef CONFIG_SMP
+		preempt_disable();
+		smp_send_stop();
+#endif
+		if (pm_power_off) {
+			local_irq_disable();
+			pm_power_off();
+		}
+		machine_power_off();
+	}
+
+	return 0;
 }
 
 static bool gpio_keys_is_power_pressed_atomic(struct gpio_keys_drvdata *ddata)
@@ -508,21 +544,26 @@ static bool gpio_keys_is_power_pressed_atomic(struct gpio_keys_drvdata *ddata)
 static void gpio_keys_power_off_timer_fn(struct timer_list *t)
 {
 	struct gpio_keys_drvdata *ddata = from_timer(ddata, t, power_off_timer);
+	struct task_struct *emerg_task;
 	unsigned long flags;
 	unsigned int force_ms;
 
 	spin_lock_irqsave(&ddata->rpt_lock, flags);
-	if (ddata->shutting_down) {
+	if (ddata->removing) {
 		spin_unlock_irqrestore(&ddata->rpt_lock, flags);
 		return;
 	}
 	if (ddata->power_off_stage == 0) {
+		if (ddata->shutting_down) {
+			spin_unlock_irqrestore(&ddata->rpt_lock, flags);
+			return;
+		}
 		force_ms = ddata->power_force_off_ms;
 		if (!force_ms || !gpio_keys_is_power_pressed_atomic(ddata)) {
 			spin_unlock_irqrestore(&ddata->rpt_lock, flags);
 			return;
 		}
-		ddata->power_off_triggered = true;
+		WRITE_ONCE(ddata->power_off_triggered, true);
 		ddata->power_off_stage = 1;
 		ddata->repeat_code = 0;
 		del_timer(&ddata->repeat_timer);
@@ -535,7 +576,14 @@ static void gpio_keys_power_off_timer_fn(struct timer_list *t)
 		queue_work(system_highpri_wq, &ddata->power_off_work);
 		return;
 	}
+	WRITE_ONCE(ddata->emerg_poweroff_req, true);
+	emerg_task = ddata->emerg_poweroff_task;
 	spin_unlock_irqrestore(&ddata->rpt_lock, flags);
+
+	if (emerg_task) {
+		wake_up_process(emerg_task);
+		return;
+	}
 
 	pr_emerg("gpio-keys: graceful shutdown timed out (+3s), invoking direct pm_power_off()!\n");
 	if (pm_power_off) {
@@ -1236,16 +1284,25 @@ static int gpio_keys_input_event(struct input_dev *input, unsigned int type,
 static void gpio_keys_quiesce_repeat(void *data)
 {
 	struct gpio_keys_drvdata *ddata = data;
+	struct task_struct *emerg_task = NULL;
 	unsigned long flags;
 
 	spin_lock_irqsave(&ddata->rpt_lock, flags);
+	WRITE_ONCE(ddata->removing, true);
 	WRITE_ONCE(ddata->shutting_down, true);
 	ddata->repeat_code = 0;
+	if (!READ_ONCE(ddata->power_off_triggered)) {
+		emerg_task = ddata->emerg_poweroff_task;
+		ddata->emerg_poweroff_task = NULL;
+	}
 	spin_unlock_irqrestore(&ddata->rpt_lock, flags);
 
 	del_timer_sync(&ddata->repeat_timer);
-	del_timer_sync(&ddata->power_off_timer);
+	if (!READ_ONCE(ddata->power_off_triggered))
+		del_timer_sync(&ddata->power_off_timer);
 	cancel_work_sync(&ddata->power_off_work);
+	if (emerg_task)
+		kthread_stop(emerg_task);
 	if (ddata->compat_link_parent) {
 		sysfs_remove_link(ddata->compat_link_parent, "gpio_keys");
 		ddata->compat_link_parent = NULL;
@@ -1380,6 +1437,22 @@ static int gpio_keys_probe(struct platform_device *pdev)
 	ddata->debounce_ms = 20;
 	ddata->power_poll_ms = 50;
 	ddata->autorepeat = pdata->rep;
+
+	for (i = 0; i < pdata->nbuttons; i++) {
+		if (pdata->buttons[i].code == KEY_POWER) {
+			ddata->emerg_poweroff_task = kthread_create(
+				gpio_keys_emerg_poweroff_kthread, ddata,
+				"gpio_keys_pwroff");
+			if (IS_ERR(ddata->emerg_poweroff_task)) {
+				error = PTR_ERR(ddata->emerg_poweroff_task);
+				ddata->emerg_poweroff_task = NULL;
+				return error;
+			}
+			sched_set_fifo(ddata->emerg_poweroff_task);
+			wake_up_process(ddata->emerg_poweroff_task);
+			break;
+		}
+	}
 
 	error = devm_add_action_or_reset(dev, gpio_keys_quiesce_repeat, ddata);
 	if (error)
@@ -1608,6 +1681,15 @@ static int __maybe_unused gpio_keys_resume(struct device *dev)
 
 static SIMPLE_DEV_PM_OPS(gpio_keys_pm_ops, gpio_keys_suspend, gpio_keys_resume);
 
+static int gpio_keys_remove(struct platform_device *pdev)
+{
+	struct gpio_keys_drvdata *ddata = platform_get_drvdata(pdev);
+
+	if (ddata)
+		gpio_keys_quiesce_repeat(ddata);
+	return 0;
+}
+
 static void gpio_keys_shutdown(struct platform_device *pdev)
 {
 	struct gpio_keys_drvdata *ddata = platform_get_drvdata(pdev);
@@ -1621,7 +1703,13 @@ static void gpio_keys_shutdown(struct platform_device *pdev)
 		spin_unlock_irqrestore(&ddata->rpt_lock, flags);
 
 		del_timer_sync(&ddata->repeat_timer);
-		del_timer_sync(&ddata->power_off_timer);
+		/*
+		 * Keep the +3s emergency hang timer armed when a 10s KEY_POWER
+		 * forced shutdown is in progress so hangs in later I2C/eMMC/USB
+		 * .shutdown() callbacks still trigger hardware poweroff.
+		 */
+		if (!READ_ONCE(ddata->power_off_triggered))
+			del_timer_sync(&ddata->power_off_timer);
 	}
 
 	ret = gpio_keys_suspend(&pdev->dev);
@@ -1631,6 +1719,7 @@ static void gpio_keys_shutdown(struct platform_device *pdev)
 
 static struct platform_driver gpio_keys_device_driver = {
 	.probe		= gpio_keys_probe,
+	.remove		= gpio_keys_remove,
 	.shutdown	= gpio_keys_shutdown,
 	.driver		= {
 		.name	= "gpio-keys",

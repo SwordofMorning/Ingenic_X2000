@@ -5,6 +5,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/atomic.h>
+#include <linux/errno.h>
 #include <linux/hardirq.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -99,55 +100,99 @@ static void wait_power_key_release(void)
 		POWER_KEY_RELEASE_TIMEOUT_MS);
 }
 
+#define RTC_WAIT_TIMEOUT_US		20000
+#define RECOVERY_SIG_MAX_RETRIES	100
+
 static void wdt_start_count(int msecs)
 {
-	int time = JZ_EXTAL_RTC / 64 * msecs / 1000;
+	int wdt_clk_hz = JZ_EXTAL / 512;
+	int time;
 
+	/*
+	 * Ungate TCU APB clock and select EXTAL/512 (24MHz/512 = 46875Hz) on
+	 * CPM_OPCR.ERCS so WDT hardware reset always fires even if OSC32K fails.
+	 */
+	cpm_clear_bit(18, CPM_CLKGR);
+	cpm_clear_bit(2, CPM_OPCR);
+
+	time = (wdt_clk_hz / 64) * msecs / 1000;
 	if (time <= 0)
 		time = 1;
 	if (time > 65535)
 		time = 65535;
 
-	/* Ensure TCU WDT clock is not stopped before arming WDT reset */
+	/* Clear TCU WDT stop bit, then stop WDT_TCER BEFORE changing WDT_TCSR (PM §25.3.6) */
 	outl(1 << 16, TCU_IOBASE + TCU_TSCR);
+	outl(0, WDT_IOBASE + WDT_TCER);
 
 	outl(0, WDT_IOBASE + WDT_TCNT);		/* counter */
 	outl(time, WDT_IOBASE + WDT_TDR);	/* data */
 	outl((3 << 3 | 2 << 0 | 1 << 10), WDT_IOBASE + WDT_TCSR);
-	outl(0, WDT_IOBASE + WDT_TCER);
 	outl(1, WDT_IOBASE + WDT_TCER);
 }
 
 static void __attribute__((unused)) wdt_stop_count(void)
 {
 	outl(1 << 16, TCU_IOBASE + TCU_TSCR);
+	outl(0, WDT_IOBASE + WDT_TCER);
 	outl(0, WDT_IOBASE + WDT_TCNT);		/* counter */
 	outl(65535, WDT_IOBASE + WDT_TDR);	/* data */
 	outl(1 << 16, TCU_IOBASE + TCU_TSSR);
 }
 
-static inline int rtc_write_reg(int reg, int value)
+static inline int rtc_wait_wrdy(void)
 {
-	int timeout = 0x2000;
+	int timeout = RTC_WAIT_TIMEOUT_US;
 
-	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY) && timeout--)
-		;
-	if (!timeout) {
-		printk("WARN:NO USE RTC!!!!!\n");
-		return -1;
+	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY)) {
+		if (--timeout <= 0)
+			return -ETIMEDOUT;
+		udelay(1);
 	}
+	return 0;
+}
+
+static inline int rtc_read_reg(int reg, uint32_t *val)
+{
+	if (rtc_wait_wrdy() < 0) {
+		pr_err("reset: RTC read reg 0x%02x WRDY timeout (OSC32K dead?)\n", reg);
+		return -ETIMEDOUT;
+	}
+	*val = inl(RTC_IOBASE + reg);
+	return 0;
+}
+
+static inline int rtc_write_reg(int reg, uint32_t value)
+{
+	int timeout;
+
+	if (rtc_wait_wrdy() < 0)
+		goto err_timeout;
+
 	outl(0xa55a, (RTC_IOBASE + RTC_WENR));
-	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY))
-		;
-	while (!(inl(RTC_IOBASE + RTC_WENR) & WENR_WEN))
-		;
-	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY))
-		;
+	if (rtc_wait_wrdy() < 0)
+		goto err_timeout;
+
+	timeout = RTC_WAIT_TIMEOUT_US;
+	while (!(inl(RTC_IOBASE + RTC_WENR) & WENR_WEN)) {
+		if (--timeout <= 0)
+			goto err_timeout;
+		udelay(1);
+	}
+
+	if (rtc_wait_wrdy() < 0)
+		goto err_timeout;
+
 	outl(value, (RTC_IOBASE + reg));
-	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY))
-		;
+	if (rtc_wait_wrdy() < 0)
+		goto err_timeout;
 
 	return 0;
+
+err_timeout:
+	pr_err("reset: RTC write reg 0x%02x=0x%08x timed out (OSC32K dead?)\n",
+	       reg, value);
+	return -ETIMEDOUT;
 }
 
 /*
@@ -156,18 +201,30 @@ static inline int rtc_write_reg(int reg, int value)
  */
 static inline int reset_keep_power(void)
 {
-	return rtc_write_reg(RTC_PWRONCR,
-			     inl(RTC_IOBASE + RTC_PWRONCR) & ~(1 << 0));
+	uint32_t pwroncr = 0;
+
+	if (rtc_read_reg(RTC_PWRONCR, &pwroncr) < 0)
+		return -ETIMEDOUT;
+	return rtc_write_reg(RTC_PWRONCR, pwroncr & ~(1U << 0));
 }
 
-#define HWFCR_WAIT_TIME(x) ((x > 0x7fff ? 0x7fff : (0x7ff * (x)) / 2000) << 5)
-#define HRCR_WAIT_TIME(x) ((((x) > 1875 ? 1875 : (x)) / 125) << 11)
+/*
+ * RTC_HWFCR[15:5] is an 11-bit field (max 0x7ff = 2047 * 32 / 32768 ~= 1999ms).
+ * Clamp x to [0, 2000] ms and cap the 11-bit field to 0x7ff so >2000ms never
+ * overflows bit 15 or wraps the wakeup glitch filter.
+ */
+#define HWFCR_CLAMP_MS(x)	((x) < 0 ? 0U : ((x) > 2000 ? 2000U : (unsigned int)(x)))
+#define HWFCR_TICKS(x)		((HWFCR_CLAMP_MS(x) * 1024U) / 1000U)
+#define HWFCR_WAIT_TIME(x)	(((HWFCR_TICKS(x) > 0x7ffU ? 0x7ffU : HWFCR_TICKS(x))) << 5)
+#define HRCR_WAIT_TIME(x)	(((((x) < 0 ? 0 : ((x) > 1875 ? 1875 : (x))) / 125) & 0xf) << 11)
+
+void jz_wdt_restart(char *command);
 
 static atomic_t hibernate_entered = ATOMIC_INIT(0);
 
 void jz_hibernate(void)
 {
-	uint32_t rtc_rtccr, rtc_hwcr;
+	uint32_t rtc_rtccr = 0, rtc_hwcr = 0;
 
 	/*
 	 * Prevent concurrent SMP entry into RTC hibernate sequence (MIPS
@@ -192,49 +249,72 @@ void jz_hibernate(void)
 	 * Disarm hardware WDT before polling PE31 release (up to 15s) so an
 	 * active watchdog cannot trigger a reboot during power-off.
 	 */
+	cpm_clear_bit(18, CPM_CLKGR);
+	outl(1 << 16, TCU_IOBASE + TCU_TSCR);
 	outl(0, WDT_IOBASE + WDT_TCER);
 
 	/* Wait until PE31 (POWER key) is released + 50ms stable high debounce */
 	wait_power_key_release();
 
 	/* Set minimum wakeup_n pin low-level assertion time for wakeup: 1000ms */
-	rtc_write_reg(RTC_HWFCR, HWFCR_WAIT_TIME(1000));
+	if (rtc_write_reg(RTC_HWFCR, HWFCR_WAIT_TIME(1000)) < 0)
+		goto fallback_wdt;
 
 	/* Set reset pin low-level assertion time after wakeup: must > 60ms */
-	rtc_write_reg(RTC_HRCR, HRCR_WAIT_TIME(125));
+	if (rtc_write_reg(RTC_HRCR, HRCR_WAIT_TIME(125)) < 0)
+		goto fallback_wdt;
 
 	/* Clear wakeup status register */
-	rtc_write_reg(RTC_HWRSR, 0x0);
+	if (rtc_write_reg(RTC_HWRSR, 0x0) < 0)
+		goto fallback_wdt;
 
 	/* Keep EPDET enabled and preserve EALM if a wake alarm was armed */
-	rtc_hwcr = inl(RTC_IOBASE + RTC_HWCR) & 0x1;
-	rtc_write_reg(RTC_HWCR, (0x5aa5a5a << 3) | rtc_hwcr);
+	if (rtc_read_reg(RTC_HWCR, &rtc_hwcr) < 0)
+		goto fallback_wdt;
+	rtc_hwcr &= 0x1U;
+	if (rtc_write_reg(RTC_HWCR, (0x5aa5a5aU << 3) | rtc_hwcr) < 0)
+		goto fallback_wdt;
 
-	rtc_rtccr = inl(RTC_IOBASE + RTC_RTCCR);
-	rtc_rtccr |= 0x1 << 0;
-	rtc_write_reg(RTC_RTCCR, rtc_rtccr);
+	if (rtc_read_reg(RTC_RTCCR, &rtc_rtccr) < 0)
+		goto fallback_wdt;
+	rtc_rtccr |= 0x1U << 0;
+	if (rtc_write_reg(RTC_RTCCR, rtc_rtccr) < 0)
+		goto fallback_wdt;
 
 	/* Put CPU to hibernate mode */
-	rtc_write_reg(RTC_HCR, 0x1);
+	if (rtc_write_reg(RTC_HCR, 0x1) < 0)
+		goto fallback_wdt;
 
 	mdelay(200);
 
-	while (1)
-		printk("%s:We should NOT come here.%08x\n", __func__,
-		       inl(RTC_IOBASE + RTC_HCR));
+fallback_wdt:
+	pr_emerg("%s: RTC hibernate did not power off (HCR=0x%08x), triggering WDT reset!\n",
+		 __func__, inl(RTC_IOBASE + RTC_HCR));
+	jz_wdt_restart(NULL);
 }
 
 void jz_wdt_restart(char *command)
 {
+	int retries = RECOVERY_SIG_MAX_RETRIES;
+
+#ifdef CONFIG_SMP
+	if (!irqs_disabled() && !in_interrupt()) {
+		preempt_disable();
+		smp_send_stop();
+	}
+#endif
+	local_irq_disable();
+
 	printk("Restarting after 4 ms\n");
 	if ((command != NULL) && !strcmp(command, "recovery")) {
-		while (cpm_inl(CPM_CPPSR) != RECOVERY_SIGNATURE) {
-			printk("set RECOVERY_SIGNATURE\n");
+		while (cpm_inl(CPM_CPPSR) != RECOVERY_SIGNATURE && --retries > 0) {
 			cpm_outl(0x5a5a, CPM_CPSPPR);
 			cpm_outl(RECOVERY_SIGNATURE, CPM_CPPSR);
 			cpm_outl(0x0, CPM_CPSPPR);
 			udelay(100);
 		}
+		if (retries <= 0)
+			pr_warn("jz_wdt_restart: timed out setting RECOVERY_SIGNATURE\n");
 	} else {
 		cpm_outl(0x5a5a, CPM_CPSPPR);
 		cpm_outl(REBOOT_SIGNATURE, CPM_CPPSR);
@@ -243,50 +323,72 @@ void jz_wdt_restart(char *command)
 
 	wdt_start_count(4);
 	mdelay(200);
-	while (1)
-		printk("check wdt.\n");
+	pr_emerg("jz_wdt_restart: waiting for WDT reset...\n");
+	for (;;)
+		cpu_relax();
 }
 
 static void hibernate_restart(void)
 {
-	uint32_t rtc_rtcsr, rtc_rtccr;
+	uint32_t rtc_rtcsr = 0, rtc_rtccr = 0;
 
-	while (!(inl(RTC_IOBASE + RTC_RTCCR) & RTCCR_WRDY))
-		;
+#ifdef CONFIG_SMP
+	if (!irqs_disabled() && !in_interrupt()) {
+		preempt_disable();
+		smp_send_stop();
+	}
+#endif
+	local_irq_disable();
 
-	rtc_rtcsr = inl(RTC_IOBASE + RTC_RTCSR);
-	rtc_rtccr = inl(RTC_IOBASE + RTC_RTCCR);
+	cpm_clear_bit(18, CPM_CLKGR);
+	outl(1 << 16, TCU_IOBASE + TCU_TSCR);
+	outl(0, WDT_IOBASE + WDT_TCER);
 
-	rtc_write_reg(RTC_RTCSAR, rtc_rtcsr + 5);
-	rtc_rtccr &= ~(1 << 4 | 1 << 1);
-	rtc_rtccr |= 0x3 << 2;
-	rtc_write_reg(RTC_RTCCR, rtc_rtccr);
+	if (rtc_read_reg(RTC_RTCSR, &rtc_rtcsr) < 0 ||
+	    rtc_read_reg(RTC_RTCCR, &rtc_rtccr) < 0)
+		goto fallback_wdt;
+
+	if (rtc_write_reg(RTC_RTCSAR, rtc_rtcsr + 5) < 0)
+		goto fallback_wdt;
+	rtc_rtccr &= ~(1U << 4 | 1U << 1);
+	rtc_rtccr |= 0x3U << 2;
+	if (rtc_write_reg(RTC_RTCCR, rtc_rtccr) < 0)
+		goto fallback_wdt;
 
 	/* Clear reset status */
 	cpm_outl(0, CPM_RSR);
 
 	/* Set minimum wakeup_n pin low-level assertion time for wakeup: 1000ms */
-	rtc_write_reg(RTC_HWFCR, HWFCR_WAIT_TIME(1000));
+	if (rtc_write_reg(RTC_HWFCR, HWFCR_WAIT_TIME(1000)) < 0)
+		goto fallback_wdt;
 
 	/* Set reset pin low-level assertion time after wakeup: must > 60ms */
-	rtc_write_reg(RTC_HRCR, HRCR_WAIT_TIME(125));
+	if (rtc_write_reg(RTC_HRCR, HRCR_WAIT_TIME(125)) < 0)
+		goto fallback_wdt;
 
 	/* Clear wakeup status register */
-	rtc_write_reg(RTC_HWRSR, 0x0);
+	if (rtc_write_reg(RTC_HWRSR, 0x0) < 0)
+		goto fallback_wdt;
 
-	rtc_write_reg(RTC_HWCR, 0x1);
+	if (rtc_write_reg(RTC_HWCR, 0x1) < 0)
+		goto fallback_wdt;
 
-	rtc_rtccr = inl(RTC_IOBASE + RTC_RTCCR);
-	rtc_rtccr |= 0x1 << 0;
-	rtc_write_reg(RTC_RTCCR, rtc_rtccr);
+	if (rtc_read_reg(RTC_RTCCR, &rtc_rtccr) < 0)
+		goto fallback_wdt;
+	rtc_rtccr |= 0x1U << 0;
+	if (rtc_write_reg(RTC_RTCCR, rtc_rtccr) < 0)
+		goto fallback_wdt;
 
 	/* Put CPU to hibernate mode */
-	rtc_write_reg(RTC_HCR, 0x1);
+	if (rtc_write_reg(RTC_HCR, 0x1) < 0)
+		goto fallback_wdt;
 
 	mdelay(200);
-	while (1)
-		printk("%s:We should NOT come here.%08x\n", __func__,
-		       inl(RTC_IOBASE + RTC_HCR));
+
+fallback_wdt:
+	pr_emerg("%s: RTC hibernate restart failed (HCR=0x%08x), triggering WDT reset!\n",
+		 __func__, inl(RTC_IOBASE + RTC_HCR));
+	jz_wdt_restart(NULL);
 }
 
 #ifdef CONFIG_HIBERNATE_RESET
