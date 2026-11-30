@@ -1,0 +1,29 @@
+# /etc/ssh/sshd_config - OpenSSH 8.1p1 configuration for X2000H Mini-Lite
+#
+# Persistent host keys are stored on /manufacturer/ssh (mmcblk0p13, ext4 rw,noatime)
+# so SSH host fingerprints survive A/B rootfs OTA upgrades and reflashes.
+# Managed and validated on boot by /etc/init.d/S80SSH.
+
+Port 22
+AddressFamily any
+
+HostKey /manufacturer/ssh/ssh_host_rsa_key
+HostKey /manufacturer/ssh/ssh_host_ecdsa_key
+HostKey /manufacturer/ssh/ssh_host_ed25519_key
+
+# Support legacy RSA client/server tools used in factory/field workflows
+HostKeyAlgorithms +ssh-rsa
+PubkeyAcceptedKeyTypes +ssh-rsa
+
+# Authentication (factory root password from products/x2000_minilite.conf -> /etc/shadow)
+PermitRootLogin yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+AuthorizedKeysFile .ssh/authorized_keys
+
+UseDNS no
+PrintMotd no
+PidFile /var/run/sshd.pid
+
+Subsystem sftp internal-sftp

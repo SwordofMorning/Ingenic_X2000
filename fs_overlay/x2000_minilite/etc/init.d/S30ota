@@ -1,0 +1,213 @@
+#!/bin/sh
+##
+ # @file S30ota
+ # @brief Crash blackbox (pstore/ramoops) archiving, Stage-1 OTA health check, and WDT handover.
+ #
+ # @note Archives /sys/fs/pstore/* (dmesg-ramoops-*, console-ramoops-*, pmsg-ramoops-*, etc.)
+ #       to /userdata/log/crash_<timestamp>.log, syncs, and clears archived pstore entries.
+ #       Starts BusyBox hardware watchdog feeder (ping=10s, timeout=45s) on /dev/watchdog.
+ #       On stop, terminates the feeder and writes 'V' magic-close to /dev/watchdog.
+ #
+ # Usage: S30ota {start|stop|restart|status}
+ #
+
+PROC_CMDLINE="/proc/cmdline"
+PSTORE_DIR="/sys/fs/pstore"
+WDT_DEV="/dev/watchdog"
+WDT_PIDFILE="/var/run/watchdog.pid"
+
+find_ota_tool()
+{
+    if [ -x /usr/bin/xota ]; then
+        echo "/usr/bin/xota"
+    elif [ -x /usr/bin/xOTA ]; then
+        echo "/usr/bin/xOTA"
+    else
+        echo ""
+    fi
+}
+
+archive_pstore_blackbox()
+{
+    local f has_dump=0 ts log_dir log_file slot_tag="A"
+
+    mkdir -p "$PSTORE_DIR" 2>/dev/null || true
+    if ! grep -q " ${PSTORE_DIR} " /proc/mounts 2>/dev/null; then
+        mount -t pstore pstore "$PSTORE_DIR" 2>/dev/null || true
+    fi
+
+    for f in "$PSTORE_DIR"/*; do
+        if [ -f "$f" ]; then
+            has_dump=1
+            break
+        fi
+    done
+
+    if [ "$has_dump" -eq 1 ]; then
+        if grep -q " /userdata " /proc/mounts 2>/dev/null; then
+            log_dir="/userdata/log"
+        else
+            log_dir="/tmp/log"
+        fi
+        mkdir -p "$log_dir"
+        ts=$(date '+%Y%m%d_%H%M%S' 2>/dev/null || echo "boot")
+        log_file="${log_dir}/crash_${ts}.log"
+
+        if {
+            echo "=== X2000 MINI-LITE CRASH BLACKBOX ARCHIVE ($ts) ==="
+            cat "$PROC_CMDLINE" 2>/dev/null
+            echo ""
+            for f in "$PSTORE_DIR"/*; do
+                [ -f "$f" ] || continue
+                echo "--- $f ---"
+                cat "$f"
+                echo ""
+            done
+        } > "$log_file" 2>/dev/null; then
+            sync
+            # Clear pstore files only after archive is safely synced to storage
+            for f in "$PSTORE_DIR"/*; do
+                [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+            done
+            # Keep the most recent 16 crash logs
+            ls -1t "${log_dir}"/crash_*.log 2>/dev/null | sed -n '17,$p' | while IFS= read -r old; do
+                [ -n "$old" ] && rm -f "$old" 2>/dev/null || true
+            done
+            echo "[S30ota] archived pstore blackbox to $log_file"
+        else
+            echo "[S30ota] WARN: failed to write pstore archive to $log_file"
+        fi
+    fi
+
+    if [ -w /dev/pmsg0 ]; then
+        case " $(cat "$PROC_CMDLINE" 2>/dev/null) " in
+            *" slot_suffix=_b "*|*" ab_slot=b "*|*" root=/dev/mmcblk0p8 "*) slot_tag="B" ;;
+        esac
+        echo "[boot] slot=${slot_tag} date=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > /dev/pmsg0 2>/dev/null || true
+    fi
+}
+
+validate_stage1_health()
+{
+    local ok=1 mp dir
+
+    if [ -f /tmp/ab_mount_failed ]; then
+        echo "[S30ota] ERROR: S20mount reported slot partition mount failure"
+        ok=0
+    fi
+
+    for mp in / /app /resource; do
+        if ! grep -q " ${mp} " /proc/mounts 2>/dev/null; then
+            echo "[S30ota] ERROR: required mountpoint $mp is not mounted"
+            ok=0
+        fi
+    done
+
+    for dir in /bin /sbin /lib /usr /etc; do
+        if [ ! -d "$dir" ]; then
+            echo "[S30ota] ERROR: essential directory $dir missing"
+            ok=0
+        fi
+    done
+
+    [ "$ok" -eq 1 ]
+}
+
+start_watchdog_feeder()
+{
+    if [ ! -c "$WDT_DEV" ]; then
+        echo "[S30ota] WARN: $WDT_DEV not present, skipping watchdog feeder"
+        return 0
+    fi
+    if pidof watchdog >/dev/null 2>&1; then
+        echo "[S30ota] watchdog feeder already running (pid $(pidof watchdog))"
+        return 0
+    fi
+    if watchdog -t 10 -T 45 "$WDT_DEV" 2>/dev/null; then
+        pidof watchdog 2>/dev/null | awk '{print $1}' > "$WDT_PIDFILE"
+        echo "[S30ota] hardware watchdog feeder started (ping=10s, timeout=45s, dev=$WDT_DEV)"
+        return 0
+    fi
+    echo "[S30ota] WARN: failed to start watchdog feeder on $WDT_DEV"
+    return 1
+}
+
+stop_watchdog_feeder()
+{
+    local w=0
+    if pidof watchdog >/dev/null 2>&1; then
+        killall -TERM watchdog 2>/dev/null || true
+        while [ "$w" -lt 10 ] && pidof watchdog >/dev/null 2>&1; do
+            usleep 50000 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+        if pidof watchdog >/dev/null 2>&1; then
+            killall -KILL watchdog 2>/dev/null || true
+        fi
+    fi
+    rm -f "$WDT_PIDFILE"
+    if [ -c "$WDT_DEV" ]; then
+        printf 'V' > "$WDT_DEV" 2>/dev/null || true
+    fi
+}
+
+do_start()
+{
+    local ota_tool slot_info
+    echo "[S30ota] starting Stage-1 OTA validation and blackbox archive"
+    archive_pstore_blackbox
+
+    ota_tool=$(find_ota_tool)
+    if [ -n "$ota_tool" ]; then
+        slot_info=$("$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true)
+        if [ -z "$slot_info" ]; then
+            if validate_stage1_health; then
+                echo "[S30ota] misc uninitialized; initializing via $ota_tool --init-misc"
+                "$ota_tool" --init-misc 2>/dev/null || true
+            fi
+        fi
+    else
+        echo "[S30ota] WARN: xota binary not installed"
+    fi
+
+    if ! validate_stage1_health; then
+        echo "[S30ota] WARN: Stage-1 health check reported errors (deferring confirmation)"
+    fi
+
+    start_watchdog_feeder
+    return 0
+}
+
+do_stop()
+{
+    stop_watchdog_feeder
+    echo "[S30ota] watchdog stopped and magic-closed"
+    return 0
+}
+
+do_status()
+{
+    local ota_tool
+    if pidof watchdog >/dev/null 2>&1; then
+        echo "[S30ota] watchdog: RUNNING (pid $(pidof watchdog))"
+    else
+        echo "[S30ota] watchdog: STOPPED"
+    fi
+    ota_tool=$(find_ota_tool)
+    if [ -n "$ota_tool" ]; then
+        "$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true
+    else
+        echo "[S30ota] xota: not installed"
+    fi
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

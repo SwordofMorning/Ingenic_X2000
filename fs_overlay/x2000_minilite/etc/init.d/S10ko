@@ -1,0 +1,178 @@
+#!/bin/sh
+##
+ # @file S10ko
+ # @brief Load X2000H out-of-tree multimedia/helper kernel modules in dependency order.
+ #
+ # @note Replaces vendor S11module_driver_default so module parameters and ordering
+ #       match A-PCB-MB-TSIN01 hardware invariants:
+ #         1. utils.ko
+ #         2. soc_utils.ko (optional; RTC32K disabled to protect PE23 EFUSE_N)
+ #         3. rmem_manager.ko (64 MiB @ 0x0c000000, parsed from /proc/cmdline rmem=)
+ #         4. soc_rotator.ko
+ #         5. soc_fb_layer_mixer.ko (symbol dependency of soc_fb.ko)
+ #         6. soc_fb.ko (L0/L1 frames=0, L2 frames=2, alpha=255; tolerates Stage 1 no panel)
+ #         7. soc_camera.ko (VIC0 ISP-bypass, vic0_mclk_io=-1, 5 frames)
+ #       WiFi modules (aic8800_bsp.ko / aic8800_fdrv.ko) are intentionally NOT loaded
+ #       here — S60WiFi manages WiFi power-on and module loading.
+ #
+ # Usage: S10ko {start|stop|restart|status}
+ #
+
+RMEM_START_DEFAULT="0x0c000000"
+RMEM_SIZE_DEFAULT="0x04000000"
+FB_IS_SRDMA="${FB_IS_SRDMA:-0}"
+FB_MIXER_ENABLE="${FB_MIXER_ENABLE:-0}"
+FB_SRDMA_FRAMES="${FB_SRDMA_FRAMES:-0}"
+
+find_ko()
+{
+    local name="$1"
+    local kver d
+    kver=$(uname -r 2>/dev/null || echo "")
+    for d in /module_driver "/lib/modules/${kver}" /lib/modules /ko; do
+        if [ -f "${d}/${name}" ]; then
+            echo "${d}/${name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_loaded()
+{
+    lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$1"
+}
+
+load_mod()
+{
+    local ko_name="$1"
+    shift
+    local mod_name="${ko_name%.ko}"
+    local ko_path
+
+    if is_loaded "$mod_name"; then
+        return 0
+    fi
+
+    ko_path=$(find_ko "$ko_name") || {
+        echo "[S10ko] WARN: $ko_name not found, skipping"
+        return 0
+    }
+
+    if insmod "$ko_path" "$@" 2>/dev/null; then
+        echo "[S10ko] loaded $ko_name"
+        return 0
+    else
+        echo "[S10ko] WARN: insmod $ko_name failed (tolerated in Stage 1)"
+        return 0
+    fi
+}
+
+parse_rmem_cmdline()
+{
+    RMEM_START="$RMEM_START_DEFAULT"
+    RMEM_SIZE="$RMEM_SIZE_DEFAULT"
+
+    local token val sz_m addr_s
+    for token in $(cat /proc/cmdline 2>/dev/null); do
+        case "$token" in
+            rmem=*M@*)
+                val="${token#rmem=}"
+                sz_m="${val%%M@*}"
+                addr_s="${val#*M@}"
+                if [ -n "$sz_m" ] && [ -n "$addr_s" ]; then
+                    RMEM_SIZE=$((sz_m * 1024 * 1024))
+                    RMEM_START="$addr_s"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+}
+
+do_start()
+{
+    parse_rmem_cmdline
+
+    # 1. Core utilities (required by rmem_manager, rotator, fb, camera, aic8800)
+    load_mod utils.ko
+    load_mod soc_utils.ko
+
+    # 2. Reserved memory manager (64 MiB @ 0x0c000000)
+    load_mod rmem_manager.ko \
+        "rmem_start=${RMEM_START}" \
+        "rmem_size=${RMEM_SIZE}"
+
+    # 3. Display pipeline dependencies (soc_fb imports symbols from rotator & fb_layer_mixer)
+    load_mod soc_rotator.ko
+    load_mod soc_fb_layer_mixer.ko "fb_is_srdma=${FB_IS_SRDMA}"
+
+    # 4. Framebuffer / DPU driver (L0/L1=0 frames, L2=2 frames alpha=255; Stage 1 panel may be absent)
+    load_mod soc_fb.ko \
+        lcd_is_inited=0 \
+        pan_display_sync=1 \
+        is_rotated=0 \
+        rotator_angle=0 \
+        layer0_enable=1 layer0_frames=0 layer0_alpha=255 \
+        layer1_enable=1 layer1_frames=0 layer1_alpha=255 \
+        layer2_enable=1 layer2_frames=2 layer2_alpha=255 \
+        layer3_enable=0 layer3_frames=0 layer3_alpha=255 \
+        "srdma_enable=${FB_IS_SRDMA}" \
+        "srdma_frames=${FB_SRDMA_FRAMES}" \
+        "mixer_enable=${FB_MIXER_ENABLE}" \
+        tft_underrun_count=0 \
+        use_default_order=0
+
+    # 5. Camera VIC0 driver (ISP-bypass DVP mode, mclk_io=-1, 5 frame buffers)
+    load_mod soc_camera.ko \
+        reset_user_frame_when_stream_on=0 \
+        vic0_is_enable=1 \
+        vic0_is_isp_enable=0 \
+        vic0_mclk_io=-1 \
+        vic0_frame_nums=5 \
+        vic1_is_enable=0 \
+        cim_is_enable=0
+
+    # 6. Optional Stage 2 OLED panel module (silently skipped in Stage 1 if absent)
+    if find_ko lcd_sy049wdm01.ko >/dev/null 2>&1; then
+        load_mod lcd_sy049wdm01.ko
+    fi
+
+    echo "[S10ko] kernel modules initialized (rmem=${RMEM_SIZE}@${RMEM_START})"
+    return 0
+}
+
+do_stop()
+{
+    local mod
+    for mod in lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager soc_utils utils; do
+        if is_loaded "$mod"; then
+            rmmod "$mod" 2>/dev/null || true
+        fi
+    done
+    echo "[S10ko] kernel modules unloaded"
+    return 0
+}
+
+do_status()
+{
+    local mod
+    for mod in utils soc_utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb soc_camera lcd_sy049wdm01; do
+        if is_loaded "$mod"; then
+            echo "[S10ko] $mod: LOADED"
+        else
+            echo "[S10ko] $mod: not loaded"
+        fi
+    done
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

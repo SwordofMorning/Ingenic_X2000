@@ -1,0 +1,16 @@
+menuconfig APP_wireless_aic8800d80
+    bool "aic8800d80 bt/wifi"
+config MD_BT_AIC_BOOT_UP
+    bool "开机自启蓝牙，并加载蓝牙固件"
+
+config MD_WIFI_AIC_BOOT_UP
+    bool "开机自启wifi"
+
+
+config MD_BT_UART_DEV_PATH
+    string "uart dev path(串口设备路径)"
+    default /dev/ttyS1
+    help
+        用来下载固件的串口设备路径
+
+endmenu

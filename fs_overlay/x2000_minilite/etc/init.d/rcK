@@ -1,0 +1,55 @@
+#!/bin/sh
+##
+ # @file rcK
+ # @brief System shutdown dispatcher for Ingenic X2000H Mini-Lite (invoked by BusyBox init).
+ #
+ # @note Runs all S[0-9][0-9]* scripts in reverse lexicographic order with 'stop',
+ #       stops the hardware watchdog daemon and sends magic-close 'V' to
+ #       /dev/watchdog so clean reboot/poweroff never triggers a spurious WDT reset,
+ #       then syncs and unmounts all eMMC partitions cleanly.
+ #
+
+PATH="/sbin:/bin:/usr/sbin:/usr/bin"
+export PATH
+
+for initscript in $(ls /etc/init.d/S[0-9][0-9]* 2>/dev/null | sort -r); do
+    [ -f "$initscript" ] || continue
+    if [ "$(basename "$initscript")" = "S70USB" ] && [ -x /etc/init.d/S85USB ]; then
+        continue
+    fi
+    if [ -x "$initscript" ]; then
+        echo "[rcK] $initscript stop"
+        "$initscript" stop || echo "[rcK] WARN: $initscript stop failed ($?)"
+    fi
+done
+
+# Ensure hardware watchdog feeder is stopped and issue magic-close 'V'
+if pidof watchdog >/dev/null 2>&1; then
+    killall -TERM watchdog 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 10 ] && pidof watchdog >/dev/null 2>&1; do
+        usleep 50000 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if pidof watchdog >/dev/null 2>&1; then
+        killall -KILL watchdog 2>/dev/null || true
+    fi
+fi
+
+if [ -c /dev/watchdog ]; then
+    printf 'V' > /dev/watchdog 2>/dev/null || true
+fi
+
+sync
+
+# Unmount eMMC data/slot partitions cleanly (ignore if already unmounted by S20mount)
+for mp in /refactory /userdata /manufacturer /resource /app; do
+    if grep -q " ${mp} " /proc/mounts 2>/dev/null; then
+        umount "$mp" 2>/dev/null || umount -r "$mp" 2>/dev/null || true
+    fi
+done
+
+mount -o remount,ro / 2>/dev/null || true
+sync
+
+exit 0

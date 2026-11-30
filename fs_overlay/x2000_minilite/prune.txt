@@ -1,0 +1,56 @@
+# Paths (relative to the root filesystem) that must NOT be present in the
+# x2000_minilite image, plus '!' negations overriding fs_overlay/common/prune.txt.
+#
+# Merged across FS_OVERLAY="fs_overlay/common fs_overlay/x2000_minilite" by
+# build.sh fs_overlay_apply() before overlay files are copied.
+
+# Keep adbd built by BR2_PACKAGE_ANDROID_TOOLS_ADBD=y (negates common/prune.txt).
+!usr/bin/adbd
+
+# Replaced by fs_overlay/x2000_minilite/etc/init.d/S01udev (mdev -s + mdev -df).
+etc/init.d/S10mdev
+
+# Replaced by fs_overlay/x2000_minilite/etc/init.d/S10ko (deterministic load order).
+etc/init.d/S11module_driver_default
+
+# Replaced by fs_overlay/x2000_minilite/etc/init.d/S90haveged + S80SSH.
+etc/init.d/S20urandom
+etc/init.d/S21haveged
+
+# Unused NFS/RPC portmapper (NFS disabled on x2000_minilite).
+etc/init.d/S30rpcbind
+
+# Vendor NAND/MMC mount helpers (replaced by 3-domain A/B S20mount).
+etc/init.d/S21mount_ubifs
+etc/init.d/S21mount_mmc_ext4
+etc/init.d/S22mount_mmc_fat
+
+# Vendor read-only SSH helper & Buildroot default S50sshd (replaced by S80SSH).
+etc/init.d/S30cp_ssh
+etc/init.d/S50sshd
+
+# Broadcom WiFi/BT init scripts (minilite uses AIC8800D80 via S60WiFi).
+etc/init.d/S41bt_bsa_download_firmware
+etc/init.d/S43wifi_bcm_init_config
+etc/init.d/S44wifi_bcm_up
+
+# Vendor AIC8800 autostart scripts, unused helpers, dead uClibc lbh_server,
+# and unused USB firmware / broken bluetooth link installed by
+# vendor/wireless/aicsemi/aic8800d80/Makefile (S60WiFi controls WiFi).
+etc/init.d/S52wifi_aic_init_config
+etc/init.d/S53bt_aic_download_firmware
+etc/init.d/S54wifi_aic_up
+lib/firmware/aic_fw/lbh_server
+lib/firmware/aic_usb_fw
+usr/bin/bt_enable_aic.sh
+usr/bin/wifi_up.sh
+usr/bin/wifi_down.sh
+usr/bin/get_burn_partition_macaddr.sh
+var/lib/bluetooth
+
+# Common Darwin USB script (replaced by x2000_minilite S85USB composite gadget).
+etc/init.d/S70USB
+
+# Vendor interactive factory test shell (disabled in product image).
+etc/init.d/S99factory_test_shell
+etc/factory_test

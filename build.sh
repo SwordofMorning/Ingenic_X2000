@@ -1,42 +1,50 @@
 #!/bin/bash
 ##
  # @file build.sh
- # @date 2026/09/28
+ # @date 2026/11/30
  #
- # @brief X2000 (Ingenic Darwin 5.10 / X2000H / SPI-NAND) SDK top-level build script.
+ # @brief X2000 (Ingenic Darwin 5.10 / X2000H, multi-product NAND & eMMC) SDK
+ #        top-level build script.
  #
  # @note Principle 1: vendor/ is an immutable vendor baseline. We never edit files
- #       under vendor/; all product choices live in products/<product>.conf and
- #       configs/, and are overlaid into the build sandbox at sync time.
+ #       under vendor/; all product choices live in products/<product>.conf,
+ #       configs/, and fs_overlay/, and are overlaid into the per-product build
+ #       sandbox at sync time.
  #
- # @note Principle 2: everything compiles inside build/ (a copy of vendor/), so the
- #       repository tree stays clean and "git status" stays meaningful.
+ # @note Principle 2: everything compiles inside build/<product>/ (an isolated
+ #       copy of vendor/), so multiple products never collide, the repository
+ #       tree stays clean, and "git status" stays meaningful.
  #
- # @note Principle 3: relative paths only. Cross toolchains live in ../toolchains/
+ # @note Principle 3: relative paths only. Cross toolchains live in toolchains/
  #       (outside git) and are reached through relative symlinks, never /opt.
  #
  # @note Targets:
  #   env         Print product/build/toolchain environment
  #   toolchain   list | check | setup | clean | pack   (see toolchain_usage)
- #   sync        Copy vendor/ into build/ and overlay configs/ + toolchain links
- #   config      Run the vendor "<product>_defconfig" (text-mode configuration)
- #   all         Vendor "make all": uboot -> buildroot -> kernel -> apps -> buildroot -> images
+ #   sync        Copy vendor/ into build/<product>/ and overlay configs/ + dl/ + toolchains
+ #   config      Run the product defconfig (text-mode configuration + stamp refresh)
+ #   all         Full product build (uboot + buildroot + kernel + apps + module_test + images)
  #   uboot|kernel|buildroot|apps
- #               Single-module passthrough (run inside build/build)
- #   fs          Rebuild the board filesystem view (buildroot) after overlay merge
- #   release     Collect flashable artifacts into build/release/<product>/
- #   check       Self-test: toolchains, product config, source tree cleanliness
- #   clean       Delete the build sandbox (never touches vendor/ or toolchains/)
+ #               Single-module passthrough (run inside build/<product>/build)
+ #   module_driver
+ #               Rebuild only the kernel driver modules (module_driver)
+ #   module_test Build & install standalone configs/module_test/<tool> CLIs into target rootfs
+ #   fs          Refresh module_test + fs_overlay + extra libs and repack images
+ #   release     Collect flashable artifacts into build/release/<output_name>/
+ #   check       Self-test: toolchains, product config, wireless/vendor tree, host tools
+ #   clean [all] Delete this product's build sandbox (+ release dir), or all under build/
  #
  # @note Environment variables:
- #   PRODUCT=darwin_v211     product config under products/
+ #   PRODUCT=darwin_v211     product config under products/ (or pass -p <product>)
  #   JOBS=N                  parallel build jobs (default: nproc)
  #   X2000_TOOLCHAINS_DIR=   override the toolchain directory (default: <repo>/toolchains)
+ #   BR2_DL_CACHE=           optional extra offline Buildroot dl/ cache directory
  #
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
-BUILD_DIR="$REPO_ROOT/build"          # build sandbox (gitignored)
+BUILD_ROOT="$REPO_ROOT/build"         # parent of per-product sandboxes & release/ (gitignored)
 VENDOR_DIR="$REPO_ROOT/vendor"        # immutable vendor baseline (git tracked)
 CONFIGS_DIR="$REPO_ROOT/configs"      # our product configs (git tracked)
 PRODUCTS_DIR="$REPO_ROOT/products"    # product descriptions (git tracked)
@@ -45,6 +53,11 @@ TOOLCHAINS_DIR="${X2000_TOOLCHAINS_DIR:-$REPO_ROOT/toolchains}"
 
 PRODUCT="${PRODUCT:-darwin_v211}"
 JOBS="${JOBS:-$(nproc)}"
+BUILD_DIR="$BUILD_ROOT/$PRODUCT"
+REL_DIR="$BUILD_ROOT/release/$PRODUCT"
+
+# Verified SHA-256 of upstream e2fsprogs-1.45.5.tar.gz (bundled in dl_cache/ and Hi3559V200 SDK).
+E2FSPROGS_1455_TGZ_SHA256="91e72a2f6fee21b89624d8ece5a4b3751a17b28775d32cd048921050b4760ed9"
 
 ##
  # @brief Print an error message and abort.
@@ -63,32 +76,35 @@ info() { echo "==> $*"; }
  #
 usage() {
     cat <<'EOF'
-Usage: ./build.sh <target> [-p <product>] [-j N] [-h]
+Usage: ./build.sh [-p <product>] [-j N] <target> [target-args...]
+       ./build.sh <target> [-p <product>] [-j N] [-h]
 
 Targets:
   env                     print product / toolchain / sandbox environment
   toolchain <sub>         list | check | setup | clean | pack
-  sync                    copy vendor/ into build/, overlay configs/, link toolchains
+  sync                    copy vendor/ into build/<product>/, overlay configs/, link toolchains
   config                  apply the product defconfig (text mode, no GUI)
-  all                     full vendor build (uboot + buildroot + kernel + apps + images)
+  all                     full product build (uboot + buildroot + kernel + apps + module_test + images)
   uboot | kernel | buildroot | apps
                           build one module only
   module_driver           rebuild only the kernel driver modules (module_driver)
-  fs                      refresh the board root filesystem view (buildroot output)
-  release                 collect flashable artifacts into build/release/<product>/
+  module_test [tool ...]  build & install standalone configs/module_test/ CLIs into rootfs target
+  fs                      refresh module_test + fs_overlay and repack filesystem images
+  release                 collect flashable artifacts into build/release/<output_name>/
   check                   self-test the whole setup
-  clean                   delete the build sandbox
+  clean [all]             delete build/<product>/ (+ release dir), or "clean all" for entire build/
 
 Options:
   -p <product>   product config name under products/ (default: darwin_v211)
   -j <N>         parallel jobs (default: nproc)
-  -h             this help
+  -h, --help     this help
 
 Examples:
-  ./build.sh toolchain check && ./build.sh toolchain setup
-  ./build.sh sync && ./build.sh config && ./build.sh all
-  ./build.sh module_driver && ./build.sh fs     # iterate on a driver module
-  ./build.sh release
+  ./build.sh -p x2000_minilite check
+  ./build.sh -p x2000_minilite sync && ./build.sh -p x2000_minilite all
+  ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
+  ./build.sh -p x2000_minilite release
+  ./build.sh clean -p x2000_minilite
 EOF
 }
 # End-func usage
@@ -108,6 +124,7 @@ load_product() {
     : "${PRODUCT_NAME:=$PRODUCT}"
     : "${CHIP:=x2000h}"
     : "${MEDIA:=nand}"
+    : "${WIRELESS_DIR:=}"
     : "${APP_CONFIG:=x2000_darwin_v20_5.10_nand_factory_defconfig}"
     : "${ROOTFS_CONFIG:=buildroot_x2000_510_wifi_common_defconfig}"
     : "${KERNEL_DIR:=vendor/kernel/kernel}"
@@ -115,11 +132,20 @@ load_product() {
     : "${UBOOT_CONFIG:=x2000_base_xImage_sfc_nand}"
     : "${TOOLCHAINS:=mips-gcc720-glibc229 mips-gcc930-glibc228}"
     : "${FS_OVERLAY:=fs_overlay/common}"
+    : "${MODULE_TEST:=n}"
     : "${OTA:=n}"
     : "${OUTPUT_NAME:=$PRODUCT}"
     : "${ROOT_PASSWORD:=}"
     : "${ROOT_PASSWORD_SALT:=$PRODUCT}"
+    : "${ROOTFS_SIZE:=}"
+    : "${APP_SIZE:=}"
+    : "${RESOURCE_SIZE:=}"
+    : "${MANUFACTURER_SIZE:=}"
+    : "${LOGO_SRC:=}"
+    : "${LOGO_SIZE:=2M}"
 
+    BUILD_DIR="$BUILD_ROOT/$PRODUCT"
+    REL_DIR="$BUILD_ROOT/release/$OUTPUT_NAME"
 }
 # End-func load_product
 
@@ -133,12 +159,17 @@ do_env() {
     echo "vendor tree     : $VENDOR_DIR  ($(du -sh "$VENDOR_DIR" 2>/dev/null | cut -f1 || echo 'not imported'))"
     echo "product         : $PRODUCT  ($PRODUCTS_DIR/$PRODUCT.conf)"
     echo "chip / media    : $CHIP / $MEDIA"
+    [ -n "$WIRELESS_DIR" ] && echo "wireless dir    : $WIRELESS_DIR"
     echo "app defconfig   : $APP_CONFIG"
     echo "kernel          : $KERNEL_DIR  config=$KERNEL_CONFIG"
     echo "uboot config    : $UBOOT_CONFIG"
     echo "buildroot cfg   : $ROOTFS_CONFIG"
     echo "fs overlay      : $FS_OVERLAY"
+    echo "module_test     : $MODULE_TEST"
     echo "OTA             : $OTA"
+    if [ "$MEDIA" = "emmc" ]; then
+        echo "emmc sizes      : rootfs=${ROOTFS_SIZE:-auto} app=${APP_SIZE:-256M} resource=${RESOURCE_SIZE:-256M} manufacturer=${MANUFACTURER_SIZE:-16M}"
+    fi
     if [ -n "${ROOT_PASSWORD:-}" ]; then
         echo "root login      : root + password from products/$PRODUCT.conf (SHA-512, salt=$ROOT_PASSWORD_SALT)"
     else
@@ -147,15 +178,15 @@ do_env() {
     echo "toolchains dir  : $TOOLCHAINS_DIR"
     echo "toolchains need : $TOOLCHAINS"
     echo "jobs            : $JOBS"
-    echo "release dir     : $BUILD_DIR/release/$OUTPUT_NAME"
+    echo "release dir     : $REL_DIR"
 }
 # End-func do_env
 
 ##
  # @brief Map a repository-relative vendor path to its sandbox location.
  #
- # @note vendor/kernel/kernel -> kernel/kernel : inside build/ the vendor tree
- #       sits at the sandbox root, without the "vendor/" prefix.
+ # @note vendor/kernel/kernel -> kernel/kernel : inside build/<product>/ the
+ #       vendor tree sits at the sandbox root, without the "vendor/" prefix.
  #
  # @param $1 repository-relative path (e.g. vendor/kernel/kernel)
  #
@@ -163,7 +194,7 @@ sb_path() { printf '%s' "${1#vendor/}"; }
 # End-func sb_path
 
 ##
- # @brief Verify the source prerequisites (product conf, vendor tree).
+ # @brief Verify the source prerequisites (vendor tree, toolchains).
  #
 require_vendor() {
     [ -d "$VENDOR_DIR/build" ] || die "vendor tree missing ($VENDOR_DIR). Run scripts/prune_vendor.sh first."
@@ -244,7 +275,7 @@ toolchain_check_one() {
 # End-func toolchain_check_one
 
 ##
- # @brief toolchain list / check / setup / clean.
+ # @brief toolchain list / check / setup / clean / pack.
  #
 do_toolchain() {
     load_product
@@ -308,7 +339,90 @@ do_toolchain() {
 # End-func do_toolchain
 
 ##
- # @brief Copy vendor/ into the sandbox, overlay our configs, link the toolchains.
+ # @brief Recursively overlay <src_base>/common/ then <src_base>/<PRODUCT>/ into <dst>.
+ #
+ # @param $1 source base directory under configs/
+ # @param $2 destination directory inside $BUILD_DIR
+ # @param $@ optional extra rsync arguments (e.g. --exclude='/patches')
+ #
+overlay_tree() {
+    local src_base="$1"
+    local dst="$2"
+    shift 2
+    local layer src
+    for layer in common "$PRODUCT"; do
+        src="$src_base/$layer"
+        if [ -d "$src" ]; then
+            info "overlaying ${src#$REPO_ROOT/} -> ${dst#$BUILD_DIR/}"
+            mkdir -p "$dst"
+            rsync -a "$@" "$src/" "$dst/"
+        fi
+    done
+}
+# End-func overlay_tree
+
+##
+ # @brief Inject offline Buildroot dl/ tarballs into the sandbox without touching vendor/.
+ #
+ # @note Syncs $REPO_ROOT/dl_cache/ (and optional $BR2_DL_CACHE) into
+ #       $BUILD_DIR/buildroot/buildroot/dl/. Also supports offline e2fsprogs-1.45.5.tar.gz
+ #       (from dl_cache/ or sibling Hi3559V200 SDK) when official .tar.xz is absent,
+ #       rewriting only the sandbox copy of package/e2fsprogs/{e2fsprogs.mk,e2fsprogs.hash}.
+ #
+sync_offline_dl() {
+    local br_root="$BUILD_DIR/buildroot/buildroot"
+    local br_dl="$br_root/dl"
+    mkdir -p "$br_dl"
+
+    local cache_dir
+    for cache_dir in "$REPO_ROOT/dl_cache" "${BR2_DL_CACHE:-}"; do
+        [ -n "$cache_dir" ] || continue
+        [ -d "$cache_dir" ] || continue
+        if [ "$cache_dir" != "$REPO_ROOT/dl_cache" ] || [ -n "$(ls -A "$cache_dir" 2>/dev/null)" ]; then
+            info "injecting offline Buildroot dl cache: ${cache_dir#$REPO_ROOT/} -> buildroot/buildroot/dl"
+            rsync -a "$cache_dir/" "$br_dl/"
+        fi
+    done
+
+    # Offline e2fsprogs 1.45.5 fallback (.tar.gz -> sandbox e2fsprogs.{mk,hash})
+    local e2fs_mk="$br_root/package/e2fsprogs/e2fsprogs.mk"
+    local e2fs_hash="$br_root/package/e2fsprogs/e2fsprogs.hash"
+    if [ ! -f "$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.xz" ] && \
+       [ ! -f "$br_dl/e2fsprogs-1.45.5.tar.xz" ] && \
+       [ -f "$e2fs_mk" ] && grep -q '^E2FSPROGS_VERSION = 1\.45\.5$' "$e2fs_mk"; then
+        local tgz_dst="$br_dl/e2fsprogs/e2fsprogs-1.45.5.tar.gz"
+        local hi_tgz="${HI3559_SDK_DIR:-$REPO_ROOT/../Hi3559V200_SDK_V2.0.1.0}/open_source/e2fsprogs/e2fsprogs-1.45.5.tar.gz"
+        if [ ! -f "$tgz_dst" ] && [ -f "$hi_tgz" ]; then
+            local hi_sha
+            hi_sha="$(sha256sum "$hi_tgz" | cut -d' ' -f1)"
+            if [ "$hi_sha" = "$E2FSPROGS_1455_TGZ_SHA256" ]; then
+                mkdir -p "$br_dl/e2fsprogs"
+                info "injecting offline e2fsprogs-1.45.5.tar.gz from Hi3559V200 SDK"
+                cp -f "$hi_tgz" "$tgz_dst"
+            fi
+        fi
+        if [ -f "$tgz_dst" ]; then
+            local got_sha
+            got_sha="$(sha256sum "$tgz_dst" | cut -d' ' -f1)"
+            if [ "$got_sha" = "$E2FSPROGS_1455_TGZ_SHA256" ]; then
+                if grep -q 'e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.xz' "$e2fs_mk"; then
+                    info "adapting sandbox e2fsprogs.{mk,hash} for offline e2fsprogs-1.45.5.tar.gz"
+                    sed -i 's/e2fsprogs-\$(E2FSPROGS_VERSION)\.tar\.xz/e2fsprogs-$(E2FSPROGS_VERSION).tar.gz/' "$e2fs_mk"
+                fi
+                if [ -f "$e2fs_hash" ] && ! grep -q 'e2fsprogs-1\.45\.5\.tar\.gz' "$e2fs_hash"; then
+                    printf 'sha256  %s  e2fsprogs-1.45.5.tar.gz\n' "$got_sha" >> "$e2fs_hash"
+                fi
+            else
+                echo "  [warn] $tgz_dst sha256 mismatch ($got_sha), leaving e2fsprogs.mk unchanged"
+            fi
+        fi
+    fi
+}
+# End-func sync_offline_dl
+
+##
+ # @brief Copy vendor/ into the per-product sandbox, overlay configs/, inject offline dl/,
+ #        and link the toolchains.
  #
  # @note No --delete: build artifacts in the sandbox are intentionally kept so
  #       incremental builds work. Use "clean" to start over.
@@ -323,56 +437,49 @@ sync_sources() {
     mkdir -p "$BUILD_DIR"
     rsync -a --exclude='/.git' "$VENDOR_DIR/" "$BUILD_DIR/"
 
-    # The vendor framework copies finished images into build/build/output/.
+    # The vendor framework copies finished images into build/output/.
     # Only its "all" target creates that directory, so we create it here for the
-    # single-module targets as well; a stray file with the same name (seen once
-    # after an aborted run) would make later cp calls fail, so clean it up.
+    # single-module targets as well; clean up any stray non-directory file first.
     if [ -e "$BUILD_DIR/build/output" ] && [ ! -d "$BUILD_DIR/build/output" ]; then
-        info "removing stray file build/build/output (leftover of an aborted run)"
+        info "removing stray file build/output (leftover of an aborted run)"
         rm -f "$BUILD_DIR/build/output"
     fi
     mkdir -p "$BUILD_DIR/build/output"
 
-    # our product configs take precedence over the vendor ones.
-    # configs/build/ mirrors the layout of vendor/build/ (framework files such as
-    # Config.in, and optionally configs/<name>_defconfig).
-    if [ -d "$CONFIGS_DIR/build" ]; then
-        info "overlaying configs/build -> build/build"
-        mkdir -p "$BUILD_DIR/build"
-        rsync -a "$CONFIGS_DIR/build/" "$BUILD_DIR/build/"
-    fi
-    if [ -d "$CONFIGS_DIR/kernel" ]; then
-        info "overlaying configs/kernel -> $(sb_path "$KERNEL_DIR")/arch/mips/configs"
-        mkdir -p "$BUILD_DIR/$(sb_path "$KERNEL_DIR")/arch/mips/configs"
-        rsync -a "$CONFIGS_DIR/kernel/" "$BUILD_DIR/$(sb_path "$KERNEL_DIR")/arch/mips/configs/"
-    fi
-    # u-boot overrides: boards.cfg (board table) and board headers, e.g. the
-    # LPJ calibration for this board revision and the writable-rootfs setup.
-    # Each file differs from the vendor file only in the lines we change.
-    if [ -d "$CONFIGS_DIR/uboot" ]; then
-        info "overlaying configs/uboot -> bootloader/uboot-x2000"
-        local base
-        for f in "$CONFIGS_DIR/uboot"/*; do
-            [ -f "$f" ] || continue
-            base="$(basename "$f")"
-            case "$base" in
-                boards.cfg) cp -f "$f" "$BUILD_DIR/bootloader/uboot-x2000/boards.cfg" ;;
-                *.h)        cp -f "$f" "$BUILD_DIR/bootloader/uboot-x2000/include/configs/$base" ;;
-                *)          echo "  [warn] unhandled uboot overlay file: $base" ;;
-            esac
-        done
-    fi
+    # 1) configs/build/ -> $BUILD_DIR/build/ (excluding patches/), plus
+    #    configs/build/{common,$PRODUCT}/patches/ -> $BUILD_DIR/buildroot/buildroot_patch/patchs/
+    #    without --delete so existing vendor Buildroot patches stay intact.
+    overlay_tree "$CONFIGS_DIR/build" "$BUILD_DIR/build" --exclude='/patches' --exclude='/patches/**'
+    local layer patch_src
+    for layer in common "$PRODUCT"; do
+        patch_src="$CONFIGS_DIR/build/$layer/patches"
+        if [ -d "$patch_src" ]; then
+            info "overlaying ${patch_src#$REPO_ROOT/} -> buildroot/buildroot_patch/patchs"
+            mkdir -p "$BUILD_DIR/buildroot/buildroot_patch/patchs"
+            rsync -a "$patch_src/" "$BUILD_DIR/buildroot/buildroot_patch/patchs/"
+        fi
+    done
 
-    # driver-module delta we maintain ourselves: configs/module_driver/ mirrors
-    # the layout of vendor/module_driver/ (soc/<soc>/<module>/...). Used for the
-    # camera module fixes we carry (docs/bringup_v211_fixes.md section 15); the
-    # vendor tree stays byte-identical, all our changes are visible as a diff
-    # between vendor/module_driver/... and configs/module_driver/...
-    if [ -d "$CONFIGS_DIR/module_driver" ]; then
-        info "overlaying configs/module_driver -> module_driver"
-        mkdir -p "$BUILD_DIR/module_driver"
-        rsync -a "$CONFIGS_DIR/module_driver/" "$BUILD_DIR/module_driver/"
+    # 2) configs/kernel/ -> $BUILD_DIR/<KERNEL_DIR>/ (full recursive subtree)
+    overlay_tree "$CONFIGS_DIR/kernel" "$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
+
+    # 3) configs/uboot/ -> $BUILD_DIR/bootloader/uboot-x2000/ (full recursive subtree)
+    overlay_tree "$CONFIGS_DIR/uboot" "$BUILD_DIR/bootloader/uboot-x2000"
+
+    # 4) configs/module_driver/ -> $BUILD_DIR/module_driver/ (full recursive subtree)
+    overlay_tree "$CONFIGS_DIR/module_driver" "$BUILD_DIR/module_driver"
+
+    # 5) configs/third_party/ -> $BUILD_DIR/third_party/ (strictly layered: common -> $PRODUCT)
+    #    Cleanly reset third_party/usb_mtp from vendor/ first so stale product
+    #    overlays or objects never leak across products (e.g. darwin_v211 vs x2000_minilite).
+    if [ -d "$VENDOR_DIR/third_party/usb_mtp" ]; then
+        mkdir -p "$BUILD_DIR/third_party/usb_mtp"
+        rsync -a --delete "$VENDOR_DIR/third_party/usb_mtp/" "$BUILD_DIR/third_party/usb_mtp/"
     fi
+    overlay_tree "$CONFIGS_DIR/third_party" "$BUILD_DIR/third_party"
+
+    # 6) Offline Buildroot dl/ injection (keeps vendor/ untouched)
+    sync_offline_dl
 
     link_toolchains
     info "sync done"
@@ -403,18 +510,6 @@ link_toolchains() {
 # End-func link_toolchains
 
 ##
- # @brief Run the vendor defconfig for the product (text mode configuration).
- #
-do_config() {
-    sync_sources
-    load_product
-    info "applying product defconfig: $APP_CONFIG"
-    ( cd "$BUILD_DIR/build" && make "$APP_CONFIG" )
-    info "configuration written: build/build/.config.in + build/build/config.h"
-}
-# End-func do_config
-
-##
  # @brief Run vendor make target(s) inside the sandbox (no sync).
  #
  # @param $@ vendor make targets/overrides (e.g. "apps packages=module_driver")
@@ -425,13 +520,177 @@ vendor_make_nosync() {
 # End-func vendor_make_nosync
 
 ##
- # @brief Rebuild the kernel driver modules only (the module_driver package).
+ # @brief Compute SHA-256 hex digest of a file.
  #
- # @note The vendor framework builds module_driver as one entry of its "apps"
- #       target; overriding that target's package list reuses its make and
- #       install hooks (the built .ko files are copied into the rootfs target
- #       tree) while building nothing else. Used while iterating on a driver
- #       module, e.g. the camera fixes carried in configs/module_driver/.
+file_sha256() {
+    sha256sum "$1" | cut -d' ' -f1
+}
+# End-func file_sha256
+
+##
+ # @brief Resolve the active kernel defconfig file path inside the sandbox.
+ #
+resolve_kernel_config_file() {
+    local cfg="$BUILD_DIR/build/.config.in"
+    local kname=""
+    if [ -f "$cfg" ]; then
+        kname="$(sed -n 's/^APP_kernel_config=//p' "$cfg" | head -1 | tr -d '"')"
+    fi
+    : "${kname:=$KERNEL_CONFIG}"
+    local f="$BUILD_DIR/$(sb_path "$KERNEL_DIR")/arch/mips/configs/$kname"
+    [ -f "$f" ] || return 1
+    printf '%s' "$f"
+}
+# End-func resolve_kernel_config_file
+
+##
+ # @brief Resolve the active Buildroot defconfig file path inside the sandbox.
+ #
+resolve_br_config_file() {
+    local cfg="$BUILD_DIR/build/.config.in"
+    local rel=""
+    if [ -f "$cfg" ]; then
+        rel="$(sed -n 's/^APP_br_config_file=//p' "$cfg" | head -1 | tr -d '"')"
+    fi
+    if [ -n "$rel" ] && [ -f "$BUILD_DIR/build/$rel" ]; then
+        printf '%s' "$BUILD_DIR/build/$rel"
+        return 0
+    fi
+    if [ -f "$BUILD_DIR/build/configs/buildroot/$ROOTFS_CONFIG" ]; then
+        printf '%s' "$BUILD_DIR/build/configs/buildroot/$ROOTFS_CONFIG"
+        return 0
+    fi
+    if [ -f "$BUILD_DIR/buildroot/buildroot/configs/$ROOTFS_CONFIG" ]; then
+        printf '%s' "$BUILD_DIR/buildroot/buildroot/configs/$ROOTFS_CONFIG"
+        return 0
+    fi
+    return 1
+}
+# End-func resolve_br_config_file
+
+##
+ # @brief Record current SHA-256 stamps for APP_CONFIG, KERNEL_CONFIG, and ROOTFS_CONFIG.
+ #
+record_defconfig_stamps() {
+    local stamps="$BUILD_DIR/.stamps"
+    mkdir -p "$stamps"
+
+    local app_f="$BUILD_DIR/build/configs/$APP_CONFIG"
+    if [ -f "$app_f" ] && [ -s "$BUILD_DIR/build/.config.in" ]; then
+        file_sha256 "$app_f" > "$stamps/app_defconfig.sha256"
+    fi
+
+    local k_f=""
+    k_f="$(resolve_kernel_config_file || true)"
+    if [ -n "$k_f" ] && [ -f "$BUILD_DIR/$(sb_path "$KERNEL_DIR")/.config" ]; then
+        file_sha256 "$k_f" > "$stamps/kernel_defconfig.sha256"
+    fi
+
+    local br_f=""
+    br_f="$(resolve_br_config_file || true)"
+    if [ -n "$br_f" ] && [ -f "$BUILD_DIR/buildroot/buildroot/.config" ]; then
+        file_sha256 "$br_f" > "$stamps/buildroot_defconfig.sha256"
+    fi
+}
+# End-func record_defconfig_stamps
+
+##
+ # @brief Compare SHA-256 of APP_CONFIG, KERNEL_CONFIG, and ROOTFS_CONFIG against
+ #        sandbox stamps in $BUILD_DIR/.stamps/ and refresh generated .config files
+ #        whenever their source defconfig changed.
+ #
+ # @note Fixes vendor cmd_kernel.mk / cmd_buildroot.mk refusing to overwrite an
+ #       existing .config when the underlying defconfig was updated in configs/.
+ #
+sync_defconfig_stamp() {
+    load_product
+    local stamps="$BUILD_DIR/.stamps"
+    mkdir -p "$stamps"
+
+    local cfg="$BUILD_DIR/build/.config.in"
+    local app_f="$BUILD_DIR/build/configs/$APP_CONFIG"
+    local app_stamp="$stamps/app_defconfig.sha256"
+    local need_app=0
+
+    if [ "${FORCE_CONFIG:-0}" = "1" ]; then
+        need_app=1
+    elif [ ! -s "$cfg" ] || ! grep -q "^APP_uboot_config=$UBOOT_CONFIG\$" "$cfg"; then
+        need_app=1
+    elif [ -f "$app_f" ]; then
+        local app_sha old_app_sha=""
+        app_sha="$(file_sha256 "$app_f")"
+        [ -f "$app_stamp" ] && old_app_sha="$(cat "$app_stamp")"
+        if [ "$app_sha" != "$old_app_sha" ]; then
+            info "app defconfig changed ($APP_CONFIG): refreshing .config.in + config.h"
+            need_app=1
+        fi
+    fi
+
+    if [ "$need_app" = "1" ]; then
+        info "applying product configuration: $APP_CONFIG"
+        vendor_make_nosync "$APP_CONFIG"
+        record_defconfig_stamps
+        return 0
+    fi
+
+    local refreshed=0
+
+    local k_f="" k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
+    local k_stamp="$stamps/kernel_defconfig.sha256"
+    k_f="$(resolve_kernel_config_file || true)"
+    if [ -n "$k_f" ]; then
+        local k_sha old_k_sha=""
+        k_sha="$(file_sha256 "$k_f")"
+        [ -f "$k_stamp" ] && old_k_sha="$(cat "$k_stamp")"
+        if [ ! -f "$k_dir/.config" ] || [ "$k_sha" != "$old_k_sha" ]; then
+            info "kernel defconfig changed ($(basename "$k_f")): refreshing kernel .config"
+            vendor_make_nosync set_kernel_configs
+            printf '%s\n' "$k_sha" > "$k_stamp"
+            refreshed=1
+        fi
+    fi
+
+    local br_f="" br_dir="$BUILD_DIR/buildroot/buildroot"
+    local br_stamp="$stamps/buildroot_defconfig.sha256"
+    br_f="$(resolve_br_config_file || true)"
+    if [ -n "$br_f" ]; then
+        local br_sha old_br_sha=""
+        br_sha="$(file_sha256 "$br_f")"
+        [ -f "$br_stamp" ] && old_br_sha="$(cat "$br_stamp")"
+        if [ ! -f "$br_dir/.config" ] || [ "$br_sha" != "$old_br_sha" ]; then
+            info "buildroot defconfig changed ($(basename "$br_f")): refreshing buildroot .config"
+            vendor_make_nosync set_buildroot_configs
+            printf '%s\n' "$br_sha" > "$br_stamp"
+            refreshed=1
+        fi
+    fi
+
+    if [ "$refreshed" = "0" ]; then
+        echo "  configuration up to date for product '$PRODUCT'"
+    fi
+}
+# End-func sync_defconfig_stamp
+
+##
+ # @brief Run the vendor defconfig for the product (text mode configuration).
+ #
+do_config() {
+    sync_sources
+    FORCE_CONFIG=1 sync_defconfig_stamp
+    info "configuration written: $BUILD_DIR/build/.config.in + config.h"
+}
+# End-func do_config
+
+##
+ # @brief Apply/refresh the product configuration inside the sandbox if needed.
+ #
+ensure_config() {
+    sync_defconfig_stamp
+}
+# End-func ensure_config
+
+##
+ # @brief Rebuild the kernel driver modules only (the module_driver package).
  #
 do_module_driver() {
     sync_sources
@@ -444,7 +703,7 @@ do_module_driver() {
 ##
  # @brief Pass a vendor make target through inside the sandbox.
  #
- # @param $1 vendor make target (all, uboot, kernel, buildroot, apps, ...)
+ # @param $1 vendor make target (uboot, kernel, buildroot, apps, ...)
  #
 do_vendor_make() {
     local target="$1"
@@ -461,9 +720,7 @@ do_vendor_make() {
  # @note The vendor package order in build/product.mk builds third_party/speexdsp
  #       AFTER libmedia, but libmedia's speex AEC devices include <speex/...>
  #       headers that have to be installed into the buildroot staging sysroot
- #       first. Building that one package early fixes the order without touching
- #       any vendor file. Extend this list if a future configuration introduces
- #       more such dependencies.
+ #       first.
  #
 prebuild_staging_deps() {
     local cfg="$BUILD_DIR/build/.config.in"
@@ -477,41 +734,181 @@ prebuild_staging_deps() {
 # End-func prebuild_staging_deps
 
 ##
+ # @brief Build and install standalone configs/module_test/ CLIs into target rootfs.
+ #
+ # @param $@ optional list of tool subdirectory names (defaults to all discovered subdirs)
+ #
+build_module_test() {
+    load_product
+    local mt_src="$CONFIGS_DIR/module_test"
+    local mt_build="$BUILD_DIR/module_test"
+    local sysroot="$BUILD_DIR/buildroot/buildroot/output/staging"
+    local target_dir="$BUILD_DIR/buildroot/buildroot/output/target"
+    local tc_bin="$TOOLCHAINS_DIR/mips-gcc930-glibc228/bin"
+
+    [ -f "$mt_src/Makefile" ] || return 0
+    [ -d "$sysroot" ] || die "buildroot staging dir missing ($sysroot); run ./build.sh -p $PRODUCT buildroot first"
+    [ -d "$target_dir" ] || die "buildroot target dir missing ($target_dir); run ./build.sh -p $PRODUCT buildroot first"
+    [ -x "$tc_bin/mips-linux-gnu-gcc" ] || die "toolchain mips-gcc930-glibc228 not extracted (run: ./build.sh toolchain setup)"
+
+    info "syncing configs/module_test -> ${mt_build#$REPO_ROOT/}"
+    rm -rf "$mt_build"
+    mkdir -p "$mt_build"
+    rsync -a "$mt_src/" "$mt_build/"
+
+    local cross="$tc_bin/mips-linux-gnu-"
+    local cc="${cross}gcc"
+    local cxx="${cross}g++"
+    local ar="${cross}ar"
+    local strip="${cross}strip"
+    local cflags="-EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa -D_FILE_OFFSET_BITS=64 -O2 -Wall --sysroot=$sysroot -I$sysroot/usr/include"
+    local ldflags="--sysroot=$sysroot -L$sysroot/usr/lib -L$sysroot/lib"
+
+    local -a make_extra=()
+    if [ $# -gt 0 ]; then
+        make_extra+=("SUBDIRS=$*")
+        info "building module_test ($*)"
+    else
+        info "building module_test (auto-discovered subdirs)"
+    fi
+
+    env \
+        SDK_ROOT="$BUILD_DIR" \
+        SYSROOT="$sysroot" \
+        CROSS_COMPILE="$cross" \
+        HOSTCC="gcc" \
+        CC="$cc" \
+        CXX="$cxx" \
+        AR="$ar" \
+        STRIP="$strip" \
+        CFLAGS="$cflags" \
+        CXXFLAGS="$cflags" \
+        LDFLAGS="$ldflags" \
+        DESTDIR="$target_dir" \
+        TARGET_DIR="$target_dir" \
+        make -C "$mt_build" -j"$JOBS" \
+            SDK_ROOT="$BUILD_DIR" \
+            SYSROOT="$sysroot" \
+            CROSS_COMPILE="$cross" \
+            HOSTCC="gcc" \
+            CC="$cc" \
+            CXX="$cxx" \
+            AR="$ar" \
+            STRIP="$strip" \
+            DESTDIR="$target_dir" \
+            TARGET_DIR="$target_dir" \
+            ${make_extra[@]+"${make_extra[@]}"} \
+            install
+
+    # Build xota host-tools (misc_gen) if present to produce factory misc.bin
+    if [ -f "$mt_build/xota/Makefile" ] && grep -q '^host-tools:' "$mt_build/xota/Makefile"; then
+        make -C "$mt_build/xota" HOSTCC="gcc" host-tools
+        if [ -x "$mt_build/xota/misc_gen" ]; then
+            mkdir -p "$BUILD_DIR/build/output"
+            "$mt_build/xota/misc_gen" --dual-slot-ready -o "$BUILD_DIR/build/output/misc.bin"
+            info "generated factory A/B metadata: build/output/misc.bin"
+        fi
+    fi
+}
+# End-func build_module_test
+
+##
+ # @brief Standalone target: sync and compile/install configs/module_test/.
+ #
+do_module_test() {
+    sync_sources
+    build_module_test "$@"
+}
+# End-func do_module_test
+
+##
  # @brief Merge the product filesystem overlay into the buildroot target tree.
  #
- # @note Applied AFTER the vendor rootfs assembly (rootfs_config injection and
- #       the vendor post-build script), so our files win. The rootfs image is
- #       regenerated by the following buildroot pass, which is why do_all calls
- #       this between "vendor make all" and a second "buildroot" run.
+ # @note Applied AFTER the vendor rootfs assembly and module_test installation.
+ #       Uses layer-by-layer prune-before-rsync across FS_OVERLAY:
+ #         1. Pre-scan all layers (0..N-1) to record the latest layer index where
+ #            each '!path' negation appears (plus keep_adbd when
+ #            BR2_PACKAGE_ANDROID_TOOLS_ADBD=y).
+ #         2. For each layer i = 0..N-1: apply layer i's prune.txt entries
+ #            (skipping entries negated at layer >= i or kept via keep_adbd),
+ #            then rsync layer i into target_dir.
+ #       This guarantees earlier layers' files survive unless pruned by a later
+ #       layer's prune.txt, while each layer's own prune.txt cleans vendor or
+ #       prior-layer paths immediately before that layer's files are copied.
  #
 fs_overlay_apply() {
     load_product
     local target_dir="$BUILD_DIR/buildroot/buildroot/output/target"
     [ -d "$target_dir" ] || return 0
-    # Stale paths first, then the overlay: buildroot never uninstalls anything,
-    # so a disabled option or package leaves its files behind in the persistent
-    # output/target (seen with awtk, adb, the vendor factory test and the vendor
-    # SSH layout). Removing them before the copy also means our own files win.
-    # Removal list per layer (fs_overlay/<layer>/prune.txt): paths,
-    # relative to the rootfs, that must NOT be in the image. Needed because
-    # buildroot never uninstalls anything: a package that is disabled in a new
-    # configuration leaves its files behind in the persistent output/target
-    # (observed with awtk, adb and the vendor h264 server).
+
+    local -a overlays=()
+    local ov
     for ov in $FS_OVERLAY; do
-        local pf="$REPO_ROOT/$ov/prune.txt" p
+        overlays+=("$ov")
+    done
+
+    local br_cfg="$BUILD_DIR/buildroot/buildroot/.config"
+    local keep_adbd=0
+    if [ -f "$br_cfg" ] && grep -q '^BR2_PACKAGE_ANDROID_TOOLS_ADBD=y$' "$br_cfg"; then
+        keep_adbd=1
+    fi
+
+    # Pass 1: record the latest layer index where each '!path' negation appears
+    local -A neg_idx=()
+    local i pf raw p
+    for (( i = 0; i < ${#overlays[@]}; i++ )); do
+        ov="${overlays[$i]}"
+        pf="$REPO_ROOT/$ov/prune.txt"
         [ -f "$pf" ] || continue
-        info "fs prune list: $ov/prune.txt"
-        while read -r p; do
-            case "$p" in ''|'#'*) continue ;; esac
-            if [ -e "$target_dir/$p" ]; then
-                rm -rf "$target_dir/$p"
-                echo "  pruned $p"
+        while IFS= read -r raw || [ -n "$raw" ]; do
+            raw="${raw%%#*}"
+            raw="${raw#"${raw%%[![:space:]]*}"}"
+            raw="${raw%"${raw##*[![:space:]]}"}"
+            [ -n "$raw" ] || continue
+            if [ "${raw#!}" != "$raw" ]; then
+                p="${raw#!}"
+                p="${p#"${p%%[![:space:]]*}"}"
+                while [ "${p#/}" != "$p" ]; do p="${p#/}"; done
+                while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+                [ -n "$p" ] && [ "$p" != "." ] || continue
+                neg_idx["$p"]="$i"
             fi
         done < "$pf"
     done
-    local ov n
-    for ov in $FS_OVERLAY; do
-        local d="$REPO_ROOT/$ov"
+
+    # Pass 2: layer-by-layer prune-before-rsync
+    local d n
+    for (( i = 0; i < ${#overlays[@]}; i++ )); do
+        ov="${overlays[$i]}"
+        pf="$REPO_ROOT/$ov/prune.txt"
+        if [ -f "$pf" ]; then
+            info "fs prune list: $ov/prune.txt"
+            while IFS= read -r raw || [ -n "$raw" ]; do
+                raw="${raw%%#*}"
+                raw="${raw#"${raw%%[![:space:]]*}"}"
+                raw="${raw%"${raw##*[![:space:]]}"}"
+                [ -n "$raw" ] || continue
+                [ "${raw#!}" = "$raw" ] || continue
+                p="${raw}"
+                while [ "${p#/}" != "$p" ]; do p="${p#/}"; done
+                while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+                [ -n "$p" ] && [ "$p" != "." ] || continue
+                if [ "$keep_adbd" = "1" ] && [ "$p" = "usr/bin/adbd" ]; then
+                    echo "  kept $p (BR2_PACKAGE_ANDROID_TOOLS_ADBD=y)"
+                    continue
+                fi
+                if [ -n "${neg_idx[$p]+x}" ] && [ "${neg_idx[$p]}" -ge "$i" ]; then
+                    echo "  kept $p (negated by overlay prune.txt)"
+                    continue
+                fi
+                if [ -e "$target_dir/$p" ] || [ -L "$target_dir/$p" ]; then
+                    rm -rf "$target_dir/$p"
+                    echo "  pruned $p"
+                fi
+            done < "$pf"
+        fi
+
+        d="$REPO_ROOT/$ov"
         if [ -d "$d" ]; then
             n="$(find "$d" -type f ! -name prune.txt ! -name extra-libs.txt | wc -l)"
             info "fs overlay: $ov ($n files)"
@@ -520,55 +917,44 @@ fs_overlay_apply() {
             echo "  [warn] overlay dir missing: $d"
         fi
     done
-
 }
 # End-func fs_overlay_apply
 
 ##
  # @brief Copy runtime libraries that buildroot does not install.
  #
- # @note buildroot's external-toolchain file list asks for "libssp.so.*", but
- #       this toolchain ships a shared libssp only for some ABI variants, so
- #       nothing is copied and openssh binaries fail at start with
- #       "libssp.so.0: cannot open shared object file". The list of libraries to
- #       copy lives in fs_overlay/common/extra-libs.txt (shell globs).
- #
 copy_extra_libs() {
+    load_product
     local sysroot="$BUILD_DIR/buildroot/buildroot/output/host/mipsel-buildroot-linux-gnu/sysroot"
+    [ -d "$sysroot" ] || sysroot="$BUILD_DIR/buildroot/buildroot/output/staging"
     local dst="$BUILD_DIR/buildroot/buildroot/output/target"
-    local list="$REPO_ROOT/fs_overlay/common/extra-libs.txt"
-    local pat src f n=0
+    local ov list pat src f n=0
 
-    [ -f "$list" ] || return 0
     [ -d "$sysroot" ] || { echo "  [warn] toolchain sysroot missing, skip extra libs"; return 0; }
     [ -d "$dst" ] || return 0
 
-    while read -r pat; do
-        case "$pat" in ''|'#'*) continue ;; esac
-        for src in "$sysroot/lib" "$sysroot/usr/lib"; do
-            [ -d "$src" ] || continue
-            for f in "$src"/$pat; do
-                [ -e "$f" ] || continue
-                if cp -a "$f" "$dst/lib/" 2>/dev/null; then
-                    n=$((n + 1))
-                fi
+    for ov in $FS_OVERLAY; do
+        list="$REPO_ROOT/$ov/extra-libs.txt"
+        [ -f "$list" ] || continue
+        while IFS= read -r pat || [ -n "$pat" ]; do
+            case "$pat" in ''|'#'*) continue ;; esac
+            for src in "$sysroot/lib" "$sysroot/usr/lib"; do
+                [ -d "$src" ] || continue
+                for f in "$src"/$pat; do
+                    [ -e "$f" ] || continue
+                    if cp -a "$f" "$dst/lib/" 2>/dev/null; then
+                        n=$((n + 1))
+                    fi
+                done
             done
-        done
-    done < "$list"
+        done < "$list"
+    done
     [ "$n" -gt 0 ] && info "extra runtime libraries installed: $n file(s)" || echo "  [info] no extra runtime libraries needed"
 }
 # End-func copy_extra_libs
 
 ##
  # @brief Hash the product's factory root password for /etc/shadow.
- #
- # @note The plaintext lives in products/<product>.conf (single source of truth)
- #       and never reaches the image: what is installed is a crypt(3) SHA-512
- #       hash ($6$) with the fixed salt from the same file, so the image is
- #       reproducible. openssl and python3 produce byte-identical hashes; they
- #       are tried in that order so the build works on a plain Ubuntu host.
- #
- # @return the hash on stdout; empty when the product sets no ROOT_PASSWORD
  #
 root_password_hash() {
     load_product
@@ -594,29 +980,36 @@ root_password_hash() {
 # End-func root_password_hash
 
 ##
- # @brief Pack all root filesystem images from the current target tree.
+ # @brief Resolve optional boot logo source file for the current product.
  #
- # @note Runs under fakeroot, exactly like buildroot does it, because ownership
- #       matters: the sshd/dbus accounts come from buildroot's users table and
- #       daemons check ownership (openssh aborts when its privilege separation
- #       directory is not root-owned). Packing without fakeroot produced images
- #       where every file belonged to the build user and the sshd account was
- #       missing entirely, which is why sshd never started on the board.
- #
- # @note The packing has to happen here rather than through buildroot's own
- #       image targets: the vendor post-build script runs inside buildroot's
- #       target-finalize and would remove the files we merge from fs_overlay/.
- #
- # @note The factory root password (products/<product>.conf) is installed by the
- #       packing script as well: it must happen after buildroot's users table is
- #       applied and it needs the fakeroot context to set /etc/shadow root:root
- #       0600.
+resolve_logo_src() {
+    if [ -n "${LOGO_SRC:-}" ]; then
+        case "$LOGO_SRC" in
+            /*) [ -f "$LOGO_SRC" ] && { printf '%s' "$LOGO_SRC"; return 0; } ;;
+            *)  [ -f "$REPO_ROOT/$LOGO_SRC" ] && { printf '%s' "$REPO_ROOT/$LOGO_SRC"; return 0; } ;;
+        esac
+    fi
+    local cand
+    for cand in "$REPO_ROOT/fs_overlay/$PRODUCT/logo.jpg" "$REPO_ROOT/fs_overlay/common/logo.jpg"; do
+        if [ -f "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+# End-func resolve_logo_src
+
+##
+ # @brief Pack all root/partition filesystem images from the current target tree.
  #
 pack_images() {
+    load_product
     local br="$BUILD_DIR/buildroot/buildroot"
     local script="$SCRIPTS_DIR/pack_images.sh"
     local fake="$br/output/host/bin/fakeroot"
     local pw_hash=""
+    local logo_src=""
 
     [ -x "$script" ] || die "packing script missing: $script"
     [ -x "$fake" ] || fake="$(command -v fakeroot || true)"
@@ -625,58 +1018,59 @@ pack_images() {
     pw_hash="$(root_password_hash)"
     [ -n "$pw_hash" ] && info "factory root password: from products/$PRODUCT.conf (SHA-512, salt=$ROOT_PASSWORD_SALT)"
 
-    info "packing root filesystem images under fakeroot"
-    env BR_DIR="$br" JOBS="$JOBS" ROOT_PASSWORD_HASH="$pw_hash" "$fake" -- /bin/sh "$script"
+    logo_src="$(resolve_logo_src || true)"
 
-    local f
-    for f in rootfs.squashfs rootfs.ubifs rootfs.ubi; do
-        [ -f "$br/output/images/$f" ] && cp -f "$br/output/images/$f" "$BUILD_DIR/build/output/"
+    info "packing root filesystem images under fakeroot (media=$MEDIA)"
+    env \
+        BR_DIR="$br" \
+        JOBS="$JOBS" \
+        MEDIA="$MEDIA" \
+        PRODUCT="$PRODUCT" \
+        REPO_ROOT="$REPO_ROOT" \
+        FS_OVERLAY="$FS_OVERLAY" \
+        ROOT_PASSWORD_HASH="$pw_hash" \
+        ROOTFS_SIZE="$ROOTFS_SIZE" \
+        APP_SIZE="$APP_SIZE" \
+        RESOURCE_SIZE="$RESOURCE_SIZE" \
+        MANUFACTURER_SIZE="$MANUFACTURER_SIZE" \
+        LOGO_SRC="$logo_src" \
+        LOGO_SIZE="$LOGO_SIZE" \
+        "$fake" -- /bin/sh "$script"
+
+    mkdir -p "$BUILD_DIR/build/output"
+    if [ "$MEDIA" = "emmc" ]; then
+        local stale
+        for stale in rootfs.squashfs rootfs.ubifs rootfs.ubi rootfs.ext2; do
+            [ -f "$br/output/images/$stale" ] || rm -f "$BUILD_DIR/build/output/$stale"
+        done
+    fi
+
+    local f copied=""
+    for f in rootfs.squashfs rootfs.ubifs rootfs.ubi userdata.ubifs \
+             rootfs.ext4 app.ext4 resource.ext4 manufacturer.ext4 refactory.ext4 \
+             userdata.vfat userdata.ext4 rootfs.simg app.simg resource.simg \
+             logo.img logo.jpg; do
+        if [ -f "$br/output/images/$f" ]; then
+            cp -f "$br/output/images/$f" "$BUILD_DIR/build/output/"
+            copied="$copied $f($(du -h "$BUILD_DIR/build/output/$f" | cut -f1))"
+        fi
     done
-    info "images refreshed: $(du -h "$BUILD_DIR/build/output"/rootfs.* 2>/dev/null | awk '{printf "%s ", $1}')"
+    info "images refreshed:${copied:- (none)}"
 }
 # End-func pack_images
 
 ##
- # @brief Apply the product configuration inside the sandbox if needed.
- #
- # @note The vendor framework needs .config.in / config.h before any other
- #       target can run. Two traps this guard avoids:
- #         1) after "clean" they do not exist, and the vendor's per-module
- #            targets fail with a confusing "No rule to make target";
- #         2) a failed run leaves a .config.in whose product keys are EMPTY
- #            (the vendor's own check_config.sh generates that stub), so
- #            testing for the file alone is not enough - we check that the
- #            u-boot key actually matches this product.
- #       "all" always re-applies the configuration (phase 0).
- #
-ensure_config() {
-    load_product
-    local cfg="$BUILD_DIR/build/.config.in"
-    local ok=0
-    if [ -s "$cfg" ] && grep -q "^APP_uboot_config=$UBOOT_CONFIG\$" "$cfg"; then
-        ok=1
-    fi
-    if [ "$ok" = "0" ] || [ "${FORCE_CONFIG:-0}" = "1" ]; then
-        info "applying product configuration: $APP_CONFIG"
-        vendor_make_nosync "$APP_CONFIG"
-    else
-        echo "  configuration up to date for product '$PRODUCT'"
-    fi
-}
-# End-func ensure_config
-
-##
- # @brief Rebuild the board root filesystem only (overlay + images).
- #
- # @note Useful while iterating on fs_overlay/ content: it re-merges the overlay,
- #       applies the removal list and extra libraries and repacks every image,
- #       without touching u-boot, the kernel or the applications.
+ # @brief Rebuild the board root filesystem only (module_test + overlay + images).
  #
 do_fs() {
     sync_sources
     load_product
     local target_dir="$BUILD_DIR/buildroot/buildroot/output/target"
-    [ -d "$target_dir" ] || die "buildroot target dir not found ($target_dir); run ./build.sh all first"
+    local sysroot="$BUILD_DIR/buildroot/buildroot/output/staging"
+    [ -d "$target_dir" ] || die "buildroot target dir not found ($target_dir); run ./build.sh -p $PRODUCT all first"
+    if [ "$MODULE_TEST" = "y" ] && [ -f "$CONFIGS_DIR/module_test/Makefile" ] && [ -d "$sysroot" ]; then
+        build_module_test
+    fi
     fs_overlay_apply
     copy_extra_libs
     pack_images
@@ -684,68 +1078,113 @@ do_fs() {
 # End-func do_fs
 
 ##
- # @brief Full build: configure, build, overlay, pack.
- #
- # @note Phase 0 applies the product defconfig (idempotent), phase 1 builds
- #       u-boot and buildroot (the latter creates the host toolchain and the
- #       staging sysroot), phase 2 pre-builds packages whose headers later
- #       packages need, phase 3 runs the vendor "all" (kernel + apps + rootfs +
- #       images), phase 4 runs the final buildroot pass, merges the product
- #       filesystem overlay and packs the images under fakeroot.
+ # @brief Full build: configure, u-boot, buildroot, kernel, apps, module_test, overlay, pack.
  #
 do_all() {
     sync_sources
+    load_product
     info "phase 0/4: product configuration"
     FORCE_CONFIG=1 ensure_config
-    info "phase 1/4: u-boot"
+    info "phase 1/4: u-boot & buildroot (host toolchain + staging sysroot)"
     vendor_make_nosync uboot
-    info "phase 1/4: buildroot (host toolchain + staging sysroot)"
     vendor_make_nosync buildroot
-    info "phase 2/4: staging dependencies"
+    info "phase 2/4: staging dependencies & kernel"
     prebuild_staging_deps
-    info "phase 3/4: vendor make all (kernel + apps + rootfs + images)"
-    vendor_make_nosync all
-    info "phase 4/4: final buildroot pass, product overlay, image packing"
+    vendor_make_nosync kernel
+    info "phase 3/4: vendor apps & final buildroot pass"
+    vendor_make_nosync apps
     vendor_make_nosync buildroot
+    if [ "$MEDIA" = "nand" ] && grep -q '^APP_system_overlay_bootfs=y' "$BUILD_DIR/build/.config.in" 2>/dev/null; then
+        vendor_make_nosync overlay_bootfs
+    fi
+    info "phase 4/4: module_test, product overlay, image packing"
+    if [ "$MODULE_TEST" = "y" ] && [ -f "$CONFIGS_DIR/module_test/Makefile" ]; then
+        build_module_test
+    fi
     fs_overlay_apply
     copy_extra_libs
     pack_images
+    if [ "$OTA" = "y" ] && grep -q '^APP_ota_updater=y' "$BUILD_DIR/build/.config.in" 2>/dev/null; then
+        vendor_make_nosync ota_img
+    fi
 }
 # End-func do_all
 
 ##
- # @brief Collect flashable artifacts into build/release/<product>/.
+ # @brief Collect flashable artifacts into build/release/<output_name>/.
  #
 do_release() {
-    sync_sources
     load_product
     local out="$BUILD_DIR/build/output"
-    local rel="$BUILD_DIR/release/$OUTPUT_NAME"
-    [ -d "$out" ] || die "vendor output dir not found ($out); build first (./build.sh all)"
+    local rel="$REL_DIR"
+    [ -d "$out" ] || die "vendor output dir not found ($out); build first (./build.sh -p $PRODUCT all)"
+    rm -rf "$rel"
     mkdir -p "$rel"
 
-    # file name == partition name (Hi3556 house style)
-    local f
-    for f in u-boot-spl-pad.bin u-boot-with-spl.bin xImage xImage_split rootfs.squashfs \
-             rootfs.ubifs rootfs.ubi userdata.ubifs overlay_bootfs.squashfs image.bin; do
-        [ -f "$out/$f" ] && cp -f "$out/$f" "$rel/"
-    done
+    local f layout_note
+    if [ "$MEDIA" = "emmc" ]; then
+        for f in u-boot-with-spl-mbr-gpt.bin u-boot-with-spl.bin \
+                 xImage xImage_split uImage \
+                 logo.img logo.jpg env.bin misc.bin \
+                 rootfs.ext4 app.ext4 resource.ext4 manufacturer.ext4 refactory.ext4 \
+                 userdata.vfat userdata.ext4 \
+                 rootfs.simg app.simg resource.simg; do
+            [ -f "$out/$f" ] && cp -f "$out/$f" "$rel/"
+        done
+        # Collect u-boot-with-spl.bin from uboot build dir if CP_UBOOT_IMAGE only copied mbr-gpt
+        if [ ! -f "$rel/u-boot-with-spl.bin" ] && [ -f "$BUILD_DIR/bootloader/uboot-x2000/u-boot-with-spl.bin" ]; then
+            cp -f "$BUILD_DIR/bootloader/uboot-x2000/u-boot-with-spl.bin" "$rel/"
+        fi
+        # Collect logo.jpg fallback from fs_overlay if neither logo.img nor logo.jpg was in output/
+        if [ ! -f "$rel/logo.img" ] && [ ! -f "$rel/logo.jpg" ]; then
+            local logo_src=""
+            logo_src="$(resolve_logo_src || true)"
+            [ -n "$logo_src" ] && cp -f "$logo_src" "$rel/logo.jpg"
+        fi
+        # Collect partitions.tab if present in product u-boot overlay or sandbox
+        local ptab=""
+        if [ -d "$CONFIGS_DIR/uboot/$PRODUCT" ]; then
+            ptab="$(find "$CONFIGS_DIR/uboot/$PRODUCT" -name 'partitions.tab' -type f | head -1 || true)"
+        fi
+        if [ -z "$ptab" ] && [ -f "$BUILD_DIR/bootloader/uboot-x2000/board/ingenic/x2000_base/mb_tsin01/partitions.tab" ]; then
+            ptab="$BUILD_DIR/bootloader/uboot-x2000/board/ingenic/x2000_base/mb_tsin01/partitions.tab"
+        fi
+        if [ -n "$ptab" ] && [ -f "$ptab" ]; then
+            cp -f "$ptab" "$rel/partitions.tab"
+        fi
+        layout_note="eMMC GPT (see partitions.tab)"
+    else
+        # NAND (darwin_v211 house layout)
+        for f in u-boot-spl-pad.bin u-boot-with-spl.bin xImage xImage_split rootfs.squashfs \
+                 rootfs.ubifs rootfs.ubi userdata.ubifs overlay_bootfs.squashfs image.bin; do
+            [ -f "$out/$f" ] && cp -f "$out/$f" "$rel/"
+        done
+        layout_note="see device/NAND_LAYOUT.md"
+    fi
+
     if [ -d "$out/ota" ] && [ "$OTA" = "y" ]; then
         info "copying OTA package"
         rsync -a --delete "$out/ota/" "$rel/ota/"
     fi
 
-    ( cd "$rel" && md5sum -- $(ls -1 | grep -v -E '^(md5sum.txt|notes.txt|NAND_LAYOUT.md)$') > md5sum.txt )
+    local rel_files
+    rel_files="$(cd "$rel" && find . -maxdepth 1 -type f ! -name 'md5sum.txt' ! -name 'notes.txt' ! -name 'NAND_LAYOUT.md' -printf '%f\n' | sort)"
+    if [ -n "$rel_files" ]; then
+        ( cd "$rel" && printf '%s\n' "$rel_files" | xargs md5sum -- > md5sum.txt )
+    else
+        : > "$rel/md5sum.txt"
+    fi
 
     {
-        echo "product     : $PRODUCT_NAME ($PRODUCT)"
-        echo "chip/media  : $CHIP / $MEDIA"
+        echo "product      : $PRODUCT_NAME ($PRODUCT)"
+        echo "chip/media   : $CHIP / $MEDIA"
         echo "app defconfig: $APP_CONFIG"
-        echo "kernel      : $KERNEL_DIR ($KERNEL_CONFIG)"
-        echo "uboot       : $UBOOT_CONFIG"
-        echo "build time  : $(date -Iseconds)"
-        echo "git         : $(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo '-')"
-        echo "layout      : see device/NAND_LAYOUT.md"
+        echo "kernel       : $KERNEL_DIR ($KERNEL_CONFIG)"
+        echo "uboot        : $UBOOT_CONFIG"
+        echo "buildroot    : $ROOTFS_CONFIG"
+        echo "build time   : $(date -Iseconds)"
+        echo "git          : $(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo '-')"
+        echo "layout       : $layout_note"
     } > "$rel/notes.txt"
 
     info "release ready: $rel"
@@ -754,7 +1193,7 @@ do_release() {
 # End-func do_release
 
 ##
- # @brief Self-test: product conf, vendor tree, toolchains, sandbox, git cleanliness.
+ # @brief Self-test: product conf, vendor tree, wireless dir, toolchains, host tools, git cleanliness.
  #
 do_check() {
     local rc=0
@@ -762,6 +1201,7 @@ do_check() {
     if [ -f "$PRODUCTS_DIR/$PRODUCT.conf" ]; then
         load_product
         echo "  [ OK ] $PRODUCT / chip=$CHIP media=$MEDIA"
+        echo "         sandbox=$BUILD_DIR  release=$REL_DIR"
         echo "         apps=$APP_CONFIG"
         echo "         kernel=$KERNEL_CONFIG uboot=$UBOOT_CONFIG buildroot=$ROOTFS_CONFIG"
     else
@@ -782,7 +1222,7 @@ do_check() {
                 if [ "$(awk -F: '$1=="root"{print $2}' "$shadow")" = "$pw_hash" ]; then
                     echo "  [ OK ] sandbox rootfs matches (shadow mode $(stat -c %a "$shadow"))"
                 else
-                    echo "  [warn] sandbox shadow differs from the config: run ./build.sh fs"
+                    echo "         [info] sandbox target/etc/shadow untouched (hash is injected during pack_images staging)"
                 fi
             else
                 echo "         [info] no sandbox target tree yet, nothing to compare"
@@ -794,17 +1234,55 @@ do_check() {
 
     echo "--- vendor tree ---"
     local v="$VENDOR_DIR"
+    local d
     for d in build bootloader/uboot-x2000 kernel/kernel buildroot/buildroot buildroot/buildroot_patch \
              module_driver wireless/bcm third_party doc/.Markdown; do
         if [ -d "$v/$d" ]; then echo "  [ OK ] vendor/$d"; else echo "  [MISS] vendor/$d"; rc=1; fi
     done
+    if [ -n "${WIRELESS_DIR:-}" ]; then
+        if [ -d "$REPO_ROOT/$WIRELESS_DIR" ]; then
+            echo "  [ OK ] $WIRELESS_DIR (product wireless)"
+        else
+            echo "  [MISS] $WIRELESS_DIR (product wireless)"; rc=1
+        fi
+    fi
+
+    echo "--- overlays & offline dl ---"
+    local ov
+    for ov in ${FS_OVERLAY:-}; do
+        if [ -d "$REPO_ROOT/$ov" ]; then
+            echo "  [ OK ] $ov"
+        else
+            echo "  [warn] missing fs overlay dir: $ov"
+        fi
+    done
+    if [ -f "$CONFIGS_DIR/module_test/Makefile" ]; then
+        echo "  [ OK ] configs/module_test/Makefile (MODULE_TEST=${MODULE_TEST:-n})"
+    else
+        echo "  [info] configs/module_test/Makefile not present"
+    fi
+    if [ -d "$REPO_ROOT/dl_cache" ]; then
+        echo "  [ OK ] dl_cache/ ($(find "$REPO_ROOT/dl_cache" -type f | wc -l) cached archive(s))"
+    else
+        echo "  [info] dl_cache/ not present (using vendor/buildroot/buildroot/dl/)"
+    fi
 
     echo "--- toolchains ---"
-    for t in $TOOLCHAINS; do toolchain_check_one "$t" || rc=1; done
+    local t
+    for t in ${TOOLCHAINS:-}; do toolchain_check_one "$t" || rc=1; done
 
     echo "--- host ---"
     command -v python2 >/dev/null && echo "  [ OK ] python2 $(python2 -V 2>&1 | cut -d' ' -f2)" || echo "  [warn] python2 missing (vendor build may need it)"
+    command -v python3 >/dev/null && echo "  [ OK ] python3 $(python3 -V 2>&1 | cut -d' ' -f2)" || echo "  [warn] python3 missing"
     command -v rsync   >/dev/null && echo "  [ OK ] rsync"  || { echo "  [FAIL] rsync"; rc=1; }
+    command -v fakeroot >/dev/null && echo "  [ OK ] fakeroot" || echo "  [info] host fakeroot missing (will use buildroot host/bin/fakeroot)"
+    if [ "${MEDIA:-nand}" = "emmc" ]; then
+        if [ -x /sbin/mkfs.ext4 ] || command -v mkfs.ext4 >/dev/null 2>&1; then
+            echo "  [ OK ] host mkfs.ext4 available"
+        else
+            echo "  [info] host mkfs.ext4 missing (will use buildroot host/sbin/mkfs.ext4)"
+        fi
+    fi
     command -v git-lfs >/dev/null && echo "  [ OK ] git-lfs" || echo "  [warn] git-lfs missing (LFS files will stay as pointers)"
 
     echo "--- repository ---"
@@ -824,18 +1302,42 @@ do_check() {
 ##
  # @brief Delete the build sandbox.
  #
- # @param $1 "all" also removes vendor-side leftovers (none expected: we never build in-tree)
+ # @param $1 "all" removes the entire build/ directory (all products + release/);
+ #           otherwise removes only build/<product>/ and build/release/<output_name>/.
  #
 do_clean() {
     local what="${1:-}"
+    if [ "$what" = "all" ]; then
+        if [ -d "$BUILD_ROOT" ]; then
+            rm -rf "$BUILD_ROOT"
+            info "all build sandboxes deleted: $BUILD_ROOT"
+        else
+            info "no build directory to delete ($BUILD_ROOT)"
+        fi
+        info "vendor tree untouched by design (builds happen only in the sandbox)"
+        return 0
+    fi
+
+    if [ -f "$PRODUCTS_DIR/$PRODUCT.conf" ]; then
+        load_product
+    else
+        BUILD_DIR="$BUILD_ROOT/$PRODUCT"
+        REL_DIR="$BUILD_ROOT/release/$PRODUCT"
+    fi
+
+    local deleted=0
     if [ -d "$BUILD_DIR" ]; then
         rm -rf "$BUILD_DIR"
         info "build sandbox deleted: $BUILD_DIR"
-    else
-        info "no build sandbox to delete"
+        deleted=1
     fi
-    if [ "$what" = "all" ]; then
-        info "vendor tree untouched by design (builds happen only in the sandbox)"
+    if [ -d "$REL_DIR" ]; then
+        rm -rf "$REL_DIR"
+        info "release dir deleted: $REL_DIR"
+        deleted=1
+    fi
+    if [ "$deleted" = "0" ]; then
+        info "nothing to delete for product '$PRODUCT'"
     fi
 }
 # End-func do_clean
@@ -844,32 +1346,76 @@ do_clean() {
 # main
 # ---------------------------------------------------------------------------
 TARGET=""
+TARGET_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -p) PRODUCT="$2"; shift 2 ;;
-        -j) JOBS="$2";    shift 2 ;;
-        -h|--help) usage; exit 0 ;;
-        -*) die "unknown option: $1" ;;
-        *)  if [ -z "$TARGET" ]; then TARGET="$1"; shift; else TARGET_ARGS="${TARGET_ARGS:-} $1"; shift; fi ;;
+        -p)
+            [ $# -ge 2 ] || die "-p requires a product name"
+            PRODUCT="$2"
+            shift 2
+            ;;
+        -j)
+            [ $# -ge 2 ] || die "-j requires a job count"
+            JOBS="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            if [ -z "$TARGET" ]; then
+                TARGET="$1"
+            else
+                TARGET_ARGS+=("$1")
+            fi
+            shift
+            ;;
     esac
 done
 
 [ -n "$TARGET" ] || { usage; exit 1; }
 
+BUILD_DIR="$BUILD_ROOT/$PRODUCT"
+REL_DIR="$BUILD_ROOT/release/$PRODUCT"
+
+##
+ # @brief Serialize mutating build.sh invocations per product via flock so
+ #        concurrent uboot/kernel/buildroot/module_test runs never clobber
+ #        sync_sources() or .config.in simultaneously.
+ #
+acquire_product_lock() {
+    [ "${X2000_LOCK_HELD:-}" = "$PRODUCT" ] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$BUILD_ROOT"
+    local lockfile="$BUILD_ROOT/.lock.$PRODUCT"
+    exec 9>"$lockfile"
+    if ! flock -n 9; then
+        info "waiting for active '$PRODUCT' build lock ($lockfile) ..."
+        flock 9
+    fi
+    export X2000_LOCK_HELD="$PRODUCT"
+}
+# End-func acquire_product_lock
+
 case "$TARGET" in
-    env)        do_env ;;
-    toolchain)  do_toolchain ${TARGET_ARGS:-list} ;;
-    sync)       sync_sources ;;
-    config)     do_config ;;
-    all)        do_all ;;
-    uboot)      do_vendor_make uboot ;;
-    kernel)     do_vendor_make kernel ;;
-    buildroot)  do_vendor_make buildroot ;;
-    apps)       do_vendor_make apps ;;
-    module_driver) do_module_driver ;;
-    fs)         do_fs ;;
-    release)    do_release ;;
-    check)      do_check ;;
-    clean)      do_clean ${TARGET_ARGS:-} ;;
-    *)          die "unknown target: $TARGET (see ./build.sh -h)" ;;
+    env)           do_env ;;
+    toolchain)     do_toolchain "${TARGET_ARGS[0]:-list}" ;;
+    sync)          acquire_product_lock; sync_sources ;;
+    config)        acquire_product_lock; do_config ;;
+    all)           acquire_product_lock; do_all ;;
+    uboot)         acquire_product_lock; do_vendor_make uboot ;;
+    kernel)        acquire_product_lock; do_vendor_make kernel ;;
+    buildroot)     acquire_product_lock; do_vendor_make buildroot ;;
+    apps)          acquire_product_lock; do_vendor_make apps ;;
+    module_driver) acquire_product_lock; do_module_driver ;;
+    module_test)   acquire_product_lock; do_module_test ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ;;
+    fs)            acquire_product_lock; do_fs ;;
+    release)       acquire_product_lock; do_release ;;
+    check)         do_check ;;
+    clean)         acquire_product_lock; do_clean "${TARGET_ARGS[0]:-}" ;;
+    *)             die "unknown target: $TARGET (see ./build.sh -h)" ;;
 esac

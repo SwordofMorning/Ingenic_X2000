@@ -1,0 +1,286 @@
+#!/bin/sh
+##
+ # @file S80SSH
+ # @brief OpenSSH 8.1p1 daemon manager with persistent host keys in /manufacturer/ssh.
+ #
+ # @note Validates every host key (rsa, ecdsa, ed25519) for non-zero size (-s) and
+ #       parseability via ssh-keygen -l; automatically deletes and regenerates
+ #       missing, zero-byte, or corrupt keys with chmod 600 and sync.
+ #       Works seamlessly on rw,noatime rootfs and survives A/B rootfs OTA swaps
+ #       because host keys reside on /manufacturer/ssh (mmcblk0p13).
+ #
+ # Usage: S80SSH {start|stop|restart|status|keys|debug|authorized}
+ #
+
+SSH_CFG_DIR="${SSH_CFG_DIR:-/etc/ssh}"
+SSH_CFG="${SSH_CFG:-${SSH_CFG_DIR}/sshd_config}"
+KEY_DIR="${KEY_DIR:-/manufacturer/ssh}"
+SSHD="${SSHD:-/usr/sbin/sshd}"
+SSH_KEYGEN="${SSH_KEYGEN:-/usr/bin/ssh-keygen}"
+PRIVSEP_DIR="${PRIVSEP_DIR:-/var/empty}"
+RUN_DIR="${RUN_DIR:-/run/sshd}"
+SHADOW_FILE="${SHADOW_FILE:-/etc/shadow}"
+SEED_FILE="${SEED_FILE:-/manufacturer/random-seed}"
+AUTH_KEYS_DST="${AUTH_KEYS_DST:-/root/.ssh/authorized_keys}"
+SSH_PORT="${SSH_PORT:-22}"
+KEY_TYPES="rsa ecdsa ed25519"
+
+log() { echo "[S80SSH] $*"; }
+
+Func_running()
+{
+    pidof "$1" >/dev/null 2>&1
+}
+
+Func_perms()
+{
+    ls -ld "$1" 2>/dev/null | awk '{print $1}'
+}
+
+Func_group_writable()
+{
+    case "$(Func_perms "$1")" in
+        ?????w*|????????w) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+Func_owner()
+{
+    ls -ld "$1" 2>/dev/null | awk '{print $3":"$4}'
+}
+
+Func_key_usable()
+{
+    [ -s "$1" ] && "$SSH_KEYGEN" -l -f "$1" >/dev/null 2>&1
+}
+
+Func_seed_urandom_if_available()
+{
+    if [ -r /dev/hwrng ] && [ -w /dev/urandom ]; then
+        dd if=/dev/hwrng of=/dev/urandom bs=64 count=1 2>/dev/null || true
+    fi
+    if [ -s "$SEED_FILE" ] && [ -w /dev/urandom ]; then
+        dd if="$SEED_FILE" of=/dev/urandom bs=512 count=1 2>/dev/null || true
+    fi
+}
+
+Func_keys_ensure()
+{
+    local ktype keyfile generated=0
+
+    if ! grep -q " /manufacturer " /proc/mounts 2>/dev/null; then
+        log "WARN: /manufacturer is not mounted; storing keys under $KEY_DIR on rootfs"
+    fi
+
+    mkdir -p "$KEY_DIR"
+    chown 0:0 "$KEY_DIR" 2>/dev/null || true
+    chmod 755 "$KEY_DIR" 2>/dev/null || true
+
+    for ktype in $KEY_TYPES; do
+        keyfile="${KEY_DIR}/ssh_host_${ktype}_key"
+
+        if [ -e "$keyfile" ] && ! Func_key_usable "$keyfile"; then
+            log "removing zero-byte or corrupt host key $(basename "$keyfile")"
+            rm -f "$keyfile" "${keyfile}.pub"
+        fi
+
+        if [ ! -s "$keyfile" ]; then
+            Func_seed_urandom_if_available
+            log "generating ${ktype} host key in $KEY_DIR"
+            rm -f "$keyfile" "${keyfile}.pub"
+            if ! "$SSH_KEYGEN" -q -t "$ktype" -f "$keyfile" -N ""; then
+                log "ERROR: ssh-keygen failed for ${ktype} ($keyfile)"
+                rm -f "$keyfile" "${keyfile}.pub"
+                return 1
+            fi
+            generated=1
+        fi
+
+        if ! Func_key_usable "$keyfile"; then
+            log "ERROR: host key $keyfile failed validation ($(wc -c < "$keyfile" 2>/dev/null) bytes)"
+            rm -f "$keyfile" "${keyfile}.pub"
+            return 1
+        fi
+
+        chown 0:0 "$keyfile" 2>/dev/null || true
+        chmod 600 "$keyfile"
+        if [ -f "${keyfile}.pub" ]; then
+            chown 0:0 "${keyfile}.pub" 2>/dev/null || true
+            chmod 644 "${keyfile}.pub"
+        fi
+    done
+
+    if [ "$generated" -eq 1 ]; then
+        sync
+        log "persistent host keys ready in $KEY_DIR"
+    fi
+    return 0
+}
+
+Func_config_check()
+{
+    if [ -f "$SSH_CFG" ]; then
+        if Func_group_writable "$SSH_CFG"; then
+            log "fixing permissions of $SSH_CFG ($(Func_perms "$SSH_CFG") -> 644)"
+            chmod 644 "$SSH_CFG"
+        fi
+        chown 0:0 "$SSH_CFG" 2>/dev/null || true
+    else
+        log "WARN: $SSH_CFG is missing, sshd will fall back to defaults"
+    fi
+
+    if [ ! -d "$PRIVSEP_DIR" ]; then
+        mkdir -p "$PRIVSEP_DIR"
+        log "created privilege separation directory $PRIVSEP_DIR"
+    fi
+    chown 0:0 "$PRIVSEP_DIR" 2>/dev/null || true
+    chmod 755 "$PRIVSEP_DIR"
+
+    mkdir -p "$RUN_DIR" /var/run
+}
+
+Func_authorized_install()
+{
+    local src=""
+    for cand in "${AUTH_KEYS_SRC:-}" /manufacturer/ssh/authorized_keys /userdata/ssh/authorized_keys; do
+        [ -n "$cand" ] && [ -s "$cand" ] && { src="$cand"; break; }
+    done
+    [ -n "$src" ] || return 0
+
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    cp -f "$src" "$AUTH_KEYS_DST"
+    chown 0:0 /root/.ssh "$AUTH_KEYS_DST" 2>/dev/null || true
+    chmod 600 "$AUTH_KEYS_DST"
+    log "authorized_keys installed from $src"
+    return 0
+}
+
+Func_port_listening()
+{
+    local hexport
+    hexport=$(printf '%04X' "$SSH_PORT")
+    grep -q -i ":${hexport} " /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+Func_start()
+{
+    if [ ! -x "$SSHD" ]; then
+        log "ERROR: $SSHD not found"
+        return 1
+    fi
+
+    Func_keys_ensure || { log "cannot start sshd without valid host keys"; return 1; }
+    Func_config_check
+    Func_authorized_install
+
+    if Func_port_listening; then
+        log "sshd already listening on port $SSH_PORT"
+        return 0
+    fi
+
+    log "starting sshd"
+    if "$SSHD" -e -f "$SSH_CFG"; then
+        log "sshd started: ssh root@<board-ip>, port $SSH_PORT"
+        return 0
+    fi
+
+    log "FAILED to start sshd (run '$0 debug' for foreground diagnostics)"
+    return 1
+}
+
+Func_stop()
+{
+    if ! Func_running sshd; then
+        log "sshd is not running"
+        return 0
+    fi
+
+    log "stopping sshd"
+    killall sshd 2>/dev/null || true
+    sleep 1
+    if Func_running sshd; then
+        killall -KILL sshd 2>/dev/null || true
+    fi
+    rm -f /var/run/sshd.pid
+    return 0
+}
+
+Func_status()
+{
+    local rc=0 ktype keyfile
+
+    if Func_running sshd; then
+        log "process: running (pid $(pidof sshd | awk '{print $1}'))"
+    else
+        log "process: NOT running"
+        rc=1
+    fi
+
+    if Func_port_listening; then
+        log "listening: yes, tcp/$SSH_PORT"
+    else
+        log "listening: NO on tcp/$SSH_PORT"
+        rc=1
+    fi
+
+    for ktype in $KEY_TYPES; do
+        keyfile="${KEY_DIR}/ssh_host_${ktype}_key"
+        if Func_key_usable "$keyfile"; then
+            log "${ktype} key: usable ($(Func_perms "$keyfile"), $(wc -c < "$keyfile" 2>/dev/null) bytes) $keyfile"
+        else
+            log "${ktype} key: MISSING OR UNUSABLE ($keyfile) - fix with '$0 keys'"
+            rc=1
+        fi
+    done
+
+    if [ -f "$SSH_CFG" ]; then
+        log "config: $(Func_perms "$SSH_CFG") $(Func_owner "$SSH_CFG") $SSH_CFG"
+    else
+        log "config: MISSING ($SSH_CFG)"
+    fi
+
+    log "privsep: $(Func_owner "$PRIVSEP_DIR") $(Func_perms "$PRIVSEP_DIR") $PRIVSEP_DIR"
+
+    case "$(awk -F: '$1=="root"{print $2}' "$SHADOW_FILE" 2>/dev/null)" in
+        ''|'x'|'*'|'!'*) log "root password: NOT set" ;;
+        *)               log "root password: set" ;;
+    esac
+
+    return "$rc"
+}
+
+Func_keys_regen()
+{
+    local ktype
+    log "regenerating persistent host keys in $KEY_DIR"
+    for ktype in $KEY_TYPES; do
+        rm -f "${KEY_DIR}/ssh_host_${ktype}_key" "${KEY_DIR}/ssh_host_${ktype}_key.pub"
+    done
+    Func_keys_ensure
+}
+
+Func_debug()
+{
+    Func_keys_ensure || return 1
+    Func_config_check
+    log "running sshd in foreground (-e -d); press Ctrl-C to stop"
+    "$SSHD" -e -d -f "$SSH_CFG"
+}
+
+case "$1" in
+    start)      Func_start ;;
+    stop)       Func_stop ;;
+    restart)    Func_stop; Func_start ;;
+    status)     Func_status ;;
+    keys)       Func_keys_regen ;;
+    debug)      Func_debug ;;
+    authorized) Func_authorized_install ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status|keys|debug|authorized}"
+        exit 1
+        ;;
+esac
+
+exit $?

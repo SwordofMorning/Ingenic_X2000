@@ -1,0 +1,20 @@
+#!/bin/sh
+#
+# Start bluetooth ....
+#
+
+case "$1" in
+  start)
+    echo "Starting bluetooth ..."
+    /usr/bin/bt_enable_aic.sh &
+    ;;
+  stop)
+    ;;
+  restart|reload)
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+esac
+
+exit $?

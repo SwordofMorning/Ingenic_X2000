@@ -1,0 +1,42 @@
+#!/bin/sh
+##
+ # @file rcS
+ # @brief System boot dispatcher for Ingenic X2000H Mini-Lite (invoked by BusyBox init).
+ #
+ # @note Ensures core virtual filesystems exist before running /etc/init.d/S[0-9][0-9]*
+ #       in lexicographic order with an explicit 'start' argument. A failing service
+ #       logs a warning without blocking the rest of the boot chain.
+ #
+
+PATH="/sbin:/bin:/usr/sbin:/usr/bin"
+export PATH
+
+# Ensure core virtual filesystem mountpoints exist before mount -a
+/bin/mkdir -p /proc /sys /dev /dev/pts /dev/shm /tmp /run
+
+# Mount devtmpfs on /dev only if not already mounted by the kernel
+if ! /bin/grep -q " /dev devtmpfs " /proc/mounts 2>/dev/null; then
+    /bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    /bin/mkdir -p /dev/pts /dev/shm
+fi
+
+/bin/mount -t proc proc /proc 2>/dev/null || true
+/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
+/bin/mkdir -p /sys/kernel/config /sys/fs/pstore 2>/dev/null || true
+/bin/mount -a 2>/dev/null || true
+
+[ -r /etc/profile ] && . /etc/profile
+
+for initscript in /etc/init.d/S[0-9][0-9]*; do
+    [ -f "$initscript" ] || continue
+    # S85USB replaces common/etc/init.d/S70USB on x2000_minilite
+    if [ "$(basename "$initscript")" = "S70USB" ] && [ -x /etc/init.d/S85USB ]; then
+        continue
+    fi
+    if [ -x "$initscript" ]; then
+        echo "[rcS] $initscript start"
+        "$initscript" start || echo "[rcS] WARN: $initscript start failed ($?)"
+    fi
+done
+
+exit 0

@@ -14,11 +14,15 @@
 # 3) original vendor material lives outside the repository
 /original_bsp/
 
+# 3b) optional external offline Buildroot dl/ cache
+/dl_cache/
+
 # 4) vendor build leftovers that must never enter git (belt and braces; the
 #    vendor tree ships its own .gitignore files which cover most of these)
 vendor/**/*.o
 vendor/**/*.ko
 vendor/**/*.cmd
+!vendor/buildroot/buildroot/board/**/boot.cmd
 vendor/**/*.mod.c
 vendor/**/.tmp_versions/
 vendor/**/modules.order

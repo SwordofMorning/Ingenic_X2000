@@ -18,6 +18,7 @@ sub_package ../factory_test/Config.in
 sub_package ../lib2d/Config.in
 
 menu "wireless(无线设备)"
+sub_package ../wireless/aicsemi/aic8800d80/Config.in
 sub_package ../wireless/bcm/Config.in
 endmenu
 

@@ -1,0 +1,74 @@
+#!/bin/sh
+##
+ # @file S99ota_confirm
+ # @brief Confirm active A/B slot boot success at the end of init sequence.
+ #
+ # @note Invokes /usr/bin/xota --confirm (falling back to --mark-successful if
+ #       needed) once all boot services complete cleanly without mount errors.
+ #
+ # Usage: S99ota_confirm {start|stop|restart|status}
+ #
+
+find_ota_tool()
+{
+    if [ -x /usr/bin/xota ]; then
+        echo "/usr/bin/xota"
+    elif [ -x /usr/bin/xOTA ]; then
+        echo "/usr/bin/xOTA"
+    else
+        echo ""
+    fi
+}
+
+do_start()
+{
+    local ota_tool
+    ota_tool=$(find_ota_tool)
+    if [ -z "$ota_tool" ]; then
+        echo "[S99ota_confirm] WARN: /usr/bin/xota not installed, skipping confirmation"
+        return 0
+    fi
+
+    if [ -f /tmp/ab_mount_failed ]; then
+        echo "[S99ota_confirm] WARN: /tmp/ab_mount_failed exists; refusing to confirm slot"
+        return 1
+    fi
+
+    if "$ota_tool" --confirm >/dev/null 2>&1; then
+        echo "[S99ota_confirm] active A/B slot confirmed via $ota_tool --confirm"
+        return 0
+    elif "$ota_tool" --mark-successful >/dev/null 2>&1; then
+        echo "[S99ota_confirm] active A/B slot confirmed via $ota_tool --mark-successful"
+        return 0
+    fi
+
+    echo "[S99ota_confirm] WARN: $ota_tool confirmation returned non-zero"
+    return 1
+}
+
+do_stop()
+{
+    return 0
+}
+
+do_status()
+{
+    local ota_tool
+    ota_tool=$(find_ota_tool)
+    if [ -n "$ota_tool" ]; then
+        "$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true
+    else
+        echo "[S99ota_confirm] /usr/bin/xota not installed"
+    fi
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
