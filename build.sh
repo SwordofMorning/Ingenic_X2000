@@ -35,7 +35,7 @@
  #   clean [all] Delete this product's build sandbox (+ release dir), or all under build/
  #
  # @note Environment variables:
- #   PRODUCT=darwin_v211     product config under products/ (or pass -p <product>)
+ #   PRODUCT=x2000_minilite  product config under products/ (or pass -p <product>; e.g. -p darwin_v211)
  #   JOBS=N                  parallel build jobs (default: nproc)
  #   X2000_TOOLCHAINS_DIR=   override the toolchain directory (default: <repo>/toolchains)
  #   BR2_DL_CACHE=           optional extra offline Buildroot dl/ cache directory
@@ -53,7 +53,7 @@ PRODUCTS_DIR="$REPO_ROOT/products"    # product descriptions (git tracked)
 SCRIPTS_DIR="$REPO_ROOT/scripts"
 TOOLCHAINS_DIR="${X2000_TOOLCHAINS_DIR:-$REPO_ROOT/toolchains}"
 
-PRODUCT="${PRODUCT:-darwin_v211}"
+PRODUCT="${PRODUCT:-x2000_minilite}"
 JOBS="${JOBS:-$(nproc)}"
 BUILD_DIR="$BUILD_ROOT/$PRODUCT"
 REL_DIR="$BUILD_ROOT/release/$PRODUCT"
@@ -99,15 +99,15 @@ Targets:
   clean [all]             delete build/<product>/ (+ release dir), or "clean all" for entire build/
 
 Options:
-  -p <product>   product config name under products/ (default: darwin_v211)
+  -p <product>   product config name under products/ (default: x2000_minilite; e.g. -p darwin_v211)
   -j <N>         parallel jobs (default: nproc)
   -h, --help     this help
 
 Examples:
-  ./build.sh -p x2000_minilite check
-  ./build.sh -p x2000_minilite sync && ./build.sh -p x2000_minilite all
-  ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
-  ./build.sh -p x2000_minilite release
+  ./build.sh check
+  ./build.sh all && ./build.sh release
+  ./build.sh module_test && ./build.sh fs
+  ./build.sh -p darwin_v211 all && ./build.sh -p darwin_v211 release
   ./build.sh clean -p x2000_minilite
 EOF
 }
@@ -685,12 +685,12 @@ link_toolchains() {
 # End-func link_toolchains
 
 ##
- # @brief Run vendor make target(s) inside the sandbox (no sync).
+ # @brief Run vendor make target(s) inside the sandbox (no sync, non-interactive stdin).
  #
  # @param $@ vendor make targets/overrides (e.g. "apps packages=module_driver")
  #
 vendor_make_nosync() {
-    ( cd "$BUILD_DIR/build" && make "$@" THREAD_ARG="-j$JOBS" )
+    ( cd "$BUILD_DIR/build" && make "$@" THREAD_ARG="-j$JOBS" </dev/null )
 }
 # End-func vendor_make_nosync
 
@@ -744,7 +744,36 @@ resolve_br_config_file() {
 # End-func resolve_br_config_file
 
 ##
- # @brief Record current SHA-256 stamps for APP_CONFIG, KERNEL_CONFIG, and ROOTFS_CONFIG.
+ # @brief Normalize $KERNEL_DIR/.config non-interactively via Kconfig olddefconfig.
+ #
+normalize_kernel_dotconfig() {
+    local k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
+    [ -f "$k_dir/.config" ] || die "kernel .config missing ($k_dir/.config)"
+
+    local k_tc_bin="$TOOLCHAINS_DIR/mips-gcc930-glibc228/bin"
+    if [ -d "$BUILD_DIR/tools/toolchains/mips-gcc930-glibc228/bin" ]; then
+        k_tc_bin="$BUILD_DIR/tools/toolchains/mips-gcc930-glibc228/bin:$k_tc_bin"
+    fi
+    PATH="$k_tc_bin:$PATH" make -C "$k_dir" ARCH=mips olddefconfig --no-print-directory </dev/null
+    rm -f "$k_dir/.config.old"
+}
+# End-func normalize_kernel_dotconfig
+
+##
+ # @brief Normalize buildroot/.config non-interactively via Kconfig olddefconfig.
+ #
+normalize_buildroot_dotconfig() {
+    local br_dir="$BUILD_DIR/buildroot/buildroot"
+    [ -f "$br_dir/.config" ] || die "buildroot .config missing ($br_dir/.config)"
+
+    make -C "$br_dir" olddefconfig --no-print-directory </dev/null
+    rm -f "$br_dir/.config.old"
+}
+# End-func normalize_buildroot_dotconfig
+
+##
+ # @brief Record current SHA-256 stamps for APP_CONFIG, KERNEL_CONFIG, ROOTFS_CONFIG,
+ #        and the normalized kernel/buildroot .config files.
  #
 record_defconfig_stamps() {
     local stamps="$BUILD_DIR/.stamps"
@@ -755,27 +784,34 @@ record_defconfig_stamps() {
         file_sha256 "$app_f" > "$stamps/app_defconfig.sha256"
     fi
 
+    local k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
     local k_f=""
     k_f="$(resolve_kernel_config_file || true)"
-    if [ -n "$k_f" ] && [ -f "$BUILD_DIR/$(sb_path "$KERNEL_DIR")/.config" ]; then
+    if [ -n "$k_f" ] && [ -f "$k_dir/.config" ]; then
         file_sha256 "$k_f" > "$stamps/kernel_defconfig.sha256"
+        file_sha256 "$k_dir/.config" > "$stamps/kernel_dotconfig.sha256"
     fi
 
+    local br_dir="$BUILD_DIR/buildroot/buildroot"
     local br_f=""
     br_f="$(resolve_br_config_file || true)"
-    if [ -n "$br_f" ] && [ -f "$BUILD_DIR/buildroot/buildroot/.config" ]; then
+    if [ -n "$br_f" ] && [ -f "$br_dir/.config" ]; then
         file_sha256 "$br_f" > "$stamps/buildroot_defconfig.sha256"
+        file_sha256 "$br_dir/.config" > "$stamps/buildroot_dotconfig.sha256"
     fi
 }
 # End-func record_defconfig_stamps
 
 ##
- # @brief Compare SHA-256 of APP_CONFIG, KERNEL_CONFIG, and ROOTFS_CONFIG against
- #        sandbox stamps in $BUILD_DIR/.stamps/ and refresh generated .config files
- #        whenever their source defconfig changed.
+ # @brief Compare SHA-256 of APP_CONFIG, KERNEL_CONFIG, ROOTFS_CONFIG, and normalized
+ #        .config files against sandbox stamps in $BUILD_DIR/.stamps/, refreshing and
+ #        running non-interactive olddefconfig whenever a source defconfig changed or
+ #        a prior run was interrupted mid-config.
  #
- # @note Fixes vendor cmd_kernel.mk / cmd_buildroot.mk refusing to overwrite an
- #       existing .config when the underlying defconfig was updated in configs/.
+ # @note Fixes vendor cmd_kernel.mk / cmd_buildroot.mk copying defconfig -> .config
+ #       without olddefconfig (which drops into interactive oldconfig on a real TTY),
+ #       and recovers cleanly if an earlier build was interrupted (Ctrl+C / Ctrl+Z)
+ #       before .config normalization finished.
  #
 sync_defconfig_stamp() {
     load_product
@@ -785,6 +821,10 @@ sync_defconfig_stamp() {
     local cfg="$BUILD_DIR/build/.config.in"
     local app_f="$BUILD_DIR/build/configs/$APP_CONFIG"
     local app_stamp="$stamps/app_defconfig.sha256"
+    local k_def_stamp="$stamps/kernel_defconfig.sha256"
+    local k_dot_stamp="$stamps/kernel_dotconfig.sha256"
+    local br_def_stamp="$stamps/buildroot_defconfig.sha256"
+    local br_dot_stamp="$stamps/buildroot_dotconfig.sha256"
     local need_app=0
 
     if [ "${FORCE_CONFIG:-0}" = "1" ]; then
@@ -803,7 +843,10 @@ sync_defconfig_stamp() {
 
     if [ "$need_app" = "1" ]; then
         info "applying product configuration: $APP_CONFIG"
+        rm -f "$app_stamp" "$k_def_stamp" "$k_dot_stamp" "$br_def_stamp" "$br_dot_stamp"
         vendor_make_nosync "$APP_CONFIG"
+        normalize_kernel_dotconfig
+        normalize_buildroot_dotconfig
         record_defconfig_stamps
         return 0
     fi
@@ -811,32 +854,58 @@ sync_defconfig_stamp() {
     local refreshed=0
 
     local k_f="" k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
-    local k_stamp="$stamps/kernel_defconfig.sha256"
     k_f="$(resolve_kernel_config_file || true)"
     if [ -n "$k_f" ]; then
         local k_sha old_k_sha=""
         k_sha="$(file_sha256 "$k_f")"
-        [ -f "$k_stamp" ] && old_k_sha="$(cat "$k_stamp")"
+        [ -f "$k_def_stamp" ] && old_k_sha="$(cat "$k_def_stamp")"
         if [ ! -f "$k_dir/.config" ] || [ "$k_sha" != "$old_k_sha" ]; then
-            info "kernel defconfig changed ($(basename "$k_f")): refreshing kernel .config"
+            info "kernel defconfig changed ($(basename "$k_f")): refreshing & normalizing kernel .config"
+            rm -f "$k_def_stamp" "$k_dot_stamp"
             vendor_make_nosync set_kernel_configs
-            printf '%s\n' "$k_sha" > "$k_stamp"
+            normalize_kernel_dotconfig
+            printf '%s\n' "$k_sha" > "$k_def_stamp"
+            file_sha256 "$k_dir/.config" > "$k_dot_stamp"
             refreshed=1
+        else
+            local k_dot_sha old_k_dot_sha=""
+            k_dot_sha="$(file_sha256 "$k_dir/.config")"
+            [ -f "$k_dot_stamp" ] && old_k_dot_sha="$(cat "$k_dot_stamp")"
+            if [ "$k_dot_sha" != "$old_k_dot_sha" ]; then
+                info "kernel .config unverified or modified: normalizing via olddefconfig"
+                rm -f "$k_dot_stamp"
+                normalize_kernel_dotconfig
+                file_sha256 "$k_dir/.config" > "$k_dot_stamp"
+                refreshed=1
+            fi
         fi
     fi
 
     local br_f="" br_dir="$BUILD_DIR/buildroot/buildroot"
-    local br_stamp="$stamps/buildroot_defconfig.sha256"
     br_f="$(resolve_br_config_file || true)"
     if [ -n "$br_f" ]; then
         local br_sha old_br_sha=""
         br_sha="$(file_sha256 "$br_f")"
-        [ -f "$br_stamp" ] && old_br_sha="$(cat "$br_stamp")"
+        [ -f "$br_def_stamp" ] && old_br_sha="$(cat "$br_def_stamp")"
         if [ ! -f "$br_dir/.config" ] || [ "$br_sha" != "$old_br_sha" ]; then
-            info "buildroot defconfig changed ($(basename "$br_f")): refreshing buildroot .config"
+            info "buildroot defconfig changed ($(basename "$br_f")): refreshing & normalizing buildroot .config"
+            rm -f "$br_def_stamp" "$br_dot_stamp"
             vendor_make_nosync set_buildroot_configs
-            printf '%s\n' "$br_sha" > "$br_stamp"
+            normalize_buildroot_dotconfig
+            printf '%s\n' "$br_sha" > "$br_def_stamp"
+            file_sha256 "$br_dir/.config" > "$br_dot_stamp"
             refreshed=1
+        else
+            local br_dot_sha old_br_dot_sha=""
+            br_dot_sha="$(file_sha256 "$br_dir/.config")"
+            [ -f "$br_dot_stamp" ] && old_br_dot_sha="$(cat "$br_dot_stamp")"
+            if [ "$br_dot_sha" != "$old_br_dot_sha" ]; then
+                info "buildroot .config unverified or modified: normalizing via olddefconfig"
+                rm -f "$br_dot_stamp"
+                normalize_buildroot_dotconfig
+                file_sha256 "$br_dir/.config" > "$br_dot_stamp"
+                refreshed=1
+            fi
         fi
     fi
 
@@ -905,7 +974,7 @@ stage_kernel_modules() {
 
     if [ "$run_make" = "1" ] || [ ! -f "$k_dir/modules.order" ]; then
         info "building in-tree kernel '=m' modules (ARCH=mips, jobs=$JOBS)"
-        PATH="$tc_bin:$PATH" make -C "$k_dir" ARCH=mips CROSS_COMPILE="$cross" modules -j"$JOBS" --no-print-directory
+        PATH="$tc_bin:$PATH" make -C "$k_dir" ARCH=mips CROSS_COMPILE="$cross" modules -j"$JOBS" --no-print-directory </dev/null
     fi
 
     [ -d "$target_dir" ] || return 0
@@ -988,7 +1057,7 @@ prebuild_staging_deps() {
     [ -f "$cfg" ] || return 0
     if grep -q '^APP_speexdsp=y' "$cfg"; then
         info "pre-building third_party/speexdsp (required by libmedia speex AEC)"
-        ( cd "$BUILD_DIR/build" && make app_third_party/speexdsp THREAD_ARG="-j$JOBS" ) \
+        vendor_make_nosync app_third_party/speexdsp \
             || die "third_party/speexdsp pre-build failed"
     fi
 }
@@ -1090,7 +1159,7 @@ EOF
             DESTDIR="$target_dir" \
             TARGET_DIR="$target_dir" \
             ${make_extra[@]+"${make_extra[@]}"} \
-            install
+            install </dev/null
 
     # Build xota host-tools (misc_gen) to produce factory misc.bin (Slot A ready by default;
     # set MISC_DUAL_SLOT_READY=1 only when factory burn flashes both _a and _b slots).
@@ -1106,7 +1175,7 @@ EOF
     if [ "$want_misc" = "1" ] && [ -f "$mt_src/xota/Makefile" ] && grep -q '^host-tools:' "$mt_src/xota/Makefile"; then
         mkdir -p "$mt_build/xota"
         rsync -a "$mt_src/xota/" "$mt_build/xota/"
-        make -C "$mt_build/xota" HOSTCC="gcc" host-tools
+        make -C "$mt_build/xota" HOSTCC="gcc" host-tools </dev/null
         if [ -x "$mt_build/xota/misc_gen" ]; then
             mkdir -p "$BUILD_DIR/build/output"
             local -a misc_flags=()
@@ -1841,18 +1910,18 @@ acquire_product_lock() {
 case "$TARGET" in
     env)           do_env ;;
     toolchain)     do_toolchain "${TARGET_ARGS[0]:-list}" ;;
-    sync)          acquire_product_lock; sync_sources ;;
-    config)        acquire_product_lock; do_config ;;
-    all)           acquire_product_lock; do_all ;;
-    uboot)         acquire_product_lock; do_vendor_make uboot ;;
-    kernel)        acquire_product_lock; do_kernel ;;
-    buildroot)     acquire_product_lock; do_vendor_make buildroot ;;
-    apps)          acquire_product_lock; do_vendor_make apps ;;
-    module_driver) acquire_product_lock; do_module_driver ;;
-    module_test)   acquire_product_lock; do_module_test ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ;;
-    fs)            acquire_product_lock; do_fs ;;
-    release)       acquire_product_lock; do_release ;;
-    check)         do_check ;;
+    sync)          acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; sync_sources ;;
+    config)        acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_config ;;
+    all)           acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_all ;;
+    uboot)         acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make uboot ;;
+    kernel)        acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_kernel ;;
+    buildroot)     acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make buildroot ;;
+    apps)          acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make apps ;;
+    module_driver) acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_module_driver ;;
+    module_test)   acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_module_test ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ;;
+    fs)            acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_fs ;;
+    release)       acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_release ;;
+    check)         info "product: $PRODUCT (override with -p <product>)"; do_check ;;
     clean)         acquire_product_lock; do_clean "${TARGET_ARGS[0]:-}" ;;
     *)             die "unknown target: $TARGET (see ./build.sh -h)" ;;
 esac

@@ -2,8 +2,8 @@
 
 本仓库把君正 X2000 的 BSP 从"压缩包 + 手动解压 + 手动配置"变成一个**可以直接 clone（含 Git LFS）、一条命令离线出镜像**的多产品仓库。
 支持目标板：
-- **`darwin_v211`**（默认）：`Darwin_X2000_V2.1.1`（芯片 X2000H，512 MB LPDDR3，1 Gbit SPI-NAND）。
-- **`x2000_minilite`**（`-p x2000_minilite`）：`A-PCB-MB-TSIN01` V1.0 + `JK` 子板（芯片 X2000H，512 MB LPDDR3，64 GB 纯 eMMC `MSC0`，AIC8800D80 WiFi `MSC1`）。
+- **`x2000_minilite`**（默认）：`A-PCB-MB-TSIN01` V1.0 + `JK` 子板（芯片 X2000H，512 MB LPDDR3，64 GB 纯 eMMC `MSC0`，AIC8800D80 WiFi `MSC1`）。
+- **`darwin_v211`**（`-p darwin_v211`）：`Darwin_X2000_V2.1.1`（芯片 X2000H，512 MB LPDDR3，1 Gbit SPI-NAND）。
 
 参考同门仓库：`_Workspace_/Hi3559V200_SDK_V2.0.1.0`（Hi3556V200），本仓库沿用它的约定：
 `vendor/` 源码树只读、编译在 `build/<product>/` 隔离沙箱、显式 `configs/` 与 `fs_overlay/` 覆盖层、固定交付树、二进制与离线补充源码包（`configs/dl_cache/`）走 Git LFS。
@@ -19,23 +19,23 @@
 ./build.sh toolchain check              # 校验工具链（sha256 + gcc 版本 + 编译冒烟测试）
 ./build.sh toolchain setup              # 解压到 toolchains/<name>/（相对路径，不写 /opt）
 
-# 构建默认产品 darwin_v211 (SPI-NAND):
+# 构建默认产品 x2000_minilite (64 GB eMMC):
 ./build.sh check
-./build.sh all                          # 全量构建 -> build/darwin_v211/
-./build.sh release                      # 汇总可烧录包到 build/release/darwin_v211/
-
-# 构建 x2000_minilite (64 GB eMMC):
-./build.sh -p x2000_minilite check
-./build.sh -p x2000_minilite all        # 全量构建 -> build/x2000_minilite/
-./build.sh -p x2000_minilite release    # 汇总可烧录包到 build/release/x2000_minilite/
+./build.sh all                          # 全量构建 -> build/x2000_minilite/
+./build.sh release                      # 汇总可烧录包到 build/release/x2000_minilite/
 ls -lh build/release/x2000_minilite/
+
+# 构建 EVB SPI-NAND 产品 darwin_v211:
+./build.sh -p darwin_v211 check
+./build.sh -p darwin_v211 all           # 全量构建 -> build/darwin_v211/
+./build.sh -p darwin_v211 release       # 汇总可烧录包到 build/release/darwin_v211/
 ```
 
 `darwin_v211` 产物与烧录步骤见 `device/README.md`，NAND 分区口径见 `device/NAND_LAYOUT.md`；`x2000_minilite` 移植手册与 eMMC 15 分区 GPT（`partitions.tab`）见 `docs/target/TODO_X2000_MINILITE_PORTING.md`。
 
 ## 2. 常用命令
 
-所有命令均支持 `-p <product>`（默认 `darwin_v211`，如 `-p x2000_minilite`）与 `-j <N>`：
+所有命令均支持 `-p <product>`（默认 `x2000_minilite`，EVB SPI-NAND 传 `-p darwin_v211`）与 `-j <N>`：
 
 | 命令 | 作用 |
 |------|------|
