@@ -1408,8 +1408,8 @@ API_StartSync()
         return 0
     fi
 
-    # Graceful fallback chain if a daemon/function is unavailable
-    for fb in adb_mtp_rndis rndis_mtp ncm_mtp rndis adb; do
+    # Graceful fallback chain if a daemon/function is unavailable (e.g. unmounted /userdata)
+    for fb in adb_rndis_acm adb_mtp_rndis rndis_mtp ncm_mtp rndis adb; do
         [ "$fb" = "$req_mode" ] && continue
         Func_Log "WARN: mode '$req_mode' failed (rc=$rc), trying fallback '$fb'"
         if API_ApplyModeString "$fb"; then

@@ -677,5 +677,30 @@
 		};
 	};
 
+	/*
+	 * Board safe-off initial output states (applied via &pinctrl pinctrl-0
+	 * without locking gpiolib FLAG_IS_HOGGED, so peripheral drivers or SSH
+	 * sysfs /sys/class/gpio/export can still claim them at runtime):
+	 *   - PB00 (MS1836S_RSTN), PB07 (MS1836S_KEY0): output low
+	 *   - PC05 (LASER_EN_3V3, Hi-Z), PC07 (MS1836S_PWR_EN): output low
+	 *   - PE22 (OLED LCD_RST, Hi-Z): output low
+	 */
+	board_init_pins: board-init-pins {
+		board_init_pb_low: board-init-pb-low {
+			ingenic,pinmux = <&gpb 0 0>, <&gpb 7 7>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCLOLVL>;
+		};
+		board_init_pc_low: board-init-pc-low {
+			ingenic,pinmux = <&gpc 5 5>, <&gpc 7 7>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCLOLVL>;
+			ingenic,pincfg = <&gpc 5 5 PINCFG_PACK(PINCTL_CFG_BIAS_HIGH_IMPEDANCE, 1)>;
+		};
+		board_init_pe_low: board-init-pe-low {
+			ingenic,pinmux = <&gpe 22 22>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCLOLVL>;
+			ingenic,pincfg = <&gpe 22 22 PINCFG_PACK(PINCTL_CFG_BIAS_HIGH_IMPEDANCE, 1)>;
+		};
+	};
+
 };
 

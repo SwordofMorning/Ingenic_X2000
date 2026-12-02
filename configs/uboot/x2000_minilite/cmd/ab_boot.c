@@ -157,7 +157,7 @@ static void ab_resolve_partitions(void)
 	{
 		disk_partition_t info;
 		int part;
-		int max_parts = (PARTITION_NUM > 16) ? PARTITION_NUM : 16;
+		int max_parts = 15;
 
 		for (part = 1; part <= max_parts; part++) {
 			memset(&info, 0, sizeof(info));
@@ -183,6 +183,8 @@ static void ab_resolve_partitions(void)
 				g_parts.rootfs_b_part = part;
 				found++;
 			}
+			if (found >= 5)
+				break;
 		}
 	}
 #endif

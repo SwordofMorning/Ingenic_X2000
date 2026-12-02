@@ -1982,13 +1982,13 @@ static int bios_find_part(const char *name, disk_partition_t *out, int *from_gpt
 #ifdef CONFIG_EFI_PARTITION
 	if (desc) {
 		int p;
-		int max_p = (PARTITION_NUM > 16) ? PARTITION_NUM : 16;
+		int max_p = (int)ARRAY_SIZE(s_part_defs);
 
 		for (p = 1; p <= max_p; p++) {
 			disk_partition_t info;
 			memset(&info, 0, sizeof(info));
 			if (get_partition_info_efi(desc, p, &info) != 0)
-				continue;
+				break;
 			if (strcmp((const char *)info.name, name) == 0) {
 				*out = info;
 				if (from_gpt)
