@@ -516,6 +516,15 @@ purge_overlay_build_artifacts() {
                     ;;
             esac
             ;;
+        buildroot/buildroot_patch/patchs/*/*)
+            local pkg="${rel#buildroot/buildroot_patch/patchs/}"
+            pkg="${pkg%%/*}"
+            if [ -n "$pkg" ]; then
+                info "buildroot patch changed -> purging build/${pkg}-* for re-patch"
+                rm -rf "$BUILD_DIR/buildroot/buildroot/output/build/${pkg}-"[0-9]* \
+                       "$BUILD_DIR/buildroot/buildroot/output/build/host-${pkg}-"[0-9]*
+            fi
+            ;;
     esac
 }
 # End-func purge_overlay_build_artifacts
@@ -631,14 +640,28 @@ sync_sources() {
     #    without --delete so existing vendor Buildroot patches stay intact.
     overlay_tree "$CONFIGS_DIR/build" "$BUILD_DIR/build" --exclude='/patches' --exclude='/patches/**'
     local layer patch_src
+    local patch_hash_new="$stamps/buildroot_patches.sha256.new"
+    local patch_hash_old="$stamps/buildroot_patches.sha256"
+    : > "$patch_hash_new"
     for layer in common "$PRODUCT"; do
         patch_src="$CONFIGS_DIR/build/$layer/patches"
         if [ -d "$patch_src" ]; then
             info "overlaying ${patch_src#$REPO_ROOT/} -> buildroot/buildroot_patch/patchs"
             mkdir -p "$BUILD_DIR/buildroot/buildroot_patch/patchs"
             rsync -a "$patch_src/" "$BUILD_DIR/buildroot/buildroot_patch/patchs/"
+            (cd "$patch_src" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) \
+                | sed "s|  \./|  ${layer}:|" >> "$patch_hash_new"
         fi
     done
+    if [ -f "$patch_hash_old" ] && ! cmp -s "$patch_hash_old" "$patch_hash_new"; then
+        local chg_line chg_pkg
+        while IFS= read -r chg_line || [ -n "$chg_line" ]; do
+            chg_pkg="${chg_line#*  *:}"
+            chg_pkg="${chg_pkg%%/*}"
+            [ -n "$chg_pkg" ] && purge_overlay_build_artifacts "buildroot/buildroot_patch/patchs/${chg_pkg}/changed.patch"
+        done < <(LC_ALL=C sort -u "$patch_hash_old" "$patch_hash_new" | uniq -u)
+    fi
+    mv -f "$patch_hash_new" "$patch_hash_old"
 
     # 2) configs/kernel/ -> $BUILD_DIR/<KERNEL_DIR>/ (full recursive subtree)
     overlay_tree "$CONFIGS_DIR/kernel" "$BUILD_DIR/$(sb_path "$KERNEL_DIR")"

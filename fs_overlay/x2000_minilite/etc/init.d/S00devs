@@ -1,7 +1,7 @@
 #!/bin/sh
 ##
  # @file S00devs
- # @brief Early boot setup for /proc, /sys, /dev (devtmpfs), /dev/pts, /dev/shm, /tmp.
+ # @brief Early boot setup for /proc, /sys, /sys/kernel/debug, /dev (devtmpfs), /dev/pts, /dev/shm, /tmp.
  #
  # Usage: S00devs {start|stop|restart|status}
  #
@@ -17,6 +17,10 @@ do_start()
 
     is_mounted /proc || mount -t proc proc /proc 2>/dev/null || true
     is_mounted /sys  || mount -t sysfs sysfs /sys 2>/dev/null || true
+    mkdir -p /sys/kernel/debug 2>/dev/null || true
+    if ! is_mounted /sys/kernel/debug; then
+        mountpoint -q /sys/kernel/debug 2>/dev/null || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+    fi
 
     # Keep kernel devtmpfs intact; mount devtmpfs only if /dev is not already devtmpfs
     if ! grep -q " /dev devtmpfs " /proc/mounts 2>/dev/null; then
@@ -76,7 +80,7 @@ do_start()
     echo 2 > /proc/sys/kernel/randomize_va_space 2>/dev/null || true
     echo 2048 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
 
-    echo "[S00devs] /proc, /sys, /dev (devtmpfs), /dev/pts, /dev/shm, /tmp ready"
+    echo "[S00devs] /proc, /sys, /sys/kernel/debug, /dev (devtmpfs), /dev/pts, /dev/shm, /tmp ready"
     return 0
 }
 
@@ -88,7 +92,7 @@ do_stop()
 
 do_status()
 {
-    for mp in /proc /sys /dev /dev/pts /dev/shm /tmp; do
+    for mp in /proc /sys /sys/kernel/debug /dev /dev/pts /dev/shm /tmp; do
         if is_mounted "$mp"; then
             echo "[S00devs] $mp: MOUNTED"
         else

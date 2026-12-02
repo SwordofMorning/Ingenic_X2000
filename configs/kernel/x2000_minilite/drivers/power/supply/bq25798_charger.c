@@ -10,7 +10,8 @@
  *     (USB_VA CON7.8 -> CNT CON6.8 -> CNT CON1.63 <-> MB CON5.37 [37+63=100] -> ADC_CH1_IN)
  *   - SADC_AUX0 (Ball T3, ch 0): External 2S 18650 VBAT_OUT via 402k/100k divider
  *     (USB_VA CON7.9 -> CNT CON6.9 -> CNT CON1.61 <-> MB CON5.39 [39+61=100] -> ADC_CH0_IN)
- *   - PWM switching frequency locked to 750 kHz (REG13 Bit 5 = 1, L2=2.2uH, R26=8.2k)
+ *   - PWM switching frequency forced to 750 kHz in SW (REG13 Bit 5 = 1 for L2=2.2uH,
+ *     overriding USB_VA R26=6.04kOhm 1.5 MHz POR strap; RF-11)
  *
  * Copyright (C) 2020 Texas Instruments Incorporated - http://www.ti.com/
  */
@@ -1310,7 +1311,7 @@ static int bq25798_get_state(struct bq25798_device *bq,
 	u8 adc_buf[21] = { 0 };
 	u32 vbat_mv, vbus_mv, vsys_mv, vac1_mv, vac2_mv;
 	int ibus_ma, ibat_ma, tdie_raw;
-	bool adc_active;
+	bool adc_active, int_sadc_ok, ext_sadc_ok;
 	int ret;
 
 	memset(state, 0, sizeof(*state));
@@ -1405,10 +1406,10 @@ static int bq25798_get_state(struct bq25798_device *bq,
 	 *                           lsadc_ch1_* = ext_bat_adc_ch (default AUX0 = VBAT_OUT).
 	 *    Physical fields:       sadc_aux0_* = SADC_AUX0 (T3), sadc_aux1_* = SADC_AUX1 (V1).
 	 */
-	bq25798_read_sadc_battery_mv(bq, bq->int_bat_adc_ch,
-				     &state->lsadc_ch0_mv, &state->lsadc_ch0_raw);
-	bq25798_read_sadc_battery_mv(bq, bq->ext_bat_adc_ch,
-				     &state->lsadc_ch1_mv, &state->lsadc_ch1_raw);
+	int_sadc_ok = (bq25798_read_sadc_battery_mv(bq, bq->int_bat_adc_ch,
+				     &state->lsadc_ch0_mv, &state->lsadc_ch0_raw) == 0);
+	ext_sadc_ok = (bq25798_read_sadc_battery_mv(bq, bq->ext_bat_adc_ch,
+				     &state->lsadc_ch1_mv, &state->lsadc_ch1_raw) == 0);
 
 	if (bq->int_bat_adc_ch == 0U) {
 		state->sadc_aux0_mv  = state->lsadc_ch0_mv;
@@ -1435,30 +1436,33 @@ static int bq25798_get_state(struct bq25798_device *bq,
 	state->usb_present = state->ac1_present || (adc_active && vac1_mv >= 4000U);
 
 	/*
-	 * Never allow stale BQ25798 ADC registers (when !adc_active or if HIZ
-	 * diverged >600mV from live SADC) to mask live X2000 SADC readings.
+	 * Never allow stale 192ms-sweep BQ25798 ADC registers (when !adc_active,
+	 * EN_HIZ=1, or right after CHRG_EN=0 + FORCE_IBATDIS discharges empty
+	 * CON8 to 0V) to mask instantaneous X2000 SADC readings.
 	 */
-	if (adc_active && vac2_mv >= 3000U &&
-	    !((state->ctrl_0 & BQ25798_EN_HIZ) && state->lsadc_ch1_mv >= 3000U &&
-	      abs((int)vac2_mv - (int)state->lsadc_ch1_mv) > 600))
+	if (ext_sadc_ok && (state->ctrl_0 & BQ25798_EN_HIZ) &&
+	    abs((int)vac2_mv - (int)state->lsadc_ch1_mv) > 600)
+		state->ext_bat_mv = state->lsadc_ch1_mv;
+	else if (adc_active && vac2_mv >= 3000U)
 		state->ext_bat_mv = vac2_mv;
-	else if (state->lsadc_ch1_mv >= 3000U)
+	else if (ext_sadc_ok)
 		state->ext_bat_mv = state->lsadc_ch1_mv;
 	else
-		state->ext_bat_mv = adc_active ? max(vac2_mv, state->lsadc_ch1_mv)
-					       : state->lsadc_ch1_mv;
+		state->ext_bat_mv = adc_active ? vac2_mv : 0U;
 
 	state->ext_bat_present = state->ac2_present || (state->ext_bat_mv >= 5000U);
 
-	if (adc_active && vbat_mv >= 3000U &&
-	    !((state->ctrl_0 & BQ25798_EN_HIZ) && state->lsadc_ch0_mv >= 3000U &&
-	      abs((int)vbat_mv - (int)state->lsadc_ch0_mv) > 600))
+	if (int_sadc_ok &&
+	    (!(state->ctrl_0 & BQ25798_CHRG_EN) ||
+	     (state->ctrl_0 & BQ25798_EN_HIZ)) &&
+	    abs((int)vbat_mv - (int)state->lsadc_ch0_mv) > 600)
+		state->int_bat_mv = state->lsadc_ch0_mv;
+	else if (adc_active && vbat_mv >= 3000U)
 		state->int_bat_mv = vbat_mv;
-	else if (state->lsadc_ch0_mv >= 3000U)
+	else if (int_sadc_ok)
 		state->int_bat_mv = state->lsadc_ch0_mv;
 	else
-		state->int_bat_mv = adc_active ? max(vbat_mv, state->lsadc_ch0_mv)
-					       : state->lsadc_ch0_mv;
+		state->int_bat_mv = adc_active ? vbat_mv : 0U;
 
 	/* Empty-bay VBAT_OVP detection (empty bay has ~0mA current, never >30mA) */
 	if ((state->ctrl_0 & BQ25798_CHRG_EN) && ibat_ma < 30 &&
@@ -1721,6 +1725,25 @@ static inline int bq25798_hw_init(struct bq25798_device *bq)
 	return bq25798_mini_2s_init(bq);
 }
 
+/*
+ * Pulse REG0F.FORCE_IBATDIS (~30 mA internal BAT discharge sink) for 20 ms
+ * after disabling CHRG_EN=0 so empty CON8 (C20+C21 = 20 uF || 502 kOhm)
+ * discharges from 8.4 V to 0 V in < 6 ms without disturbing a real 2S cell.
+ */
+static void bq25798_bleed_ibat_probe_cap(struct bq25798_device *bq)
+{
+	bq25798_set_charge_enable(bq, false);
+	if (regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+			       BQ25798_FORCE_IBATDIS,
+			       BQ25798_FORCE_IBATDIS) == 0) {
+		usleep_range(20000, 25000);
+		regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+				   BQ25798_FORCE_IBATDIS, 0);
+	} else {
+		usleep_range(20000, 25000);
+	}
+}
+
 static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 					     unsigned int *next_delay_ms)
 {
@@ -1733,15 +1756,30 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 	int ret;
 
 	ret = bq25798_get_state(bq, &state);
-	if (ret)
+	if (ret) {
+		/*
+		 * Unpowered I2C NACK (-ENXIO when VBUS=0 & VBAT=0 while X2000
+		 * runs from PWR_SYS): inhibit /CE and reset plug/probe/empty-bay
+		 * latches so the next power-up or battery insertion probes cleanly.
+		 */
+		bq25798_set_ce_gpio(bq, false);
+		WRITE_ONCE(bq->safe_regs_verified, false);
+		bq->state_valid = false;
+		bq->prev_ext_pwr_present = false;
+		bq->uvp_probe_done_for_plug = false;
+		bq->empty_bay_latched = false;
+		bq->uvp_probe_active = false;
+		bq->hold_chg_off_once = false;
 		return ret;
+	}
 
 	/*
-	 * Self-healing IC-reset check: on RF-11 boards (R26=8.2k), REG13[5]
-	 * (PWM_FREQ=750kHz) is strapped high at POR and is not cleared by
-	 * WATCHDOG or REG_RST (TI DS Table 9-29 p.76). Check resettable regs:
-	 * REG10 (VAC_OVP=12V & WD=Dis), REG18 (TS_IGNORE), REG03_04 (ICHG),
-	 * and REG14 (SFET_PRESENT & EN_IBAT), in addition to REG13[5].
+	 * Self-healing IC-reset check: USB_VA R26=6.04kOhm straps POR REG13[5]=0
+	 * (1.5MHz, overridden in SW to REG13[5]=1 750kHz for L2=2.2uH); if a
+	 * board also has RF-11 (R26=8.2kOhm), REG13[5] straps high at POR and is
+	 * not cleared by WATCHDOG or REG_RST (TI DS Table 9-29 p.76). Check all
+	 * resettable regs: REG10 (VAC_OVP=12V & WD=Dis), REG18 (TS_IGNORE),
+	 * REG03_04 (ICHG), and REG14 (SFET_PRESENT & EN_IBAT), plus REG13[5].
 	 */
 	if (!READ_ONCE(bq->safe_regs_verified) ||
 	    !(state.ctrl_4 & BQ25798_PWM_FREQ_750KHZ) ||
@@ -1754,6 +1792,11 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			 "BQ25798 reset/drift detected (REG10=0x%02X REG13=0x%02X REG14=0x%02X REG18=0x%02X ICHG=%umA), re-initializing\n",
 			 state.ctrl_1, state.ctrl_4, state.ctrl_5,
 			 state.ntc_ctrl_1, state.ichg_ma);
+		bq->prev_ext_pwr_present = false;
+		bq->uvp_probe_done_for_plug = false;
+		bq->empty_bay_latched = false;
+		bq->uvp_probe_active = false;
+		bq->hold_chg_off_once = false;
 		ret = bq25798_hw_init(bq);
 		if (ret)
 			return ret;
@@ -1935,27 +1978,43 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 	if ((state.ctrl_0 & BQ25798_CHRG_EN) && state.ibat_adc_ma < 30 &&
 	    ((state.fault_0 & BQ25798_VBAT_OVP_STAT) ||
 	     (bq->latched_fault_flag_0 & BQ25798_VBAT_OVP_STAT))) {
-		/* Empty CON8 bay hit VBAT_OVP: turn off charging and latch silent */
+		/* Empty CON8 bay hit VBAT_OVP: bleed 20 uF cap and latch silent */
 		bq->latched_fault_flag_0 &= ~BQ25798_VBAT_OVP_STAT;
 		bq->uvp_probe_active = false;
+		bq25798_bleed_ibat_probe_cap(bq);
+		state.ctrl_0 &= ~BQ25798_CHRG_EN;
 		bq->empty_bay_latched = true;
 		bq->int_bat_verified = false;
 		state.int_bat_present = false;
 		allow_charge = false;
+		hw_changed = true;
 	} else if (bq->uvp_probe_active) {
 		if (!ext_pwr_can_chg || !bq->user_charge_enable ||
 		    (state.vbat_adc_mv > 8420U && state.ibat_adc_ma < 15)) {
 			bq->uvp_probe_active = false;
+			if (state.ctrl_0 & BQ25798_CHRG_EN) {
+				bq25798_bleed_ibat_probe_cap(bq);
+				state.ctrl_0 &= ~BQ25798_CHRG_EN;
+				hw_changed = true;
+			}
 			bq->empty_bay_latched = true;
+			bq->int_bat_verified = false;
+			state.int_bat_present = false;
 			allow_charge = false;
 		} else if (time_after_eq(jiffies,
 			   bq->uvp_probe_start_jiffies + msecs_to_jiffies(220))) {
 			u32 check_mv = 0;
 
 			bq->uvp_probe_active = false;
-			bq25798_set_charge_enable(bq, false);
-			usleep_range(15000, 20000);
-			bq25798_read_u16_be(bq, BQ25798_ADC_VBAT_MSB, &check_mv);
+			bq25798_bleed_ibat_probe_cap(bq);
+			state.ctrl_0 &= ~BQ25798_CHRG_EN;
+			if (bq25798_read_sadc_battery_mv(bq, bq->int_bat_adc_ch,
+							 &check_mv, NULL) != 0) {
+				/* Fallback to ADC_VBAT only if X2000 SADC fails */
+				msleep(200);
+				bq25798_read_u16_be(bq, BQ25798_ADC_VBAT_MSB,
+						    &check_mv);
+			}
 			if (check_mv >= 4500U &&
 			    !(bq->latched_fault_flag_0 & BQ25798_VBAT_OVP_STAT)) {
 				bq->empty_bay_latched = false;
@@ -1965,6 +2024,7 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			} else {
 				bq->empty_bay_latched = true;
 				bq->int_bat_verified = false;
+				state.int_bat_present = false;
 				allow_charge = false;
 			}
 			hw_changed = true;
@@ -3841,6 +3901,11 @@ static int __maybe_unused bq25798_resume(struct device *dev)
 	mutex_lock(&bq_dev->lock);
 	WRITE_ONCE(bq_dev->suspended, false);
 	bq_dev->state_valid = false;
+	bq_dev->prev_ext_pwr_present = false;
+	bq_dev->uvp_probe_done_for_plug = false;
+	bq_dev->empty_bay_latched = false;
+	bq_dev->uvp_probe_active = false;
+	bq_dev->hold_chg_off_once = false;
 	bq_dev->soc.last_update_jiffies = 0;
 	ret = bq25798_hw_init(bq_dev);
 	if (ret) {

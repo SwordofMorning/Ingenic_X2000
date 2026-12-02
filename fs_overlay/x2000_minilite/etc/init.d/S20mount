@@ -200,11 +200,16 @@ format_ext4_dev()
 {
     local dev="$1"
     local label="$2"
+    local ext_opts="nodiscard,lazy_itable_init=1,lazy_journal_init=1"
     if command -v mke2fs >/dev/null 2>&1; then
-        mke2fs -t ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+        mke2fs -t ext4 -F -E "$ext_opts" -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -E "$ext_opts" -O ^64bit -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
             mke2fs -t ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
     elif command -v mkfs.ext4 >/dev/null 2>&1; then
-        mkfs.ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+        mkfs.ext4 -F -E "$ext_opts" -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -E "$ext_opts" -O ^64bit -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
             mkfs.ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
     else
         return 1

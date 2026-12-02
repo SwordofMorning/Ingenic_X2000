@@ -26,8 +26,10 @@ etc/init.d/S21mount_ubifs
 etc/init.d/S21mount_mmc_ext4
 etc/init.d/S22mount_mmc_fat
 
-# Vendor read-only SSH helper & Buildroot default S50sshd (replaced by S80SSH).
+# Vendor read-only SSH helper & Buildroot default S50sshd (replaced by S80SSH),
+# plus Buildroot skeleton S40network (lo is configured by S00devs; WiFi/USB by S60WiFi/S85USB).
 etc/init.d/S30cp_ssh
+etc/init.d/S40network
 etc/init.d/S50sshd
 
 # Broadcom WiFi/BT init scripts (minilite uses AIC8800D80 via S60WiFi).

@@ -86,6 +86,7 @@ USB_MODE_FILE="${USB_MODE_FILE:-/manufacturer/usb/mode}"
 USB_DEFAULT_MODE="${USB_DEFAULT_MODE:-adb_mtp_rndis_acm}"
 USB_ACTIVE_MODE_FILE="/tmp/run/usb_mode"
 USB_ASYNC_PID_FILE="/tmp/run/usb_async.pid"
+USB_BOOT_STARTED_FILE="/tmp/run/usb_boot_started"
 USB_SWITCH_LOCK="/tmp/run/usb_switching"
 USB_MUTEX_DIR="/tmp/run/usb_switch.lock"
 USB_MUTEX_PID_FILE="/tmp/run/usb_switch.lock/pid"
@@ -114,7 +115,7 @@ MANUFACTURER="${MANUFACTURER:-MINI-LITE}"
 PRODUCT="${PRODUCT:-Mini-Lite}"
 MTP_MANUFACTURER="${MTP_MANUFACTURER:-MINI-LITE}"
 MTP_PRODUCT="${MTP_PRODUCT:-Mini-Lite}"
-USB_REV="${USB_REV:-1}"
+USB_REV="${USB_REV:-2}"
 
 if [ -z "${SERIALNUMBER:-}" ]; then
     _sn=""
@@ -131,9 +132,9 @@ if [ -z "${SERIALNUMBER:-}" ]; then
 fi
 MTP_SERIAL="${MTP_SERIAL:-$SERIALNUMBER}"
 
-# Single-function VID/PIDs
-VID_RNDIS="${VID_RNDIS:-0x0525}"
-PID_RNDIS="${PID_RNDIS:-0xA4A2}"
+# Single-function VID/PIDs (0x1D6B:0x0105 avoids Linux cdc_subset 0525:a4a2 hijack)
+VID_RNDIS="${VID_RNDIS:-0x1D6B}"
+PID_RNDIS="${PID_RNDIS:-0x0105}"
 VID_NCM="${VID_NCM:-0x0525}"
 PID_NCM="${PID_NCM:-0xA4A1}"
 VID_STORAGE="${VID_STORAGE:-0x0525}"
@@ -230,8 +231,8 @@ Func_IsUsbScriptPid()
     [ -r "/proc/$pid/cmdline" ] || return 1
     cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
     case "$cmd" in
-        *S85USB*|*"$USB_SCRIPT_TAG"*) return 0 ;;
-        *)                            return 1 ;;
+        *S85USB*|*S35USB*|*"$USB_SCRIPT_TAG"*) return 0 ;;
+        *)                                     return 1 ;;
     esac
 }
 
@@ -853,7 +854,7 @@ usb_epin_path "$FFS_MTP_DIR/ep1"
 usb_epout_path "$FFS_MTP_DIR/ep2"
 usb_epint_path "$FFS_MTP_DIR/ep3"
 usb_max_packet_size 0x200
-wait 0
+wait 1
 show_hidden_files 1
 no_inotify 0
 EOF
@@ -947,8 +948,8 @@ Func_SetupAndRunMtp()
 
     mkdir -p "$FFS_MTP_DIR"
     if ! grep -q " $FFS_MTP_DIR " /proc/mounts 2>/dev/null; then
-        mount -t functionfs mtp "$FFS_MTP_DIR" 2>/dev/null || {
-            Func_Log "ERROR: mount -t functionfs mtp $FFS_MTP_DIR failed"
+        mount -t functionfs -o no_disconnect=1 mtp "$FFS_MTP_DIR" 2>/dev/null || {
+            Func_Log "ERROR: mount -t functionfs -o no_disconnect=1 mtp $FFS_MTP_DIR failed"
             return 2
         }
     fi
@@ -977,8 +978,8 @@ Func_SetupAndRunAdb()
 
     mkdir -p "$FFS_ADB_DIR"
     if ! grep -q " $FFS_ADB_DIR " /proc/mounts 2>/dev/null; then
-        mount -t functionfs adb "$FFS_ADB_DIR" 2>/dev/null || {
-            Func_Log "ERROR: mount -t functionfs adb $FFS_ADB_DIR failed"
+        mount -t functionfs -o no_disconnect=1 adb "$FFS_ADB_DIR" 2>/dev/null || {
+            Func_Log "ERROR: mount -t functionfs -o no_disconnect=1 adb $FFS_ADB_DIR failed"
             return 2
         }
     fi
@@ -1582,7 +1583,7 @@ Func_BeginSyncLock()
 
 main()
 {
-    local ret=0 async_spawned=0 lock_owned=0
+    local ret=0 async_spawned=0 lock_owned=0 ppid_cmd=""
 
     case "$ACTION" in
         -h|--help|help)
@@ -1590,6 +1591,15 @@ main()
             return 0
             ;;
         start)
+            [ -r "/proc/$PPID/cmdline" ] && ppid_cmd=$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null || true)
+            case "$ppid_cmd" in
+                *rcS*)
+                    if [ -z "$ARG2" ] && [ "$USB_SCRIPT_TAG" = "S85USB" ] && [ -f "$USB_BOOT_STARTED_FILE" ]; then
+                        Func_Log "already started at S35USB; skipping duplicate rcS start"
+                        return 0
+                    fi
+                    ;;
+            esac
             if [ -n "$ARG2" ]; then
                 Func_ValidateModeString "$ARG2" || return $?
             fi
@@ -1605,8 +1615,23 @@ main()
                     async_spawned=1
                 fi
             fi
+            if [ "$ret" -eq 0 ]; then
+                mkdir -p /tmp/run 2>/dev/null
+                : > "$USB_BOOT_STARTED_FILE" 2>/dev/null || true
+            fi
             ;;
         stop)
+            [ -r "/proc/$PPID/cmdline" ] && ppid_cmd=$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null || true)
+            rm -f "$USB_BOOT_STARTED_FILE" 2>/dev/null || true
+            case "$ppid_cmd" in
+                *rcK*)
+                    if [ "$USB_SCRIPT_TAG" = "S35USB" ] && [ ! -f "$USB_ACTIVE_MODE_FILE" ] && \
+                       [ ! -f "$USB_ASYNC_PID_FILE" ] && [ ! -d "$USB_GADGET/$GADGET_NAME" ]; then
+                        Func_Log "already stopped at S85USB; skipping duplicate rcK stop"
+                        return 0
+                    fi
+                    ;;
+            esac
             Func_BeginSyncLock || return 1
             lock_owned=1
             API_Stop

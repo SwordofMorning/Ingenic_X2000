@@ -59,7 +59,9 @@ void* io_thread(void* arg)
 		ret = mtp_incoming_packet(mtp_context);
 		if(ret < 0)
 		{
-			ctx->stop = 1;
+			if (!ctx->usb_ffs_config)
+				ctx->stop = 1;
+			break;
 		}
 	}
 

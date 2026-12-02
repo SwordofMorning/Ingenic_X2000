@@ -184,7 +184,7 @@
 &gpc {
 	vddio-sd-1v8-hog {
 		gpio-hog;
-		gpios = <0 GPIO_ACTIVE_HIGH INGENIC_GPIO_NOBIAS>;
+		gpios = <0 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
 		output-high;
 		line-name = "vddio-sd-1v8-en";
 	};
@@ -327,11 +327,10 @@
 	status = "disabled";
 };
 
-/* USB 2.0 DWC2: pure peripheral gadget (Buffer DMA, no scatter-gather DDMA, no external ID/VBUS pin) */
+/* USB 2.0 DWC2: pure peripheral gadget (hardware Descriptor-DMA, no external ID/VBUS pin) */
 &otg {
 	g-use-dma;
 	dr_mode = "peripheral";
-	device-using-dma = <1>;
 	status = "okay";
 };
 

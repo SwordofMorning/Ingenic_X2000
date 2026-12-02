@@ -767,6 +767,9 @@ int handle_ffs_ep0(usb_gadget * ctx)
 		if(ctx->wait_connection && ret == 0 )
 			continue;
 
+		if( ret < 0 && (errno == EINTR || errno == EAGAIN) )
+			continue;
+
 		if( ret <= 0 )
 			return ret;
 
@@ -776,6 +779,8 @@ int handle_ffs_ep0(usb_gadget * ctx)
 
 		if (ret < 0)
 		{
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
 			PRINT_ERROR("handle_ffs_ep0 : Read error %d (%m)", ret);
 			goto end;
 		}

@@ -11,4 +11,5 @@ tmpfs		/dev/shm		tmpfs		mode=1777,nosuid,nodev			0	0
 tmpfs		/tmp			tmpfs		size=8m,nosuid,nodev			0	0
 tmpfs		/run			tmpfs		mode=0755,nosuid,nodev			0	0
 configfs	/sys/kernel/config	configfs	defaults				0	0
+debugfs		/sys/kernel/debug	debugfs		defaults				0	0
 pstore		/sys/fs/pstore		pstore		defaults,nodev,nosuid,noexec		0	0

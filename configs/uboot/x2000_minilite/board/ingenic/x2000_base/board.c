@@ -110,42 +110,107 @@ static void x2000_bq25798_scl_hi(void)
 		udelay(1);
 }
 
-static int x2000_bq25798_i2c_tx_byte(u8 val)
+static void x2000_bq25798_i2c_start(void)
 {
+	/* Works for both initial START (bus idle) and Repeated START (SCL low) */
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	udelay(5);
+	x2000_bq25798_scl_hi();
+	udelay(4);
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	udelay(4);
+	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+}
+
+static void x2000_bq25798_i2c_stop(void)
+{
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	udelay(5);
+	x2000_bq25798_scl_hi();
+	udelay(4);
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	udelay(5);
+}
+
+static int x2000_bq25798_i2c_xfer_byte(u8 tx, u8 *rx)
+{
+	u8 in = 0;
 	int i, ack;
 
 	for (i = 7; i >= 0; i--) {
-		if ((val >> i) & 1U)
+		if ((tx >> i) & 1U)
 			writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
 		else
 			writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
 		udelay(5);
 		x2000_bq25798_scl_hi();
 		udelay(4);
+		in = (u8)((in << 1) |
+			  ((readl(GPIO_PXPIN(GPIO_PORT_C)) &
+			    BQ25798_I2C_SDA_MASK) ? 1U : 0U));
 		writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
 	}
+	/* 9th clock: release SDA to sample slave ACK (TX) or send master NACK (RX) */
 	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
 	udelay(5);
 	x2000_bq25798_scl_hi();
 	udelay(4);
 	ack = (readl(GPIO_PXPIN(GPIO_PORT_C)) & BQ25798_I2C_SDA_MASK) ? -1 : 0;
 	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	if (rx)
+		*rx = in;
 	return ack;
+}
+
+static int x2000_bq25798_i2c_write_reg(u8 reg, u8 val)
+{
+	const u8 frame[3] = { (0x6BU << 1) | 0U, reg, val };
+	int i, ret = 0;
+
+	x2000_bq25798_i2c_start();
+	for (i = 0; i < 3; i++) {
+		if (x2000_bq25798_i2c_xfer_byte(frame[i], NULL) != 0) {
+			ret = -1;
+			break;
+		}
+	}
+	x2000_bq25798_i2c_stop();
+	return ret;
+}
+
+static int x2000_bq25798_i2c_read_reg(u8 reg, u8 *val)
+{
+	x2000_bq25798_i2c_start();
+	if (x2000_bq25798_i2c_xfer_byte((0x6BU << 1) | 0U, NULL) != 0 ||
+	    x2000_bq25798_i2c_xfer_byte(reg, NULL) != 0) {
+		x2000_bq25798_i2c_stop();
+		return -1;
+	}
+	x2000_bq25798_i2c_start();
+	if (x2000_bq25798_i2c_xfer_byte((0x6BU << 1) | 1U, NULL) != 0) {
+		x2000_bq25798_i2c_stop();
+		return -1;
+	}
+	(void)x2000_bq25798_i2c_xfer_byte(0xFFU, val);
+	x2000_bq25798_i2c_stop();
+	return 0;
 }
 
 /*
  * Unlock BQ25798 (0x6B) REG10 = 0xA8 (VAC_OVP = 12V, WD_RST = 1, WATCHDOG = Dis)
+ * and lock REG13 PWM_FREQ = 1 (750 kHz for USB_VA L2 = 2.2 uH inductor, overriding
+ * R26 = 6.04 kOhm 1.5 MHz POR strap: USB VAC1 POR 0x41 -> 0x61; CON9 VAC2 POR 0x81
+ * -> 0xA1 preserving active EN_ACDRV2/EN_ACDRV1 bits [7:6] and EN_IBUS_OCP bit [0])
  * BEFORE early_gpios drives PC07 = 0 (shedding ~40 mA MS1836S load), preventing
  * a ~7.0 V CON9 bench supply from rebounding across POR 7.0 V VAC_OVP.
  * Pure open-drain GPIO on PC10 (SDA) / PC11 (SCL): PXINT=0, PXMSK=1 (X2000 GPIO
  * mode; PXMSKC would select peripheral function), PXPAT0=0, PXPD=0, PXPU=1;
  * PAT1=1 releases pin as input-pullup ('1'), PAT1=0 drives output-low ('0').
- * On 0x6B NACK (e.g. USB_VA absent), sends STOP and returns in < 100 us.
+ * On 0x6B NACK (e.g. USB_VA absent or unpowered), sends STOP and returns in < 100 us.
  */
 static void x2000_bq25798_unlock_vac_ovp(void)
 {
-	static const u8 frame[3] = { (0x6BU << 1) | 0U, 0x10U, 0xA8U };
-	int i, ok = 1;
+	u8 reg13 = 0x41U;
 
 	writel(BQ25798_I2C_PINS_MASK, GPIO_PXINTC(GPIO_PORT_C));
 	writel(BQ25798_I2C_PINS_MASK, GPIO_PXMSKS(GPIO_PORT_C));
@@ -155,27 +220,20 @@ static void x2000_bq25798_unlock_vac_ovp(void)
 	writel(BQ25798_I2C_PINS_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
 	udelay(5);
 
-	/* START: SDA high->low while SCL high, then SCL low */
-	x2000_bq25798_scl_hi();
-	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
-	udelay(4);
-	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	if (x2000_bq25798_i2c_write_reg(0x10U, 0xA8U) != 0)
+		return;
 
-	for (i = 0; i < 3; i++) {
-		if (x2000_bq25798_i2c_tx_byte(frame[i]) != 0) {
-			ok = 0;
-			break;
-		}
-	}
-
-	/* STOP: SDA low->high while SCL high */
-	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
-	udelay(5);
-	x2000_bq25798_scl_hi();
-	udelay(4);
-	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
-	if (ok)
-		udelay(20);
+	/*
+	 * Preserve live REG13[7:6] (EN_ACDRV2/EN_ACDRV1) so CON9 VAC2 (0x81 -> 0xA1)
+	 * or USB VAC1 (0x41 -> 0x61) stays uninterrupted while forcing Bit 5 = 1
+	 * (PWM_FREQ = 750 kHz), Bits [4:1] = 0, and Bit 0 = 1 (EN_IBUS_OCP).
+	 */
+	if (x2000_bq25798_i2c_read_reg(0x13U, &reg13) == 0)
+		reg13 = (u8)((reg13 & 0xC0U) | 0x21U);
+	else
+		reg13 = 0x61U;
+	(void)x2000_bq25798_i2c_write_reg(0x13U, reg13);
+	udelay(20);
 }
 
 /*
@@ -201,7 +259,7 @@ static void x2000_mb_tsin01_early_hw_init(void)
 	};
 	int i;
 
-	/* Unlock BQ25798 12V VAC_OVP BEFORE PC07 = 0 drops MS1836S load */
+	/* Unlock BQ25798 12V VAC_OVP & lock 750 kHz PWM BEFORE PC07 = 0 drops MS1836S load */
 	x2000_bq25798_unlock_vac_ovp();
 
 	/* Lock PC00 = 1 first, then CPM_EXCLK_DS[31:30] = 3 (1.8 V I/O pad mode) */

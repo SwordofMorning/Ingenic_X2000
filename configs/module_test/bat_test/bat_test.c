@@ -44,6 +44,8 @@
 #define PSY_BAT_DIR		"/sys/class/power_supply/bq25798-battery"
 #define PSY_BAT_CAP_PATH	"/sys/class/power_supply/bq25798-battery/capacity"
 #define CHG_DEV_PATH		"/dev/charge_status"
+#define BQ_I2C_BIND_PATH	"/sys/bus/i2c/drivers/bq25798-charger/bind"
+#define BQ_I2C_CLIENT_ID	"6-006b"
 
 /* Authoritative X2000H MB-TSIN01 schematic SADC mapping (#35): AUX1=INT, AUX0=EXT */
 #define SADC_INT_CH		1
@@ -345,6 +347,33 @@ static int run_insmod_ko(const char *ko_path)
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
+static bool is_bq25798_module_loaded(void)
+{
+	char buf[4096];
+
+	if (access(BQ_I2C_BIND_PATH, F_OK) == 0)
+		return true;
+	if (read_text_file("/proc/modules", buf, sizeof(buf)) == 0) {
+		if (strncmp(buf, "bq25798_charger ", 16) == 0 ||
+		    strstr(buf, "\nbq25798_charger ") != NULL)
+			return true;
+	}
+	return false;
+}
+
+static void try_bind_bq25798_i2c(void)
+{
+	int fd = open(BQ_I2C_BIND_PATH, O_WRONLY);
+
+	if (fd < 0)
+		return;
+	/* Ignore EBUSY (already bound) and ENODEV/ENXIO (unpowered) gracefully */
+	if (write(fd, BQ_I2C_CLIENT_ID, strlen(BQ_I2C_CLIENT_ID)) < 0) {
+		/* Graceful no-op */
+	}
+	close(fd);
+}
+
 static void maybe_autoload_bq25798_ko(void)
 {
 	char ko_path[512];
@@ -352,10 +381,22 @@ static void maybe_autoload_bq25798_ko(void)
 
 	if (has_bq25798_sysfs() || geteuid() != 0)
 		return;
-	if (locate_bq25798_ko(ko_path, sizeof(ko_path)) != 0)
-		return;
 
-	(void)run_insmod_ko(ko_path);
+	if (!is_bq25798_module_loaded()) {
+		if (locate_bq25798_ko(ko_path, sizeof(ko_path)) != 0)
+			return;
+		(void)run_insmod_ko(ko_path);
+	}
+
+	/*
+	 * If bq25798_charger.ko was loaded while BQ25798 had VBUS=0 & VBAT=0
+	 * (unpowered on bench PWR_SYS), i2c_add_driver() succeeded so the module
+	 * stays in /proc/modules while 6-006b remained unbound. Trigger I2C bind
+	 * once VBUS/battery power arrives.
+	 */
+	if (!has_bq25798_sysfs() && access(BQ_I2C_BIND_PATH, F_OK) == 0)
+		try_bind_bq25798_i2c();
+
 	for (i = 0; i < 12; i++) {
 		if (has_bq25798_sysfs())
 			break;

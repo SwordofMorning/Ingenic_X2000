@@ -1,0 +1,167 @@
+[PATCH] adbd: keep FunctionFS ep0 open across usb_ffs_kick()
+
+In Linux FunctionFS (f_fs.c), closing all open endpoint fds (including ep0)
+transitions ffs->state to FFS_DEACTIVATED / FFS_CLOSING, and reopening ep0
+invokes ffs_data_reset() -> unregister_gadget_item(), unbinding the entire
+composite USB gadget (UDC becomes "").
+
+Keep h->control (ep0) open across usb_ffs_kick() and only close/reopen
+h->bulk_out (ep1) and h->bulk_in (ep2) on USB disconnect/reconnect.
+---
+--- a/core/adbd/usb_linux_client.c
++++ b/core/adbd/usb_linux_client.c
+@@ -271,49 +271,63 @@
+ {
+     ssize_t ret;
+ 
+-    D("OPENING %s\n", USB_FFS_ADB_EP0);
+-    h->control = adb_open(USB_FFS_ADB_EP0, O_RDWR);
+     if (h->control < 0) {
+-        D("[ %s: cannot open control endpoint: errno=%d]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
+-    }
++        D("OPENING %s\n", USB_FFS_ADB_EP0);
++        h->control = adb_open(USB_FFS_ADB_EP0, O_RDWR);
++        if (h->control < 0) {
++            D("[ %s: cannot open control endpoint: errno=%d]\n", USB_FFS_ADB_EP0, errno);
++            goto err;
++        }
+ 
+-    ret = adb_write(h->control, &descriptors, sizeof(descriptors));
+-    if (ret < 0) {
+-        D("[ %s: write descriptors failed: errno=%d ]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
+-    }
++        ret = adb_write(h->control, &descriptors, sizeof(descriptors));
++        if (ret < 0) {
++            D("[ %s: write descriptors failed: errno=%d ]\n", USB_FFS_ADB_EP0, errno);
++            goto err;
++        }
+ 
+-    ret = adb_write(h->control, &strings, sizeof(strings));
+-    if (ret < 0) {
+-        D("[ %s: writing strings failed: errno=%d]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
++        ret = adb_write(h->control, &strings, sizeof(strings));
++        if (ret < 0) {
++            D("[ %s: writing strings failed: errno=%d]\n", USB_FFS_ADB_EP0, errno);
++            goto err;
++        }
+     }
+ 
+     h->bulk_out = adb_open(USB_FFS_ADB_OUT, O_RDWR);
+     if (h->bulk_out < 0) {
+         D("[ %s: cannot open bulk-out ep: errno=%d ]\n", USB_FFS_ADB_OUT, errno);
+-        goto err;
++        goto err_bulk;
+     }
+ 
+     h->bulk_in = adb_open(USB_FFS_ADB_IN, O_RDWR);
+     if (h->bulk_in < 0) {
+         D("[ %s: cannot open bulk-in ep: errno=%d ]\n", USB_FFS_ADB_IN, errno);
+-        goto err;
++        goto err_bulk;
+     }
+ 
+     return;
+ 
++err_bulk:
++    if (h->bulk_in >= 0) {
++        adb_close(h->bulk_in);
++        h->bulk_in = -1;
++    }
++    if (h->bulk_out >= 0) {
++        adb_close(h->bulk_out);
++        h->bulk_out = -1;
++    }
++    if (errno != ENOENT)
++        return;
++
+ err:
+-    if (h->bulk_in > 0) {
++    if (h->bulk_in >= 0) {
+         adb_close(h->bulk_in);
+         h->bulk_in = -1;
+     }
+-    if (h->bulk_out > 0) {
++    if (h->bulk_out >= 0) {
+         adb_close(h->bulk_out);
+         h->bulk_out = -1;
+     }
+-    if (h->control > 0) {
++    if (h->control >= 0) {
+         adb_close(h->control);
+         h->control = -1;
+     }
+@@ -327,15 +341,19 @@
+     while (1) {
+         // wait until the USB device needs opening
+         adb_mutex_lock(&usb->lock);
+-        while (usb->control != -1)
++        while (usb->control != -1 && usb->bulk_in != -1 && usb->bulk_out != -1)
+             adb_cond_wait(&usb->notify, &usb->lock);
+         adb_mutex_unlock(&usb->lock);
+ 
+         while (1) {
++            adb_mutex_lock(&usb->lock);
+             init_functionfs(usb);
+ 
+-            if (usb->control >= 0)
++            if (usb->control >= 0 && usb->bulk_in >= 0 && usb->bulk_out >= 0) {
++                adb_mutex_unlock(&usb->lock);
+                 break;
++            }
++            adb_mutex_unlock(&usb->lock);
+ 
+             adb_sleep_ms(1000);
+         }
+@@ -422,19 +440,29 @@
+ {
+     int err;
+ 
+-    err = ioctl(h->bulk_in, FUNCTIONFS_CLEAR_HALT);
+-    if (err < 0)
+-        D("[ kick: source (fd=%d) clear halt failed (%d) ]", h->bulk_in, errno);
+-
+-    err = ioctl(h->bulk_out, FUNCTIONFS_CLEAR_HALT);
+-    if (err < 0)
+-        D("[ kick: sink (fd=%d) clear halt failed (%d) ]", h->bulk_out, errno);
++    if (h->bulk_in >= 0) {
++        err = ioctl(h->bulk_in, FUNCTIONFS_CLEAR_HALT);
++        if (err < 0)
++            D("[ kick: source (fd=%d) clear halt failed (%d) ]", h->bulk_in, errno);
++    }
++
++    if (h->bulk_out >= 0) {
++        err = ioctl(h->bulk_out, FUNCTIONFS_CLEAR_HALT);
++        if (err < 0)
++            D("[ kick: sink (fd=%d) clear halt failed (%d) ]", h->bulk_out, errno);
++    }
+ 
++    // Keep ep0 (h->control) open across kicks so FunctionFS never enters
++    // FFS_DEACTIVATED / unregister_gadget_item() and unbinds the composite UDC.
+     adb_mutex_lock(&h->lock);
+-    adb_close(h->control);
+-    adb_close(h->bulk_out);
+-    adb_close(h->bulk_in);
+-    h->control = h->bulk_out = h->bulk_in = -1;
++    if (h->bulk_out >= 0) {
++        adb_close(h->bulk_out);
++        h->bulk_out = -1;
++    }
++    if (h->bulk_in >= 0) {
++        adb_close(h->bulk_in);
++        h->bulk_in = -1;
++    }
+ 
+     // notify usb_ffs_open_thread that we are disconnected
+     adb_cond_signal(&h->notify);
+@@ -456,7 +484,7 @@
+ 
+     h->control  = -1;
+     h->bulk_out = -1;
+-    h->bulk_out = -1;
++    h->bulk_in  = -1;
+ 
+     adb_cond_init(&h->notify, 0);
+     adb_mutex_init(&h->lock, 0);
