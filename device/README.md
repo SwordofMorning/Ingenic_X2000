@@ -1,6 +1,6 @@
-# 烧录说明（Darwin_X2000_V2.1.1 / X2000H / SPI-NAND）
+# 烧录说明（Darwin_X2000_V2.1.1 SPI-NAND & x2000_minilite eMMC）
 
-> **说明**：本文档针对默认产品 `darwin_v211`（SPI-NAND）；`x2000_minilite`（64 GB eMMC）交付物位于 `build/release/x2000_minilite/`（分区表见同目录 `partitions.tab` 与 `docs/target/TODO_X2000_MINILITE_PORTING.md`）。
+> **说明**：第 0–7 节针对 `darwin_v211`（SPI-NAND）；**`x2000_minilite`（A-PCB-MB-TSIN01 / 64 GB eMMC）请直接参见[第 8 节](#8-x2000_minilite64-gb-emmc烧录与台架上电说明)**（交付物位于 `build/release/x2000_minilite/`，含一键配置 `vot_x2000h_minilite.cfg` 与 `partitions.tab`）。
 
 ## 0. 交付物
 
@@ -124,5 +124,61 @@ cat /etc/init.d/S4*wifi*         # 无线启动脚本
 - 板端→主机的 `ping` 可能不通，这是 Windows 防火墙默认丢弃入站 ICMP，不代表链路有问题：
   判断链路更可靠的依据是 ARP 是否解析（`cat /proc/net/arp`，`usbncm0` 上应能看到主机的
   `169.254.x.x` 与其 MAC）以及网卡收发计数是否在增长。
+
+---
+
+## 8. `x2000_minilite`（64 GB eMMC）烧录与台架上电说明
+
+### 8.1 交付物与 Cloner 配置（`vot_x2000h_minilite.cfg`）
+
+`./build.sh all && ./build.sh release` 生成 `build/release/x2000_minilite/`：
+
+| 文件 | GPT 分区 / 偏移 | 镜像大小 | 说明 |
+|------|-----------------|----------|------|
+| `vot_x2000h_minilite.cfg` | — | ~3 KB | Windows Cloner `2.5.43` 专用配置（CRLF，12 条 `policy` 与 `partitions.tab` 100% 对齐，`LPDDR3_NK6CL256M16DKX-H1` 512 MB，`ops="6,2,0"` 写 eMMC UDA） |
+| `u-boot-with-spl-mbr-gpt.bin` | `0x0`（MBR+GPT+`xboot`） | ~287 KB | 含 Protective MBR、15 分区主 GPT、SPL（早启解锁 `BQ25798 REG10=0xA8` `12V VAC_OVP`）与 U-Boot |
+| `logo.img` | `logo`（`0x1000000`） | 2 MB | 开机 Logo（零填充至 2 MB） |
+| `misc.bin` | `misc`（`0x1800000`） | 64 KB | 3 域 A/B 启动控制块（出厂默认 Slot A 就绪） |
+| `xImage` | `kernel_a`（`0x2000000`） | ~5.1 MB | Linux 5.10.186 内核镜像 |
+| `rootfs.ext4` | `rootfs_a`（`0x3000000`） | 128 MB | 可写 ext4 根文件系统（`root` / `cdjp123`） |
+| `app.ext4` | `app_a`（`0x13000000`） | **32 MB**（GPT 256 MB） | 出厂紧凑镜像；首次启动由 `S20mount` 调用 `/sbin/resize2fs` 自动无损扩容至 **256 MB** |
+| `resource.ext4` | `resource_a`（`0x33000000`） | **32 MB**（GPT 256 MB） | 出厂紧凑镜像；首次启动自动扩容至 **256 MB**（若出厂全盘空 `0x00`/`0xFF` 且无已确认回退槽，亦自动格式化为 ext4 挂载） |
+| `manufacturer.ext4` | `manufacturer`（`0x53000000`） | 16 MB | 产线标定/持久化配置分区 |
+
+> **为什么 `app.ext4` / `resource.ext4` 默认打包为 32 MB？**
+> Windows 版 `cloner-2.5.43` 的 `core.exe` 为 32 位进程（2 GiB 虚拟地址上限）。开启 `read_back_chk=1` 连续烧录两个 256 MB 空镜像会在第 7 项 `resource_a` 触发 `malloc` 堆耗尽并秒报 `"0:0:6:7:INIT ERR;"`。缩减为 32 MB 后，全量烧录总载荷从 **~664 MiB 降至 ~216 MiB（-67%）**，彻底消除 `INIT ERR` 并大幅缩短产线烧录耗时；后续若构建阶段 `/app` 或 `/resource` 实际文件超过 32 MB，`scripts/pack_images.sh` 会自动按需增大镜像直至 256 MB GPT 分区上限。
+
+**Cloner 烧录步骤**：
+1. 将 `build/release/x2000_minilite/` 全部文件拷贝至 Windows 目录 `D:\_Workspace_\07_ingenic\image\x2000_minilite\`（或将 `vot_x2000h_minilite.cfg` 拷入 Cloner `configs\x2000\` 并在 GUI `POLICY` 页统一修改镜像目录）。
+2. 打开 Cloner 加载 `vot_x2000h_minilite.cfg`，点击 **Start**。
+3. **进入 USB 烧录模式**：按住 **`SW2`（MENU 键）** 不放，通过 `USB_VA` 板 Type-C 口（`JP1`）连接电脑并上电，识别到设备开始 `boot` 阶段后松开 `SW2`。
+
+### 8.2 台架稳压源供电规范（`CON9` vs `CON8`）与按键开机（`SW4 >= 3s`）
+
+`A-PCB-JK-THG02-USB_VA` 板提供两路电池输入，硬件特性截然不同：
+
+- **外置 18650 电池仓接口 `CON9`（`VBAT_OUT` → `BQ25798` `Pin 8 VAC2`，经背靠背 `Q5/Q6` 供电）**：
+  - `BQ25798` 硬件上电复位（POR）默认 **`VAC_OVP = 7.0V`（实测触发带 `6.7V – 7.3V`）**，仅当 BootROM 加载 SPL 执行 `spl_board_init()` 首条指令写入 `REG10 = 0xA8` 后才切换为 `12V VAC_OVP`。
+  - **台架稳压源接 `CON9` 冷启动时必须设为 `< 6.7V`（推荐 `6.5V`，范围 `6.4V – 6.6V`）**！切勿直接设在 `7.0V`（否则在进入 SPL 前即落入 `6.7V – 7.3V` OVP 区间导致 `ACDRV2` 拒开或负载跳变关断 `PWR_SYS`）。SPL 启动后即可正常承受最高 `8.4V` 的双节锂电电压。
+- **内置 16340 电池座 `CON8`（`BAT_IN` → `Q9` Ship FET → `BQ25798` `BAT1/2`）**：
+  - 走内部电池直通路径，**不受 `7.0V` `VAC_OVP` 限制**，稳压源可直接设定 **`7.4V – 8.4V`（推荐 `7.6V – 8.0V`）**。
+- **开机按键 `SW4`（PWR 键）长按 `>= 3 秒`**：
+  - 转接板 `BT1` 纽扣电池维持 X2000 RTC 域，Cloner 烧录断电后芯片自动进入掉电休眠（`HCR.PD = 1`，`RTC_PWRON = 0V`）；在首次启动 SPL 将 `RTC_HWFCR` 固定为 `1000 ms` 前，硬件 `HWFCR` 上电随机值最长可达 `2.0s`。**首次按 `SW4` 开机请持续按住至少 `3 秒`**，待电源轨完全锁存后再松手。
+
+### 8.3 调试串口接线（`USB_VA CON5` `ARM调试接口`，`115200 8N1`）
+
+- 物理接口：`A-PCB-JK-THG02-USB_VA` 板 **`CON5`**（`wafer0.8mm 4P H`，经 `U1 MS4553S` 双向隔离器连接核心板 X2000 `UART3` `PC26/PC25`）。
+- 串口参数：**`115200 8N1`，无硬件流控**（注意：`x2000_minilite` 波特率固定为 **`115200`**，并非 `darwin_v211` 的 `3000000`）。
+- **`CON5` 引脚定义与接线**（600-DPI 原理图 `A-PCB-JK-THG02-USB_VA.pdf` p.3 核对确认；注意与旧款 Hi3556/Hi3559 Mini-Lite 调试线相比 **Pin 1/2 TX/RX 已对调**，旧线直接插会出现 0 字节无输出）：
+
+| `CON5` 引脚 | 原理图网络名 | 方向（相对单板 X2000） | 宿主机 USB-TTL 接法 |
+|-------------|--------------|------------------------|---------------------|
+| **Pin 1** | `UART_TX`（← `DEBUG_UART0_TX` ← `PC26`） | 单板 **TXD 输出** | 接 USB-TTL **`RXD`** |
+| **Pin 2** | `UART_RX`（→ `DEBUG_UART0_RX` → `PC25`） | 单板 **RXD 输入** | 接 USB-TTL **`TXD`** |
+| **Pin 3** | `GND`（与固定焊盘 `5=P1`、`6=P2` 共地） | 信号地 | 接 USB-TTL **`GND`** |
+| **Pin 4** | `3V3`（受 `PWR_SEQ0` 控制的系统 `3.3V`） | 板载电源输出 | **悬空 NC（严禁接 USB-TTL 的 VCC！）** |
+
+- **免串口快速验活**：正常开机进入 Linux 后将 USB Type-C（`JP1`，不按 `SW2`）直插电脑，主机会枚举出 **`VOT X2000 Board`**（MTP 存储 + `CDC-NCM` 网卡 `169.254.9.168`，可直接 `ssh root@169.254.9.168`，口令 `cdjp123`）。
+
 
 

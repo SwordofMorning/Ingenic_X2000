@@ -96,6 +96,88 @@ static void x2000_rtc_write_reg(unsigned int off, unsigned int val)
 	x2000_rtc_wait_wrdy();
 }
 
+#define BQ25798_I2C_SDA_MASK		(1U << 10) /* PC10: I2C0_SDA_3V3 */
+#define BQ25798_I2C_SCL_MASK		(1U << 11) /* PC11: I2C0_SCL_3V3 */
+#define BQ25798_I2C_PINS_MASK		(BQ25798_I2C_SDA_MASK | BQ25798_I2C_SCL_MASK)
+
+static void x2000_bq25798_scl_hi(void)
+{
+	int t = 20;
+
+	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	while (!(readl(GPIO_PXPIN(GPIO_PORT_C)) & BQ25798_I2C_SCL_MASK) &&
+	       --t > 0)
+		udelay(1);
+}
+
+static int x2000_bq25798_i2c_tx_byte(u8 val)
+{
+	int i, ack;
+
+	for (i = 7; i >= 0; i--) {
+		if ((val >> i) & 1U)
+			writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+		else
+			writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+		udelay(5);
+		x2000_bq25798_scl_hi();
+		udelay(4);
+		writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	}
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	udelay(5);
+	x2000_bq25798_scl_hi();
+	udelay(4);
+	ack = (readl(GPIO_PXPIN(GPIO_PORT_C)) & BQ25798_I2C_SDA_MASK) ? -1 : 0;
+	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	return ack;
+}
+
+/*
+ * Unlock BQ25798 (0x6B) REG10 = 0xA8 (VAC_OVP = 12V, WD_RST = 1, WATCHDOG = Dis)
+ * BEFORE early_gpios drives PC07 = 0 (shedding ~40 mA MS1836S load), preventing
+ * a ~7.0 V CON9 bench supply from rebounding across POR 7.0 V VAC_OVP.
+ * Pure open-drain GPIO on PC10 (SDA) / PC11 (SCL): PXINT=0, PXMSK=1 (X2000 GPIO
+ * mode; PXMSKC would select peripheral function), PXPAT0=0, PXPD=0, PXPU=1;
+ * PAT1=1 releases pin as input-pullup ('1'), PAT1=0 drives output-low ('0').
+ * On 0x6B NACK (e.g. USB_VA absent), sends STOP and returns in < 100 us.
+ */
+static void x2000_bq25798_unlock_vac_ovp(void)
+{
+	static const u8 frame[3] = { (0x6BU << 1) | 0U, 0x10U, 0xA8U };
+	int i, ok = 1;
+
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXINTC(GPIO_PORT_C));
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXMSKS(GPIO_PORT_C));
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXPAT0C(GPIO_PORT_C));
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXPDC(GPIO_PORT_C));
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXPUS(GPIO_PORT_C));
+	writel(BQ25798_I2C_PINS_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	udelay(5);
+
+	/* START: SDA high->low while SCL high, then SCL low */
+	x2000_bq25798_scl_hi();
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	udelay(4);
+	writel(BQ25798_I2C_SCL_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+
+	for (i = 0; i < 3; i++) {
+		if (x2000_bq25798_i2c_tx_byte(frame[i]) != 0) {
+			ok = 0;
+			break;
+		}
+	}
+
+	/* STOP: SDA low->high while SCL high */
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1C(GPIO_PORT_C));
+	udelay(5);
+	x2000_bq25798_scl_hi();
+	udelay(4);
+	writel(BQ25798_I2C_SDA_MASK, GPIO_PXPAT1S(GPIO_PORT_C));
+	if (ok)
+		udelay(20);
+}
+
 /*
  * Shared early hardware safety initialization for A-PCB-MB-TSIN01.
  * Runs in both SPL (spl_board_init) and U-Boot proper (board_early_init_f).
@@ -118,6 +200,9 @@ static void x2000_mb_tsin01_early_hw_init(void)
 		{ GPIO_PORT_E,  2, 0 }, /* PE02 = 0: WiFi 1.8V rail default off */
 	};
 	int i;
+
+	/* Unlock BQ25798 12V VAC_OVP BEFORE PC07 = 0 drops MS1836S load */
+	x2000_bq25798_unlock_vac_ovp();
 
 	/* Lock PC00 = 1 first, then CPM_EXCLK_DS[31:30] = 3 (1.8 V I/O pad mode) */
 	gpio_port_direction_output(early_gpios[0].port, early_gpios[0].pin,

@@ -143,7 +143,9 @@ load_product() {
     : "${ROOT_PASSWORD_SALT:=$PRODUCT}"
     : "${ROOTFS_SIZE:=}"
     : "${APP_SIZE:=}"
+    : "${APP_PART_MAX:=}"
     : "${RESOURCE_SIZE:=}"
+    : "${RESOURCE_PART_MAX:=}"
     : "${MANUFACTURER_SIZE:=}"
     : "${LOGO_SRC:=}"
     : "${LOGO_SIZE:=2M}"
@@ -1408,7 +1410,9 @@ pack_images() {
         ROOT_PASSWORD_HASH="$pw_hash" \
         ROOTFS_SIZE="$ROOTFS_SIZE" \
         APP_SIZE="$APP_SIZE" \
+        APP_PART_MAX="$APP_PART_MAX" \
         RESOURCE_SIZE="$RESOURCE_SIZE" \
+        RESOURCE_PART_MAX="$RESOURCE_PART_MAX" \
         MANUFACTURER_SIZE="$MANUFACTURER_SIZE" \
         LOGO_SRC="$logo_src" \
         LOGO_SIZE="$LOGO_SIZE" \
@@ -1531,6 +1535,10 @@ do_release() {
         fi
         if [ -n "$ptab" ] && [ -f "$ptab" ]; then
             cp -f "$ptab" "$rel/partitions.tab"
+        fi
+        # Bundle authoritative Cloner configuration for x2000_minilite if present
+        if [ "$PRODUCT" = "x2000_minilite" ] && [ -f "$REPO_ROOT/device/vot_x2000h_minilite.cfg" ]; then
+            cp -f "$REPO_ROOT/device/vot_x2000h_minilite.cfg" "$rel/vot_x2000h_minilite.cfg"
         fi
         layout_note="eMMC GPT (see partitions.tab)"
     else

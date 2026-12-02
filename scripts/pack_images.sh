@@ -28,8 +28,10 @@
  #         ROOT_PASSWORD_HASH  crypt(3) SHA-512 hash installed as field 2 of
  #                             the root line in /etc/shadow (mode 0600)
  #         ROOTFS_SIZE         fallback eMMC rootfs.ext4 size (default: 128M)
- #         APP_SIZE            eMMC app.ext4 size (default: 256M)
- #         RESOURCE_SIZE       eMMC resource.ext4 size (default: 256M)
+ #         APP_SIZE            initial eMMC app.ext4 size (default: 32M; S20mount expands to GPT size)
+ #         APP_PART_MAX        eMMC app_{a,b} GPT partition cap for auto-grow (default: 256M)
+ #         RESOURCE_SIZE       initial eMMC resource.ext4 size (default: 32M; S20mount expands to GPT size)
+ #         RESOURCE_PART_MAX   eMMC resource_{a,b} GPT partition cap for auto-grow (default: 256M)
  #         MANUFACTURER_SIZE   eMMC manufacturer.ext4 size (default: 16M)
  #         ALLOW_EXT4_AUTOGROW set to 1 to allow ext4 auto-grow past GPT cap (default: 0, hard error)
  #         LOGO_SRC            optional path to boot logo JPEG
@@ -48,8 +50,10 @@ PRODUCT="${PRODUCT:-}"
 REPO_ROOT="${REPO_ROOT:-}"
 FS_OVERLAY="${FS_OVERLAY:-}"
 ROOTFS_SIZE="${ROOTFS_SIZE:-128M}"
-APP_SIZE="${APP_SIZE:-256M}"
-RESOURCE_SIZE="${RESOURCE_SIZE:-256M}"
+APP_SIZE="${APP_SIZE:-32M}"
+APP_PART_MAX="${APP_PART_MAX:-256M}"
+RESOURCE_SIZE="${RESOURCE_SIZE:-32M}"
+RESOURCE_PART_MAX="${RESOURCE_PART_MAX:-256M}"
 MANUFACTURER_SIZE="${MANUFACTURER_SIZE:-16M}"
 LOGO_SRC="${LOGO_SRC:-}"
 LOGO_SIZE="${LOGO_SIZE:-2M}"
@@ -104,12 +108,14 @@ size_to_kb() {
 
 # Resolve a safe mkfs.ext4 size argument (always with explicit M/K suffix so
 # -b 4096 never misinterprets a bare integer as 4K block count) and ensure it
-# fits du -sk "$dir" plus ext4 journal/metadata headroom.
+# fits du -sk "$dir" plus ext4 journal/metadata headroom, auto-growing from a
+# compact initial size (e.g. 32M) up to max_cap (e.g. 256M GPT partition cap).
 fit_ext4_size_arg() {
     dir="$1"
     requested="$2"
     fallback="$3"
     name="$4"
+    max_cap="${5:-}"
 
     req_kb="$(size_to_kb "$requested")"
     if [ -z "$req_kb" ]; then
@@ -119,6 +125,11 @@ fit_ext4_size_arg() {
         req_kb=131072
     fi
 
+    cap_kb="$(size_to_kb "$max_cap")"
+    if [ -z "$cap_kb" ] || [ "$cap_kb" -lt "$req_kb" ]; then
+        cap_kb="$req_kb"
+    fi
+
     used_kb="$(du -sk "$dir" | awk '{print $1}')"
     [ -n "$used_kb" ] || used_kb=0
 
@@ -126,7 +137,7 @@ fit_ext4_size_arg() {
     # plus ~5% block/inode metadata headroom (allows ~102.8M content in 128M rootfs.ext4).
     if [ "$req_kb" -lt 131072 ]; then
         min_kb=$((used_kb + used_kb / 20 + 6144))
-        if [ "$min_kb" -ge 131072 ]; then
+        if [ "$min_kb" -ge 131072 ] || [ $(( (min_kb + 4095) / 4096 * 4096 )) -ge 131072 ]; then
             min_kb=$((used_kb + used_kb / 20 + 20480))
         fi
     else
@@ -135,13 +146,18 @@ fit_ext4_size_arg() {
 
     if [ "$req_kb" -lt "$min_kb" ]; then
         final_mb=$(( (min_kb + 4095) / 4096 * 4 ))
+        final_kb=$((final_mb * 1024))
         used_mb=$(( (used_kb + 1023) / 1024 ))
         req_mb=$(( (req_kb + 1023) / 1024 ))
-        if [ "${ALLOW_EXT4_AUTOGROW:-0}" = "1" ]; then
-            warn "$name content (~${used_mb}M) exceeds requested size (${req_mb}M); auto-sizing to ${final_mb}M (ALLOW_EXT4_AUTOGROW=1)"
+        cap_mb=$(( (cap_kb + 1023) / 1024 ))
+        if [ "$final_kb" -le "$cap_kb" ]; then
+            warn "$name content (~${used_mb}M) exceeds initial size (${req_mb}M); auto-growing to ${final_mb}M (GPT cap ${cap_mb}M)"
+            printf '%sM' "$final_mb"
+        elif [ "${ALLOW_EXT4_AUTOGROW:-0}" = "1" ]; then
+            warn "$name content (~${used_mb}M) exceeds GPT cap (${cap_mb}M); auto-sizing to ${final_mb}M (ALLOW_EXT4_AUTOGROW=1)"
             printf '%sM' "$final_mb"
         else
-            echo "ERROR: $name content (~${used_mb}M + ext4 metadata/journal requires >=${final_mb}M) exceeds GPT partition cap (${req_mb}M)" >&2
+            echo "ERROR: $name content (~${used_mb}M + ext4 metadata/journal requires >=${final_mb}M) exceeds GPT partition cap (${cap_mb}M)" >&2
             echo "ERROR: prune content, raise the partition size in partitions.tab/defconfig, or set ALLOW_EXT4_AUTOGROW=1 to override" >&2
             exit 1
         fi
@@ -466,8 +482,8 @@ if [ "$want_ext4" = "1" ]; then
     [ -n "$br_ext2_label" ] || br_ext2_label="rootfs"
 
     rootfs_size_arg="$(fit_ext4_size_arg "$STAGE" "$br_ext2_size" "$ROOTFS_SIZE" "rootfs.ext4")"
-    app_size_arg="$(fit_ext4_size_arg "$STAGE_PARTS/app" "$APP_SIZE" "256M" "app.ext4")"
-    res_size_arg="$(fit_ext4_size_arg "$STAGE_PARTS/resource" "$RESOURCE_SIZE" "256M" "resource.ext4")"
+    app_size_arg="$(fit_ext4_size_arg "$STAGE_PARTS/app" "$APP_SIZE" "32M" "app.ext4" "$APP_PART_MAX")"
+    res_size_arg="$(fit_ext4_size_arg "$STAGE_PARTS/resource" "$RESOURCE_SIZE" "32M" "resource.ext4" "$RESOURCE_PART_MAX")"
     mfr_size_arg="$(fit_ext4_size_arg "$STAGE_PARTS/manufacturer" "$MANUFACTURER_SIZE" "16M" "manufacturer.ext4")"
 
     log "rootfs.ext4 (size=$rootfs_size_arg label=$br_ext2_label tool=$mkfs_ext4)"
