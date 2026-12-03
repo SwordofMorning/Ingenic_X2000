@@ -1,0 +1,68 @@
+#!/bin/sh
+##
+ # @file S82app
+ # @brief Optional /app startup hook for X2000H Mini-Lite.
+ #
+ # @note Stage 1 (Month 1 Scope Boundary): unified application daemon is disabled
+ #       by default; verification uses standalone CLI tools under /usr/bin and
+ #       /root/test/. Set STAGE1_APP_ENABLE=1 or create /app/.enable_autostart
+ #       to invoke an optional /app/rcS hook explicitly.
+ #
+ # Usage: S82app {start|stop|restart|status}
+ #
+
+STAGE1_APP_ENABLE="${STAGE1_APP_ENABLE:-0}"
+APP_HOOK="/app/rcS"
+
+do_start()
+{
+    if [ "$STAGE1_APP_ENABLE" != "1" ] && [ ! -f /app/.enable_autostart ]; then
+        echo "[S82app] Stage 1 baseline: unified app daemon disabled (no-op; standalone tools in /root/test/)"
+        return 0
+    fi
+
+    if [ -x "$APP_HOOK" ]; then
+        "$APP_HOOK" start >/dev/null 2>&1 &
+        echo "[S82app] executed $APP_HOOK start"
+    elif [ -f "$APP_HOOK" ]; then
+        sh "$APP_HOOK" start >/dev/null 2>&1 &
+        echo "[S82app] executed sh $APP_HOOK start"
+    else
+        echo "[S82app] no $APP_HOOK found, skipping"
+    fi
+    return 0
+}
+
+do_stop()
+{
+    if [ -x "$APP_HOOK" ]; then
+        "$APP_HOOK" stop 2>/dev/null || true
+    elif [ -f "$APP_HOOK" ]; then
+        sh "$APP_HOOK" stop 2>/dev/null || true
+    fi
+    echo "[S82app] stopped"
+    return 0
+}
+
+do_status()
+{
+    if [ "$STAGE1_APP_ENABLE" != "1" ] && [ ! -f /app/.enable_autostart ]; then
+        echo "[S82app] Stage 1 mode: DISABLED (no unified app daemon)"
+    elif [ -f "$APP_HOOK" ]; then
+        echo "[S82app] hook present: $APP_HOOK"
+    else
+        echo "[S82app] no /app startup hook installed"
+    fi
+    return 0
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

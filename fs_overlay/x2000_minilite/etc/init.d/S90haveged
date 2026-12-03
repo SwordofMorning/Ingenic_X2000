@@ -1,0 +1,120 @@
+#!/bin/sh
+##
+ # @file S90haveged
+ # @brief Entropy daemon / persistent random-seed manager for X2000H Mini-Lite.
+ #
+ # @note If /usr/sbin/haveged exists, starts '/usr/sbin/haveged -w 1024'.
+ #       Otherwise (offline Stage 1 build without haveged):
+ #         - start: restores /manufacturer/random-seed into /dev/urandom, mixes
+ #                  system timing, sysfs/eMMC/MAC/pstore/interrupts entropy into
+ #                  /dev/urandom, and refreshes /manufacturer/random-seed.
+ #         - stop : saves 512 bytes from /dev/urandom to /manufacturer/random-seed.
+ #
+ # Usage: S90haveged {start|stop|restart|status}
+ #
+
+HAVEGED_BIN="/usr/sbin/haveged"
+SEED_FILE="${SEED_FILE:-/manufacturer/random-seed}"
+SEED_BYTES=512
+
+save_random_seed()
+{
+    local dir old_umask
+    [ -r /dev/urandom ] || return 0
+    if ! grep -q " /manufacturer " /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    dir=$(dirname "$SEED_FILE")
+    mkdir -p "$dir" 2>/dev/null || return 0
+
+    old_umask=$(umask)
+    umask 077
+    if dd if=/dev/urandom of="${SEED_FILE}.tmp" bs="$SEED_BYTES" count=1 2>/dev/null; then
+        chmod 600 "${SEED_FILE}.tmp" 2>/dev/null || true
+        mv -f "${SEED_FILE}.tmp" "$SEED_FILE" 2>/dev/null || true
+        sync
+    else
+        rm -f "${SEED_FILE}.tmp" 2>/dev/null || true
+    fi
+    umask "$old_umask"
+}
+
+mix_system_entropy()
+{
+    [ -w /dev/urandom ] || return 0
+    if [ -r /dev/hwrng ]; then
+        dd if=/dev/hwrng of=/dev/urandom bs=64 count=1 2>/dev/null || true
+    fi
+    {
+        date '+%s%N' 2>/dev/null || date
+        cat /proc/uptime /proc/stat /proc/interrupts /proc/meminfo /proc/loadavg 2>/dev/null
+        cat /sys/class/net/*/address 2>/dev/null
+        cat /sys/block/mmcblk0/device/cid /sys/block/mmcblk0/device/csd /sys/block/mmcblk0/device/serial 2>/dev/null
+        cat /sys/devices/platform/bq25798/status 2>/dev/null
+        cat /sys/fs/pstore/* 2>/dev/null
+        echo "$$ $(ls -la /tmp /dev 2>/dev/null)"
+    } > /dev/urandom 2>/dev/null || true
+}
+
+do_start()
+{
+    if [ -x "$HAVEGED_BIN" ]; then
+        if pidof haveged >/dev/null 2>&1; then
+            echo "[S90haveged] haveged already running (pid $(pidof haveged))"
+            return 0
+        fi
+        if "$HAVEGED_BIN" -w 1024 2>/dev/null; then
+            echo "[S90haveged] started $HAVEGED_BIN -w 1024"
+            return 0
+        fi
+        echo "[S90haveged] WARN: $HAVEGED_BIN failed to start, falling back to random-seed"
+    fi
+
+    if [ -s "$SEED_FILE" ] && [ -w /dev/urandom ]; then
+        dd if="$SEED_FILE" of=/dev/urandom bs="$SEED_BYTES" count=1 2>/dev/null || true
+        echo "[S90haveged] restored random seed from $SEED_FILE"
+    fi
+
+    mix_system_entropy
+    save_random_seed
+    echo "[S90haveged] mixed system timing/sysfs/pstore/MAC entropy into /dev/urandom"
+    return 0
+}
+
+do_stop()
+{
+    save_random_seed
+    if pidof haveged >/dev/null 2>&1; then
+        killall haveged 2>/dev/null || true
+        rm -f /var/run/haveged.pid 2>/dev/null || true
+    fi
+    echo "[S90haveged] saved random seed to $SEED_FILE"
+    return 0
+}
+
+do_status()
+{
+    local ent
+    ent=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo "unknown")
+    if pidof haveged >/dev/null 2>&1; then
+        echo "[S90haveged] haveged: RUNNING (pid $(pidof haveged), entropy_avail=$ent)"
+    else
+        echo "[S90haveged] haveged: not running (seed-fallback mode, entropy_avail=$ent)"
+    fi
+    if [ -s "$SEED_FILE" ]; then
+        echo "[S90haveged] seed: PRESENT ($(wc -c < "$SEED_FILE" 2>/dev/null) bytes) $SEED_FILE"
+    else
+        echo "[S90haveged] seed: MISSING ($SEED_FILE)"
+    fi
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

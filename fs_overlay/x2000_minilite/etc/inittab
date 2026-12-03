@@ -1,0 +1,23 @@
+# /etc/inittab - BusyBox init(8) configuration for Ingenic X2000H Mini-Lite
+#
+# Format: <id>:<runlevels>:<action>:<process>
+# Debug UART on A-PCB-MB-TSIN01 is UART3 (/dev/ttyS3, PC25/PC26, 115200 8N1).
+# USB CDC-ACM gadget console (/dev/ttyGS0) is brought up asynchronously by S85USB.
+
+# Boot-time initialization
+::sysinit:/etc/init.d/rcS
+
+# Primary serial console on UART3 (root password configured in products/x2000_minilite.conf)
+ttyS3::respawn:/sbin/getty -L ttyS3 115200 vt100
+
+# Optional USB CDC-ACM gadget console: waits silently until S85USB creates /dev/ttyGS0
+# and no live S85USB process holds /tmp/run/usb_switching (treats lock as active only
+# while its recorded PID is alive and non-zombie, recovering automatically after SIGKILL).
+null::respawn:/bin/sh -c 'while [ ! -c /dev/ttyGS0 ] || { [ -f /tmp/run/usb_switching ] && _p=$(head -n 1 /tmp/run/usb_switching 2>/dev/null | tr -dc "0-9") && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && ! grep -q "^State:[[:space:]]*Z" "/proc/$_p/status" 2>/dev/null; }; do sleep 3; done; exec /sbin/getty -L ttyGS0 115200 vt100'
+
+# Restart / reboot / clean shutdown chain
+::restart:/sbin/init
+::ctrlaltdel:/sbin/reboot
+::shutdown:/etc/init.d/rcK
+::shutdown:/sbin/swapoff -a
+::shutdown:/bin/umount -a -r

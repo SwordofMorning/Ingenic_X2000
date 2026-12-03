@@ -1,0 +1,142 @@
+#!/bin/sh
+##
+ # @file S05zram
+ # @brief Configure /dev/zram0 LZ4 compressed in-RAM swap for X2000H Mini-Lite.
+ #
+ # @note Parameters: comp_algorithm=lz4, disksize=25165824 (24 MiB),
+ #       mem_limit=12582912 (12 MiB), page-cluster=0, vm.swappiness=40.
+ #       Provides a zero-eMMC-wear compressed swap cushion.
+ #
+ # Usage: S05zram {start|stop|restart|status}
+ #
+
+ZRAM_DEV="/dev/zram0"
+ZRAM_SYS="/sys/block/zram0"
+ZRAM_COMP="${ZRAM_COMP:-lz4}"
+ZRAM_DISKSIZE="${ZRAM_DISKSIZE:-25165824}"
+ZRAM_MEM_LIMIT="${ZRAM_MEM_LIMIT:-12582912}"
+ZRAM_SWAPPINESS="${ZRAM_SWAPPINESS:-40}"
+
+load_zram_if_modular()
+{
+    [ -d "$ZRAM_SYS" ] && return 0
+    local kver ko
+    kver=$(uname -r 2>/dev/null || echo "")
+    for ko in "/lib/modules/${kver}/kernel/drivers/block/zram/zram.ko" \
+              "/lib/modules/zram.ko" \
+              "/module_driver/zram.ko"; do
+        if [ -f "$ko" ]; then
+            insmod "$ko" num_devices=1 2>/dev/null || insmod "$ko" 2>/dev/null || true
+            break
+        fi
+    done
+    [ -d "$ZRAM_SYS" ]
+}
+
+ensure_zram_node()
+{
+    [ -b "$ZRAM_DEV" ] && return 0
+    [ -r "$ZRAM_SYS/dev" ] || return 1
+    local devno major minor
+    devno=$(cat "$ZRAM_SYS/dev" 2>/dev/null)
+    major="${devno%:*}"
+    minor="${devno#*:}"
+    if [ -n "$major" ] && [ -n "$minor" ]; then
+        mknod "$ZRAM_DEV" b "$major" "$minor" 2>/dev/null || true
+    fi
+    [ -b "$ZRAM_DEV" ]
+}
+
+do_start()
+{
+    if ! load_zram_if_modular; then
+        echo "[S05zram] WARN: $ZRAM_SYS not available in kernel, skipping"
+        return 0
+    fi
+
+    if grep -q "^${ZRAM_DEV} " /proc/swaps 2>/dev/null; then
+        echo "[S05zram] $ZRAM_DEV already active"
+        return 0
+    fi
+
+    if ! ensure_zram_node; then
+        echo "[S05zram] ERROR: block node $ZRAM_DEV missing"
+        return 1
+    fi
+
+    echo 1 > "$ZRAM_SYS/reset" 2>/dev/null || true
+    if [ -w "$ZRAM_SYS/comp_algorithm" ]; then
+        echo "$ZRAM_COMP" > "$ZRAM_SYS/comp_algorithm" 2>/dev/null || true
+    fi
+
+    if ! echo "$ZRAM_DISKSIZE" > "$ZRAM_SYS/disksize" 2>/dev/null; then
+        echo "[S05zram] ERROR: failed to set disksize=$ZRAM_DISKSIZE"
+        return 1
+    fi
+    if [ -w "$ZRAM_SYS/mem_limit" ]; then
+        echo "$ZRAM_MEM_LIMIT" > "$ZRAM_SYS/mem_limit" 2>/dev/null || true
+    fi
+
+    echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w "vm.swappiness=${ZRAM_SWAPPINESS}" >/dev/null 2>&1 || \
+            echo "$ZRAM_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null || true
+    else
+        echo "$ZRAM_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null || true
+    fi
+
+    if ! mkswap "$ZRAM_DEV" >/dev/null 2>&1; then
+        echo "[S05zram] ERROR: mkswap $ZRAM_DEV failed"
+        return 1
+    fi
+    if ! swapon "$ZRAM_DEV" 2>/dev/null; then
+        echo "[S05zram] ERROR: swapon $ZRAM_DEV failed"
+        return 1
+    fi
+
+    echo "[S05zram] enabled $ZRAM_DEV (comp=$ZRAM_COMP, disksize=$ZRAM_DISKSIZE, mem_limit=$ZRAM_MEM_LIMIT, swappiness=$ZRAM_SWAPPINESS)"
+    return 0
+}
+
+do_stop()
+{
+    if grep -q "^${ZRAM_DEV} " /proc/swaps 2>/dev/null; then
+        swapoff "$ZRAM_DEV" 2>/dev/null || return 1
+    fi
+    if [ -w "$ZRAM_SYS/reset" ]; then
+        echo 1 > "$ZRAM_SYS/reset" 2>/dev/null || true
+    fi
+    echo "[S05zram] stopped"
+    return 0
+}
+
+do_status()
+{
+    if grep -q "^${ZRAM_DEV} " /proc/swaps 2>/dev/null; then
+        local orig compr total alg
+        alg=$(cat "$ZRAM_SYS/comp_algorithm" 2>/dev/null || echo "unknown")
+        if [ -r "$ZRAM_SYS/mm_stat" ]; then
+            set -- $(cat "$ZRAM_SYS/mm_stat" 2>/dev/null)
+            orig=$(( ${1:-0} / 1024 ))
+            compr=$(( ${2:-0} / 1024 ))
+            total=$(( ${3:-0} / 1024 ))
+            echo "[S05zram] zram0: ACTIVE (alg=$alg, orig=${orig}KB, compr=${compr}KB, mem_used=${total}KB)"
+        else
+            echo "[S05zram] zram0: ACTIVE (alg=$alg)"
+        fi
+        grep "^${ZRAM_DEV} " /proc/swaps 2>/dev/null
+    else
+        echo "[S05zram] zram0: STOPPED"
+    fi
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

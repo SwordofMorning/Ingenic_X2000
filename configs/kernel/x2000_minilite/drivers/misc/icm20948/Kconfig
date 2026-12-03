@@ -1,0 +1,14 @@
+config ICM20948
+	tristate "InvenSense ICM-20948 9-axis IMU driver (icm20948)"
+	depends on I2C && OF
+	help
+	  Driver for TDK InvenSense ICM-20948 9-axis motion sensor
+	  (3-axis gyroscope, 3-axis accelerometer, internal AK09916 3-axis
+	  magnetometer, and die temperature sensor) on Ingenic X2000 I2C5
+	  (0x68) with PE05 1.8V interrupt support and idle 0 IRQ/s gating.
+	  Exposes /sys/devices/platform/icm20948/ sysfs attributes and
+	  /dev/icm20948 character device ioctl/poll/read interfaces, plus
+	  optional userspace DMP firmware loading and FIFO access.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called icm20948.

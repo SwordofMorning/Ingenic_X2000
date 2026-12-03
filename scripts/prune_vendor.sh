@@ -34,6 +34,7 @@ kernel/kernel
 buildroot/buildroot
 buildroot/buildroot_patch
 module_driver
+wireless/aicsemi
 wireless/bcm
 third_party
 lib2d
@@ -53,7 +54,6 @@ kernel/kernel-x2000
 bootloader/uboot-x1000
 bootloader/uboot-x1021
 demos
-wireless/aicsemi
 wireless/altobeam
 wireless/espressif
 wireless/hisilicon

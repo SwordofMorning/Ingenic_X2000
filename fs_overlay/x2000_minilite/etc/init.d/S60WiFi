@@ -1,0 +1,1096 @@
+#!/bin/sh
+##
+ # @file S60WiFi
+ # @date 2026/11/30
+ #
+ # @brief WiFi manager for X2000H Mini-Lite (BL-M8800DS2 / AIC8800D80 on MSC1 SDIO).
+ #
+ # Structured into three layers with deterministic exit codes:
+ #   Part I   Func_*   low-level module / daemon / config / DHCP operations
+ #   Part II  API_*    business flows (ap5g, ap2g, ap, sta, connect, scan, stop, status)
+ #   Part III main     CLI dispatch + autostart policy
+ #
+ # @note Hardware & Driver Integration (X2000H A-PCB-MB-TSIN01 + THG02-WIFI):
+ #   - SDIO bus : MSC1 (PD08..PD13, 1.8V VDDIO_SD locked) -> wlan_mmc_num=1
+ #   - Power    : PB01 (3.3V switch) -> 20ms -> PE02 (1.8V REG_ON), controlled by
+ #                aic8800_bsp.ko (aic_wlan_power_control.c). Unloading aic8800_fdrv
+ #                followed by aic8800_bsp drops PB01/PE02 cleanly back to 0V.
+ #   - Firmware : 15 files in /lib/firmware/aic_fw/ (passed via aic_fw_path param).
+ #   - Modules  : /module_driver/aic8800_bsp.ko + /module_driver/aic8800_fdrv.ko
+ #
+ # @note Default Safe-Boot Idle Power Policy (User Directive #3):
+ #   On boot (`S60WiFi start`), WiFi stays strictly powered OFF (0V, ZERO .ko
+ #   modules loaded) unless BOTH /manufacturer/wifi/enable_boot_autostart AND
+ #   /manufacturer/wifi/autostart exist and specify an active mode.
+ #
+ # @note SoftAP Dual-Engine Support:
+ #   Uses hostapd when installed (/usr/sbin/hostapd), with automatic fallback to
+ #   wpa_supplicant SoftAP (mode=2, nl80211) + BusyBox udhcpd if hostapd is absent.
+ #
+ # @note BusyBox-safe: ASCII only, /bin/sh (ash), ZERO pkill/pgrep dependencies
+ #       (uses pidof, killall, pidfiles, and /proc/<pid>/cmdline).
+ #
+ # Usage:
+ #   S60WiFi {start|stop|restart|status|insmod|rmmod|scan}
+ #   S60WiFi {ap5g|ap2g|ap} [ssid] [psk] [band|channel]
+ #   S60WiFi {sta|connect|reconnect} [ssid] [psk]
+ #
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+ACTION="${1:-help}"
+ARG_SSID="${2:-}"
+ARG_PWD="${3:-}"
+ARG_BAND="${4:-}"
+
+# Interface, module, and firmware paths
+WIFI_IF="${WIFI_IF:-wlan0}"
+WIFI_BSP_MOD="${WIFI_BSP_MOD:-aic8800_bsp}"
+WIFI_MOD="${WIFI_MOD:-aic8800_fdrv}"
+WIFI_FW_PATH="${WIFI_FW_PATH:-/lib/firmware/aic_fw}"
+WIFI_MMC_NUM="${WIFI_MMC_NUM:-1}"
+WIFI_BSP_MOD_PATH="${WIFI_BSP_MOD_PATH:-}"
+WIFI_MOD_PATH="${WIFI_MOD_PATH:-}"
+WIFI_MAC="${WIFI_MAC:-}"
+
+# Autostart & persistent profile paths
+WIFI_BOOT_ENABLE_FILE="${WIFI_BOOT_ENABLE_FILE:-/manufacturer/wifi/enable_boot_autostart}"
+WIFI_AUTOSTART_FILE="${WIFI_AUTOSTART_FILE:-/manufacturer/wifi/autostart}"
+WIFI_PROFILE_DIR="${WIFI_PROFILE_DIR:-/manufacturer/wifi}"
+WIFI_FALLBACK_DIR="/userdata/wifi"
+WIFI_STATE_FILE="/tmp/run/wifi_mode"
+
+# Reference configs in /etc/net/ and runtime files in /tmp/
+REF_HOSTAPD_5G="/etc/net/hostapd_5g.conf"
+REF_HOSTAPD_2G="/etc/net/hostapd.conf"
+REF_WPA_CONF="/etc/net/wpa_supplicant.conf"
+
+WPA_CTRL_DIR="/var/run/wpa_supplicant"
+WPA_CONF="/tmp/wpa_supplicant.conf"
+WPA_AP_CONF="/tmp/wpa_ap.conf"
+HOSTAPD_CONF="/tmp/hostapd_ap.conf"
+UDHCPD_AP_CONF="/tmp/udhcpd_ap.conf"
+UDHCPD_WIFI_PID="/tmp/udhcpd_wifi.pid"
+UDHCPD_WIFI_LEASES="/tmp/udhcpd_wifi.leases"
+UDHCPC_WIFI_PID="/tmp/udhcpc_wifi.pid"
+SCAN_FILE="${WPA_CTRL_DIR}/scan.txt"
+
+# Network & timing defaults (aligned with /etc/net/udhcpd.conf & Hi3559V200 S60WiFi)
+AP_IP="${AP_IP:-192.168.7.168}"
+AP_NETMASK="${AP_NETMASK:-255.255.255.0}"
+WIFI_BAND="${WIFI_BAND:-}"
+WIFI_CHANNEL="${WIFI_CHANNEL:-}"
+WIFI_AP_OPEN="${WIFI_AP_OPEN:-0}"
+WPA_TIMEOUT="${WPA_TIMEOUT:-30}"
+DHCP_ROUNDS="${DHCP_ROUNDS:-4}"
+
+###############################################################################
+# Part I: Func_* - low-level operations
+###############################################################################
+
+Func_Log()
+{
+    echo "[S60WiFi] $*"
+}
+
+Func_FindBin()
+{
+    local name="$1" p
+    p=$(command -v "$name" 2>/dev/null || true)
+    if [ -n "$p" ] && [ -x "$p" ]; then
+        printf '%s' "$p"
+        return 0
+    fi
+    for p in "/usr/sbin/$name" "/usr/bin/$name" "/sbin/$name" "/bin/$name" "/usr/local/bin/$name"; do
+        if [ -x "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+Func_ResolveKoPath()
+{
+    local explicit="$1" name="$2" kver p
+    if [ -n "$explicit" ] && [ -f "$explicit" ]; then
+        printf '%s' "$explicit"
+        return 0
+    fi
+    kver=$(uname -r 2>/dev/null || true)
+    for p in \
+        "/module_driver/${name}.ko" \
+        "/ko/vendor/${name}.ko" \
+        "/ko/${name}.ko" \
+        "/lib/modules/${kver}/extra/${name}.ko" \
+        "/lib/modules/${name}.ko"; do
+        if [ -f "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+Func_IsDriverLoaded()
+{
+    lsmod 2>/dev/null | grep -q "^${WIFI_MOD} "
+}
+
+Func_IsBspLoaded()
+{
+    lsmod 2>/dev/null | grep -q "^${WIFI_BSP_MOD} "
+}
+
+Func_HasSignedRegdb()
+{
+    [ -s /lib/firmware/regulatory.db ] && [ -s /lib/firmware/regulatory.db.p7s ]
+}
+
+# Save runtime mode/ssid/psk/ch as 4 separate lines with mode 0600 (no word-splitting/globbing)
+Func_SaveRuntimeState()
+{
+    local m="$1" s="$2" p="$3" c="$4" old_umask
+    mkdir -p /tmp/run 2>/dev/null || true
+    old_umask=$(umask)
+    umask 077
+    printf '%s\n%s\n%s\n%s\n' "$m" "$s" "$p" "$c" > "$WIFI_STATE_FILE" 2>/dev/null || true
+    chmod 600 "$WIFI_STATE_FILE" 2>/dev/null || true
+    umask "$old_umask"
+}
+
+# Brief: Stop a process tracked by a pidfile (SIGTERM -> SIGKILL)
+Func_StopPidfile()
+{
+    local pidf="$1" pid i=0
+    [ -f "$pidf" ] || return 0
+    pid=$(cat "$pidf" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        while [ "$i" -lt 5 ]; do
+            kill -0 "$pid" 2>/dev/null || break
+            usleep 50000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$pidf" 2>/dev/null || true
+    return 0
+}
+
+# Brief: Kill processes matching /proc/<pid>/cmdline substring (BusyBox-safe, no pkill)
+Func_KillByCmdline()
+{
+    local pat="$1" p pid cmd matched=""
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        [ "$pid" = "$$" ] && continue
+        [ -r "$p/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+        case "$cmd" in
+            *"$pat"*)
+                kill -TERM "$pid" 2>/dev/null || true
+                matched="$matched $pid"
+                ;;
+        esac
+    done
+    [ -n "$matched" ] || return 0
+    usleep 100000 2>/dev/null || sleep 1
+    for pid in $matched; do
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    done
+    return 0
+}
+
+# Brief: Terminate hostapd cleanly (SIGTERM -> 300ms -> SIGKILL + clean control dir)
+Func_KillHostapd()
+{
+    local i=0
+    if pidof hostapd >/dev/null 2>&1; then
+        killall -TERM hostapd 2>/dev/null || true
+        while [ "$i" -lt 3 ]; do
+            pidof hostapd >/dev/null 2>&1 || break
+            usleep 100000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pidof hostapd >/dev/null 2>&1; then
+            killall -KILL hostapd 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 5 ]; do
+                pidof hostapd >/dev/null 2>&1 || break
+                usleep 100000 2>/dev/null || sleep 1
+                i=$((i + 1))
+            done
+        fi
+    fi
+    rm -rf /var/run/hostapd 2>/dev/null || true
+    pidof hostapd >/dev/null 2>&1 && return 1
+    return 0
+}
+
+# Brief: Stop wpa_supplicant cleanly (SIGTERM -> SIGKILL + clean socket)
+Func_StopWpa()
+{
+    local i=0
+    if pidof wpa_supplicant >/dev/null 2>&1; then
+        killall -TERM wpa_supplicant 2>/dev/null || true
+        while [ "$i" -lt 10 ]; do
+            pidof wpa_supplicant >/dev/null 2>&1 || break
+            usleep 100000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pidof wpa_supplicant >/dev/null 2>&1; then
+            killall -KILL wpa_supplicant 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 1
+        fi
+    fi
+    rm -f "${WPA_CTRL_DIR}/${WIFI_IF}" 2>/dev/null || true
+    pidof wpa_supplicant >/dev/null 2>&1 && return 1
+    return 0
+}
+
+# Brief: Stop WiFi-only DHCP daemons (udhcpd for AP & udhcpc for STA; NEVER touches USB udhcpd)
+Func_StopDhcp()
+{
+    Func_StopPidfile "$UDHCPD_WIFI_PID"
+    Func_StopPidfile "$UDHCPC_WIFI_PID"
+    Func_KillByCmdline "$UDHCPD_AP_CONF"
+    Func_KillByCmdline "/etc/net/udhcpd.conf"
+    Func_KillByCmdline "udhcpc -i ${WIFI_IF}"
+    return 0
+}
+
+# Brief: Stop all WiFi daemons and clear wlan0 IP
+Func_ResetInterface()
+{
+    Func_StopWpa >/dev/null 2>&1 || true
+    Func_StopDhcp
+    Func_KillHostapd || return 1
+    if [ -d "/sys/class/net/$WIFI_IF" ]; then
+        ifconfig "$WIFI_IF" down 2>/dev/null || true
+        ifconfig "$WIFI_IF" 0.0.0.0 2>/dev/null || true
+        usleep 150000 2>/dev/null || sleep 1
+    fi
+    return 0
+}
+
+# Brief: Load aic8800_bsp.ko then aic8800_fdrv.ko and wait for wlan0
+# Return: 0 ok; 1 ko missing; 2 insmod failed; 3 wlan0 timeout
+Func_Insmod()
+{
+    local utils_ko bsp_ko fdrv_ko attempt counter
+
+    if Func_IsDriverLoaded && [ -d "/sys/class/net/$WIFI_IF" ]; then
+        Func_Log "driver already loaded ($WIFI_IF present)"
+        return 0
+    fi
+
+    # Ensure utils.ko is loaded before AIC8800D80 modules when S10ko deferred boot .ko loading
+    if ! lsmod 2>/dev/null | grep -q "^utils "; then
+        utils_ko=$(Func_ResolveKoPath "" "utils" 2>/dev/null || true)
+        if [ -n "$utils_ko" ]; then
+            insmod "$utils_ko" 2>/dev/null || true
+        fi
+    fi
+
+    # Clean up half-loaded state before re-probing SDIO
+    if Func_IsDriverLoaded; then
+        rmmod "$WIFI_MOD" 2>/dev/null || true
+        usleep 200000 2>/dev/null || sleep 1
+    fi
+
+    fdrv_ko=$(Func_ResolveKoPath "$WIFI_MOD_PATH" "$WIFI_MOD") || {
+        Func_Log "ERROR: ${WIFI_MOD}.ko not found (checked /module_driver/)"
+        Func_Rmmod >/dev/null 2>&1 || true
+        return 1
+    }
+
+    if ! Func_IsBspLoaded; then
+        bsp_ko=$(Func_ResolveKoPath "$WIFI_BSP_MOD_PATH" "$WIFI_BSP_MOD") || {
+            Func_Log "ERROR: ${WIFI_BSP_MOD}.ko not found (checked /module_driver/)"
+            return 1
+        }
+        Func_Log "loading $bsp_ko (fw=$WIFI_FW_PATH mmc=$WIFI_MMC_NUM)"
+        if ! insmod "$bsp_ko" "aic_fw_path=${WIFI_FW_PATH}" "wlan_mmc_num=${WIFI_MMC_NUM}" 2>/dev/null; then
+            # Fallback if driver was built with fixed board defaults and fewer params
+            if ! insmod "$bsp_ko" "aic_fw_path=${WIFI_FW_PATH}" 2>/dev/null; then
+                if ! insmod "$bsp_ko" 2>/dev/null; then
+                    Func_Log "ERROR: failed to load $bsp_ko"
+                    return 2
+                fi
+            fi
+        fi
+        usleep 200000 2>/dev/null || sleep 1
+    fi
+
+    Func_Log "loading $fdrv_ko"
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        if insmod "$fdrv_ko" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    if ! Func_IsDriverLoaded; then
+        Func_Log "ERROR: failed to load $fdrv_ko; unloading $WIFI_BSP_MOD to power off WiFi rails"
+        Func_Rmmod || true
+        return 2
+    fi
+
+    # Wait up to 10s for firmware download + wlan0 registration
+    counter=0
+    while [ "$counter" -lt 50 ]; do
+        if [ -d "/sys/class/net/$WIFI_IF" ]; then
+            Func_Log "$WIFI_IF ready (MAC=$(cat "/sys/class/net/$WIFI_IF/address" 2>/dev/null))"
+            return 0
+        fi
+        usleep 200000 2>/dev/null || sleep 1
+        counter=$((counter + 1))
+    done
+
+    Func_Log "ERROR: $WIFI_IF did not appear after loading AIC8800D80 (check $WIFI_FW_PATH and dmesg); unloading modules"
+    Func_Rmmod || true
+    return 3
+}
+
+# Brief: Unload aic8800_fdrv then aic8800_bsp so PB01 (3.3V) & PE02 (1.8V) drop to 0V
+# Return: 0 unloaded; 1 rmmod failed
+Func_Rmmod()
+{
+    local i
+    if [ -d "/sys/class/net/$WIFI_IF" ]; then
+        ifconfig "$WIFI_IF" down 2>/dev/null || true
+    fi
+    if Func_IsDriverLoaded; then
+        Func_Log "unloading $WIFI_MOD"
+        i=0
+        while [ "$i" -lt 5 ]; do
+            rmmod "$WIFI_MOD" 2>/dev/null && break
+            usleep 200000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if Func_IsDriverLoaded; then
+            Func_Log "ERROR: failed to unload $WIFI_MOD"
+            return 1
+        fi
+    fi
+    if Func_IsBspLoaded; then
+        Func_Log "unloading $WIFI_BSP_MOD (dropping PB01/PE02 rails to 0V)"
+        i=0
+        while [ "$i" -lt 5 ]; do
+            rmmod "$WIFI_BSP_MOD" 2>/dev/null && break
+            usleep 200000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if Func_IsBspLoaded; then
+            Func_Log "ERROR: failed to unload $WIFI_BSP_MOD"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Brief: Full power-cycle reload for clean AIC8800D80 SRAM state across AP<->STA switches
+Func_ReloadDriver()
+{
+    if Func_IsDriverLoaded || Func_IsBspLoaded; then
+        Func_Rmmod || return 2
+        usleep 200000 2>/dev/null || sleep 1
+    fi
+    Func_Insmod
+}
+
+Func_ApplyMac()
+{
+    [ -n "$WIFI_MAC" ] || return 0
+    ifconfig "$WIFI_IF" down 2>/dev/null || true
+    ifconfig "$WIFI_IF" hw ether "$WIFI_MAC" 2>/dev/null || {
+        Func_Log "ERROR: cannot set MAC $WIFI_MAC"
+        return 1
+    }
+    return 0
+}
+
+Func_ValidatePassword()
+{
+    local len
+    len=$(printf '%s' "$1" | wc -c)
+    if [ "$len" -lt 8 ] || [ "$len" -gt 63 ]; then
+        Func_Log "ERROR: WPA2 passphrase must be 8..63 characters (got $len)"
+        return 1
+    fi
+    return 0
+}
+
+Func_ConfGet()
+{
+    local file="$1" key="$2"
+    [ -r "$file" ] || return 1
+    sed -n "s/^[[:space:]]*${key}=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$file" | head -n 1
+}
+
+Func_SaveStaProfile()
+{
+    local ssid="$1" psk="$2" dir="$WIFI_PROFILE_DIR"
+    if ! mkdir -p "$dir" 2>/dev/null || [ ! -w "$dir" ]; then
+        dir="$WIFI_FALLBACK_DIR"
+        mkdir -p "$dir" 2>/dev/null || return 0
+    fi
+    {
+        printf 'SSID="%s"\n' "$ssid"
+        printf 'PSK="%s"\n' "$psk"
+    } > "$dir/sta.conf" 2>/dev/null && chmod 600 "$dir/sta.conf" 2>/dev/null || true
+}
+
+Func_LoadStaProfile()
+{
+    local f
+    for f in "$WIFI_PROFILE_DIR/sta.conf" "$WIFI_FALLBACK_DIR/sta.conf"; do
+        if [ -r "$f" ]; then
+            ARG_SSID=$(Func_ConfGet "$f" SSID)
+            ARG_PWD=$(Func_ConfGet "$f" PSK)
+            [ -n "$ARG_SSID" ] && return 0
+        fi
+    done
+    if [ -r "$REF_WPA_CONF" ]; then
+        ARG_SSID=$(sed -n 's/^[[:space:]]*ssid="\([^"]*\)".*/\1/p' "$REF_WPA_CONF" | head -n 1)
+        ARG_PWD=$(sed -n 's/^[[:space:]]*psk="\([^"]*\)".*/\1/p' "$REF_WPA_CONF" | head -n 1)
+        [ -n "$ARG_SSID" ] && [ "$ARG_SSID" != "SSID" ] && return 0
+    fi
+    return 1
+}
+
+# Brief: Convert WiFi channel number to center frequency in MHz (for wpa_supplicant SoftAP fallback)
+Func_ChannelToFreq()
+{
+    local ch="$1"
+    if [ "$ch" -ge 1 ] && [ "$ch" -le 13 ] 2>/dev/null; then
+        echo $((2407 + ch * 5))
+    elif [ "$ch" -eq 14 ] 2>/dev/null; then
+        echo 2484
+    elif [ "$ch" -ge 36 ] && [ "$ch" -le 177 ] 2>/dev/null; then
+        echo $((5000 + ch * 5))
+    else
+        echo 5180
+    fi
+}
+
+# Brief: Start BusyBox udhcpd on wlan0 for AP mode
+Func_StartApDhcp()
+{
+    local net="${AP_IP%.*}"
+    Func_StopPidfile "$UDHCPD_WIFI_PID"
+    Func_KillByCmdline "$UDHCPD_AP_CONF"
+
+    cat > "$UDHCPD_AP_CONF" <<EOF
+start		${net}.20
+end		${net}.100
+max_leases	64
+interface	${WIFI_IF}
+remaining	yes
+lease_file	${UDHCPD_WIFI_LEASES}
+pidfile		${UDHCPD_WIFI_PID}
+opt	dns	${AP_IP}
+opt	subnet	${AP_NETMASK}
+opt	router	${AP_IP}
+opt	lease	864000
+EOF
+    touch "$UDHCPD_WIFI_LEASES" 2>/dev/null
+    udhcpd -f "$UDHCPD_AP_CONF" >/dev/null 2>&1 &
+    echo "$!" > "$UDHCPD_WIFI_PID"
+    usleep 200000 2>/dev/null || sleep 1
+    if kill -0 "$(cat "$UDHCPD_WIFI_PID" 2>/dev/null)" 2>/dev/null; then
+        Func_Log "udhcpd started on $WIFI_IF (${net}.20-${net}.100, router=$AP_IP)"
+        return 0
+    fi
+    Func_Log "ERROR: udhcpd failed to start on $WIFI_IF"
+    return 1
+}
+
+###############################################################################
+# Part II: API_* - business flows
+###############################################################################
+
+# Brief: Start AP mode (5GHz or 2.4GHz) with hostapd primary or wpa_supplicant SoftAP fallback
+# Params: $1=mode_hint (ap5g|ap2g|ap) $2=ssid(opt) $3=psk(opt) $4=band_or_ch(opt)
+API_AP()
+{
+    local mode_hint="$1" ssid="$2" psk="$3" band_arg="$4"
+    local band_sel="${band_arg:-$WIFI_BAND}"
+    local hw_mode="g" band_label="2.4GHz" ch="$WIFI_CHANNEL" ref_conf="$REF_HOSTAPD_2G"
+    local mac_suf="" hostapd_bin="" freq
+
+    case "$mode_hint" in
+        ap5g|ap_5g) band_sel="${band_sel:-5g}" ;;
+        ap2g|ap_2g) band_sel="${band_sel:-2.4g}" ;;
+    esac
+
+    case "$band_sel" in
+        5g|5G|5ghz|5GHz|5GHZ|5.8g|5.8G|a|A)
+            hw_mode="a"; band_label="5GHz"; ref_conf="$REF_HOSTAPD_5G"
+            if [ -z "$ch" ] || [ "$ch" -lt 36 ] 2>/dev/null; then
+                ch=36
+            fi
+            ;;
+        2.4g|2.4G|2.4ghz|2.4GHz|2.4GHZ|2g|2G|g|G|"")
+            if [ -n "$ch" ] && [ "$ch" -ge 36 ] 2>/dev/null; then
+                hw_mode="a"; band_label="5GHz"; ref_conf="$REF_HOSTAPD_5G"
+            else
+                hw_mode="g"; band_label="2.4GHz"; ref_conf="$REF_HOSTAPD_2G"
+                ch="${ch:-6}"
+            fi
+            ;;
+        *[!0-9]*)
+            Func_Log "ERROR: invalid AP band/channel '$band_sel' (use 5g, 2.4g, or channel number)"
+            return 1
+            ;;
+        *)
+            ch="$band_sel"
+            if [ "$ch" -ge 36 ] 2>/dev/null; then
+                hw_mode="a"; band_label="5GHz"; ref_conf="$REF_HOSTAPD_5G"
+            else
+                hw_mode="g"; band_label="2.4GHz"; ref_conf="$REF_HOSTAPD_2G"
+            fi
+            ;;
+    esac
+
+    # Step 1: Reset services and power-cycle driver for clean AP SRAM state
+    Func_ResetInterface || return 1
+    Func_ReloadDriver || return 2
+    Func_ApplyMac || true
+
+    # Step 2: Fill default SSID (with unique MAC suffix) & passphrase when omitted
+    if [ -z "$ssid" ]; then
+        ssid=$(Func_ConfGet "$ref_conf" ssid 2>/dev/null || true)
+        [ -z "$ssid" ] && ssid=$([ "$hw_mode" = "a" ] && echo "MiniLite-5G" || echo "MiniLite-2G")
+        if [ -r "/sys/class/net/$WIFI_IF/address" ]; then
+            mac_suf=$(tr -d ':\n\r' < "/sys/class/net/$WIFI_IF/address" 2>/dev/null | tail -c 4 | tr 'a-f' 'A-F')
+            [ -n "$mac_suf" ] && ssid="${ssid}-${mac_suf}"
+        fi
+    fi
+    if [ "$WIFI_AP_OPEN" != "1" ]; then
+        if [ -z "$psk" ]; then
+            psk=$(Func_ConfGet "$ref_conf" wpa_passphrase 2>/dev/null || true)
+            [ -z "$psk" ] && psk="abcd1234"
+        fi
+        Func_ValidatePassword "$psk" || return 1
+    fi
+
+    # Step 3: Assign AP IP on wlan0
+    if ! ifconfig "$WIFI_IF" "$AP_IP" netmask "$AP_NETMASK" up 2>/dev/null; then
+        Func_Log "ERROR: failed to bring up $WIFI_IF ($AP_IP/$AP_NETMASK)"
+        return 1
+    fi
+
+    # Step 4: Start hostapd (primary) or wpa_supplicant SoftAP mode=2 (fallback)
+    hostapd_bin=$(Func_FindBin hostapd 2>/dev/null || true)
+    if [ -n "$hostapd_bin" ]; then
+        local hostapd_cli_bin iw_bin w state iw_out ap_ready old_umask
+        hostapd_cli_bin=$(Func_FindBin hostapd_cli 2>/dev/null || true)
+        iw_bin=$(Func_FindBin iw 2>/dev/null || true)
+
+        old_umask=$(umask)
+        umask 077
+        {
+            echo "interface=${WIFI_IF}"
+            echo "driver=nl80211"
+            echo "ctrl_interface=/var/run/hostapd"
+            echo "ctrl_interface_group=0"
+            echo "ssid=${ssid}"
+            if Func_HasSignedRegdb; then
+                echo "country_code=CN"
+                echo "ieee80211d=1"
+            fi
+            echo "hw_mode=${hw_mode}"
+            echo "channel=${ch}"
+            echo "ieee80211n=1"
+            if [ "$hw_mode" = "a" ]; then
+                echo "ieee80211ac=1"
+                echo "vht_oper_chwidth=0"
+            fi
+            echo "wmm_enabled=1"
+            if [ "$WIFI_AP_OPEN" != "1" ]; then
+                echo "auth_algs=1"
+                echo "wpa=2"
+                echo "wpa_passphrase=${psk}"
+                echo "wpa_key_mgmt=WPA-PSK"
+                echo "rsn_pairwise=CCMP"
+            fi
+        } > "$HOSTAPD_CONF"
+        chmod 600 "$HOSTAPD_CONF" 2>/dev/null || true
+        umask "$old_umask"
+
+        rm -rf /var/run/hostapd 2>/dev/null || true
+        Func_Log "starting hostapd ($band_label ch=$ch ssid=$ssid)"
+        if ! "$hostapd_bin" -B "$HOSTAPD_CONF" 2>&1; then
+            # Retry HT20 without ieee80211ac if VHT capability negotiation failed on 5GHz
+            if [ "$hw_mode" = "a" ] && grep -q "^ieee80211ac=1" "$HOSTAPD_CONF" 2>/dev/null; then
+                sed -i '/^ieee80211ac=/d;/^vht_oper_chwidth=/d' "$HOSTAPD_CONF" 2>/dev/null || true
+                "$hostapd_bin" -B "$HOSTAPD_CONF" 2>&1 || {
+                    Func_Log "ERROR: hostapd failed to start"
+                    return 2
+                }
+            else
+                Func_Log "ERROR: hostapd failed to start"
+                return 2
+            fi
+        fi
+
+        # Poll hostapd readiness so deferred channel/reg errors return non-zero
+        w=0
+        ap_ready=0
+        while [ "$w" -lt 30 ]; do
+            if ! pidof hostapd >/dev/null 2>&1; then
+                Func_Log "ERROR: hostapd exited during channel=$ch bring-up (invalid/unsupported channel or config)"
+                return 2
+            fi
+            if [ -n "$hostapd_cli_bin" ] && [ -e "/var/run/hostapd/${WIFI_IF}" ]; then
+                state=$("$hostapd_cli_bin" -p /var/run/hostapd -i "$WIFI_IF" status 2>/dev/null | sed -n 's/^state=//p')
+                if [ "$state" = "ENABLED" ]; then
+                    ap_ready=1
+                    break
+                elif [ "$state" = "DISABLED" ] && [ "$w" -ge 3 ]; then
+                    Func_Log "ERROR: hostapd entered DISABLED state on channel=$ch"
+                    Func_KillHostapd >/dev/null 2>&1 || true
+                    return 2
+                fi
+            elif [ -n "$iw_bin" ]; then
+                iw_out=$("$iw_bin" dev "$WIFI_IF" info 2>/dev/null || true)
+                case "$iw_out" in
+                    *"type AP"*"channel "*)
+                        ap_ready=1
+                        break
+                        ;;
+                esac
+            elif [ "$(cat "/sys/class/net/${WIFI_IF}/carrier" 2>/dev/null)" = "1" ]; then
+                ap_ready=1
+                break
+            fi
+            usleep 200000 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+
+        if [ "$ap_ready" -ne 1 ] || ! pidof hostapd >/dev/null 2>&1; then
+            Func_Log "ERROR: hostapd failed to reach ENABLED AP state on channel=$ch"
+            Func_KillHostapd >/dev/null 2>&1 || true
+            return 2
+        fi
+    else
+        # Offline fallback: wpa_supplicant AP mode (requires BR2_PACKAGE_WPA_SUPPLICANT_AP_SUPPORT=y)
+        local w state ap_ready old_umask
+        freq=$(Func_ChannelToFreq "$ch")
+        if [ "$hw_mode" = "a" ] && { [ "$ch" -lt 36 ] || [ "$ch" -gt 177 ]; } 2>/dev/null; then
+            Func_Log "ERROR: invalid 5GHz channel '$ch'"
+            return 2
+        fi
+        if [ "$hw_mode" = "g" ] && { [ "$ch" -lt 1 ] || [ "$ch" -gt 14 ]; } 2>/dev/null; then
+            Func_Log "ERROR: invalid 2.4GHz channel '$ch'"
+            return 2
+        fi
+        mkdir -p "$WPA_CTRL_DIR"
+        old_umask=$(umask)
+        umask 077
+        {
+            echo "ctrl_interface=${WPA_CTRL_DIR}"
+            if Func_HasSignedRegdb; then
+                echo "country=CN"
+            fi
+            echo "ap_scan=2"
+            echo "network={"
+            echo "    ssid=\"${ssid}\""
+            echo "    mode=2"
+            echo "    frequency=${freq}"
+            if [ "$WIFI_AP_OPEN" != "1" ]; then
+                echo "    proto=RSN"
+                echo "    key_mgmt=WPA-PSK"
+                echo "    pairwise=CCMP"
+                echo "    psk=\"${psk}\""
+            else
+                echo "    key_mgmt=NONE"
+            fi
+            echo "}"
+        } > "$WPA_AP_CONF"
+        chmod 600 "$WPA_AP_CONF" 2>/dev/null || true
+        umask "$old_umask"
+
+        Func_Log "hostapd absent; starting wpa_supplicant SoftAP ($band_label freq=${freq}MHz ssid=$ssid)"
+        if ! wpa_supplicant -B -i "$WIFI_IF" -D nl80211 -c "$WPA_AP_CONF" >/dev/null 2>&1; then
+            Func_Log "ERROR: wpa_supplicant SoftAP failed to start"
+            return 2
+        fi
+        w=0
+        ap_ready=0
+        while [ "$w" -lt 25 ]; do
+            if ! pidof wpa_supplicant >/dev/null 2>&1; then
+                Func_Log "ERROR: wpa_supplicant SoftAP exited during bring-up"
+                return 2
+            fi
+            state=$(wpa_cli -i "$WIFI_IF" status 2>/dev/null | sed -n 's/^wpa_state=//p')
+            if [ "$state" = "COMPLETED" ]; then
+                ap_ready=1
+                break
+            elif [ "$state" = "INTERFACE_DISABLED" ] && [ "$w" -ge 3 ]; then
+                break
+            fi
+            usleep 200000 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+        if [ "$ap_ready" -ne 1 ]; then
+            Func_Log "ERROR: wpa_supplicant SoftAP failed to activate freq=${freq}MHz (state=${state:-none})"
+            Func_StopWpa >/dev/null 2>&1 || true
+            return 2
+        fi
+    fi
+
+    # Step 5: Start DHCP server on wlan0
+    Func_StartApDhcp || return 3
+
+    Func_SaveRuntimeState "$mode_hint" "$ssid" "$psk" "$ch"
+    Func_Log "AP up: ssid='$ssid' band=$band_label ch=$ch ip=$AP_IP/24"
+    return 0
+}
+
+# Brief: Connect to a WiFi AP in STA mode (wpa_supplicant nl80211 + udhcpc)
+API_STA()
+{
+    local ssid="$1" psk="$2" was_ap=0 counter state attempt ip old_umask
+
+    if [ -z "$ssid" ]; then
+        if Func_LoadStaProfile; then
+            ssid="$ARG_SSID"
+            psk="$ARG_PWD"
+        else
+            Func_Log "ERROR: sta requires <ssid> [psk] (or saved profile in $WIFI_PROFILE_DIR/sta.conf)"
+            return 1
+        fi
+    fi
+
+    pidof hostapd >/dev/null 2>&1 && was_ap=1
+    [ -f "$WPA_AP_CONF" ] && pidof wpa_supplicant >/dev/null 2>&1 && was_ap=1
+
+    Func_ResetInterface || return 1
+    if [ "$was_ap" -eq 1 ]; then
+        Func_ReloadDriver || return 1
+    elif ! Func_IsDriverLoaded || [ ! -d "/sys/class/net/$WIFI_IF" ]; then
+        Func_Insmod || return 1
+    fi
+    Func_ApplyMac || true
+
+    mkdir -p "$WPA_CTRL_DIR"
+    old_umask=$(umask)
+    umask 077
+    {
+        echo "ctrl_interface=${WPA_CTRL_DIR}"
+        echo "ap_scan=1"
+        echo "update_config=0"
+        if Func_HasSignedRegdb; then
+            echo "country=CN"
+        fi
+        echo "network={"
+        echo "    ssid=\"${ssid}\""
+        if [ -n "$psk" ]; then
+            echo "    psk=\"${psk}\""
+            echo "    key_mgmt=WPA-PSK"
+        else
+            echo "    key_mgmt=NONE"
+        fi
+        echo "}"
+    } > "$WPA_CONF"
+    chmod 600 "$WPA_CONF" 2>/dev/null || true
+    umask "$old_umask"
+
+    ifconfig "$WIFI_IF" up 2>/dev/null || {
+        Func_Log "ERROR: failed to bring up $WIFI_IF"
+        return 1
+    }
+
+    Func_Log "starting wpa_supplicant (nl80211) for '$ssid'..."
+    if ! wpa_supplicant -B -i "$WIFI_IF" -D nl80211 -c "$WPA_CONF" >/dev/null 2>&1; then
+        Func_Log "ERROR: wpa_supplicant failed to start"
+        return 2
+    fi
+
+    counter=0
+    while [ "$counter" -lt "$WPA_TIMEOUT" ]; do
+        state=$(wpa_cli -i "$WIFI_IF" status 2>/dev/null | sed -n 's/^wpa_state=//p')
+        if [ "$state" = "COMPLETED" ]; then
+            Func_Log "associated with '$ssid' (COMPLETED)"
+            break
+        fi
+        counter=$((counter + 1))
+        sleep 1
+    done
+    if [ "$state" != "COMPLETED" ]; then
+        Func_Log "ERROR: association timeout after ${WPA_TIMEOUT}s (state=${state:-none})"
+        return 2
+    fi
+
+    Func_SaveStaProfile "$ssid" "$psk"
+
+    # Obtain IP via BusyBox udhcpc (bounded retries, background lease renewal)
+    ifconfig "$WIFI_IF" 0.0.0.0 2>/dev/null || true
+
+    attempt=1
+    ip=""
+    while [ "$attempt" -le "$DHCP_ROUNDS" ]; do
+        # Terminate any prior udhcpc -b daemon on $WIFI_IF before starting next retry round
+        Func_StopPidfile "$UDHCPC_WIFI_PID"
+        Func_KillByCmdline "udhcpc -i ${WIFI_IF}"
+        udhcpc -i "$WIFI_IF" -p "$UDHCPC_WIFI_PID" -t 5 -T 2 -b >/dev/null 2>&1 || true
+        sleep 2
+        ip=$(ifconfig "$WIFI_IF" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+        if [ -n "$ip" ]; then
+            Func_Log "STA connected: ssid='$ssid' ip=$ip"
+            Func_SaveRuntimeState "sta" "$ssid" "$psk" ""
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    Func_Log "WARN: associated with '$ssid' but DHCP lease not yet acquired"
+    return 3
+}
+
+# Brief: Scan visible 2.4GHz + 5GHz APs
+API_Scan()
+{
+    local results old_umask
+    if pidof hostapd >/dev/null 2>&1; then
+        Func_ResetInterface || return 1
+        Func_ReloadDriver || return 1
+    elif ! Func_IsDriverLoaded || [ ! -d "/sys/class/net/$WIFI_IF" ]; then
+        Func_Insmod || return 1
+    fi
+
+    ifconfig "$WIFI_IF" up 2>/dev/null || true
+    mkdir -p "$WPA_CTRL_DIR"
+    if ! pidof wpa_supplicant >/dev/null 2>&1; then
+        old_umask=$(umask)
+        umask 077
+        {
+            printf 'ctrl_interface=%s\nap_scan=1\nupdate_config=0\n' "$WPA_CTRL_DIR"
+            if Func_HasSignedRegdb; then
+                printf 'country=CN\n'
+            fi
+        } > /tmp/wpa_scan.conf
+        chmod 600 /tmp/wpa_scan.conf 2>/dev/null || true
+        umask "$old_umask"
+        wpa_supplicant -B -i "$WIFI_IF" -D nl80211 -c /tmp/wpa_scan.conf >/dev/null 2>&1 || return 1
+        sleep 1
+    fi
+
+    wpa_cli -i "$WIFI_IF" scan >/dev/null 2>&1 || return 2
+    sleep 3
+    results=$(wpa_cli -i "$WIFI_IF" scan_results 2>/dev/null)
+    if [ -z "$results" ]; then
+        Func_Log "no scan results"
+        return 3
+    fi
+    printf '%s\n' "$results" | tee "$SCAN_FILE"
+    return 0
+}
+
+# Brief: Stop all WiFi services and unload aic8800_fdrv + aic8800_bsp (0V idle state)
+API_Stop()
+{
+    local rc=0
+    Func_Log "stopping WiFi services and powering off AIC8800D80..."
+    Func_ResetInterface || rc=1
+    Func_Rmmod || rc=1
+    rm -f "$WIFI_STATE_FILE" "$WPA_AP_CONF" 2>/dev/null || true
+    [ "$rc" -eq 0 ] && Func_Log "WiFi stopped (0V low-power idle)"
+    return "$rc"
+}
+
+# Brief: Safe-boot policy (User Directive #3): remain powered OFF at 0V with ZERO
+#        .ko loading unless BOTH /manufacturer/wifi/enable_boot_autostart AND
+#        /manufacturer/wifi/autostart exist and configure an active mode.
+API_Start()
+{
+    local line="" mode="" s="" p="" b=""
+    if [ ! -e "$WIFI_BOOT_ENABLE_FILE" ] || [ ! -r "$WIFI_AUTOSTART_FILE" ]; then
+        Func_Log "Safe-boot default: WiFi kept powered OFF at 0V (create both $WIFI_BOOT_ENABLE_FILE and $WIFI_AUTOSTART_FILE to autostart)"
+        return 0
+    fi
+
+    line=$(grep -v '^[[:space:]]*#' "$WIFI_AUTOSTART_FILE" 2>/dev/null | tr -d '\r' | awk 'NF {print; exit}')
+    if [ -z "$line" ]; then
+        Func_Log "idle (0V power-off; $WIFI_AUTOSTART_FILE is empty)"
+        return 0
+    fi
+
+    # Parse without pathname globbing (*, ?, [...])
+    IFS=' 	' read -r mode s p b <<EOF
+$line
+EOF
+
+    case "$mode" in
+        off|none|disabled|0)
+            Func_Log "autostart disabled ($mode) - keeping WiFi powered off (0V)"
+            return 0
+            ;;
+        ap5g|ap_5g|ap2g|ap_2g|ap)
+            Func_Log "autostarting $mode from $WIFI_AUTOSTART_FILE"
+            API_AP "$mode" "$s" "$p" "$b"
+            return $?
+            ;;
+        sta|connect)
+            Func_Log "autostarting STA from $WIFI_AUTOSTART_FILE"
+            API_STA "$s" "$p"
+            return $?
+            ;;
+        *)
+            Func_Log "WARN: unknown autostart mode '$mode' in $WIFI_AUTOSTART_FILE - staying off"
+            return 0
+            ;;
+    esac
+}
+
+# Brief: Restart previous active mode (or re-evaluate autostart if idle)
+API_Restart()
+{
+    local has_saved=0 mode="" s="" p="" b=""
+    if [ -r "$WIFI_STATE_FILE" ]; then
+        {
+            IFS= read -r mode || true
+            IFS= read -r s    || true
+            IFS= read -r p    || true
+            IFS= read -r b    || true
+        } < "$WIFI_STATE_FILE"
+        [ -n "$mode" ] && has_saved=1
+    fi
+    API_Stop
+    if [ "$has_saved" -eq 1 ]; then
+        case "$mode" in
+            ap5g|ap_5g|ap2g|ap_2g|ap) API_AP "$mode" "$s" "$p" "$b"; return $? ;;
+            sta|connect)              API_STA "$s" "$p"; return $? ;;
+        esac
+    fi
+    API_Start
+}
+
+API_Status()
+{
+    if Func_IsBspLoaded; then
+        echo "[S60WiFi] power/bsp : LOADED ($WIFI_BSP_MOD)"
+    else
+        echo "[S60WiFi] power/bsp : OFF (0V idle, modules not loaded)"
+    fi
+    if Func_IsDriverLoaded; then
+        echo "[S60WiFi] driver    : LOADED ($WIFI_MOD)"
+    else
+        echo "[S60WiFi] driver    : not loaded"
+    fi
+    if [ -d "/sys/class/net/$WIFI_IF" ]; then
+        echo "[S60WiFi] iface     : $WIFI_IF (MAC=$(cat "/sys/class/net/$WIFI_IF/address" 2>/dev/null) state=$(cat "/sys/class/net/$WIFI_IF/operstate" 2>/dev/null))"
+        ifconfig "$WIFI_IF" 2>/dev/null | grep "inet addr" || true
+    else
+        echo "[S60WiFi] iface     : $WIFI_IF absent"
+    fi
+    if pidof hostapd >/dev/null 2>&1; then
+        echo "[S60WiFi] mode      : AP (hostapd ssid=$(Func_ConfGet "$HOSTAPD_CONF" ssid 2>/dev/null) ch=$(Func_ConfGet "$HOSTAPD_CONF" channel 2>/dev/null))"
+    elif pidof wpa_supplicant >/dev/null 2>&1; then
+        if [ -f "$WPA_AP_CONF" ]; then
+            echo "[S60WiFi] mode      : AP (wpa_supplicant SoftAP)"
+        else
+            echo "[S60WiFi] mode      : STA (wpa_supplicant $(wpa_cli -i "$WIFI_IF" status 2>/dev/null | grep -E 'wpa_state|ssid|ip_address' | tr '\n' ' '))"
+        fi
+    else
+        echo "[S60WiFi] mode      : idle"
+    fi
+    if [ -e "$WIFI_BOOT_ENABLE_FILE" ] && [ -r "$WIFI_AUTOSTART_FILE" ]; then
+        echo "[S60WiFi] autostart : ENABLED ($(tr '\n' ' ' < "$WIFI_AUTOSTART_FILE"))"
+    else
+        echo "[S60WiFi] autostart : off (default 0V safe-boot; requires $WIFI_BOOT_ENABLE_FILE + $WIFI_AUTOSTART_FILE)"
+    fi
+    return 0
+}
+
+###############################################################################
+# Part III: main
+###############################################################################
+
+Func_Usage()
+{
+    cat <<EOF
+Usage: $0 <action> [args...]
+
+Lifecycle:
+  start                      Boot default: stay powered OFF (0V) unless $WIFI_AUTOSTART_FILE is set
+  stop                       Stop hostapd/wpa_supplicant/DHCP and rmmod aic8800_fdrv + aic8800_bsp (0V)
+  restart                    Stop and re-apply previous active mode (or autostart)
+  status                     Show power, modules, wlan0, mode, and autostart state
+  insmod | rmmod             Load or unload AIC8800D80 kernel modules directly
+
+Access Point (hostapd primary, wpa_supplicant SoftAP fallback + udhcpd):
+  ap5g [ssid] [psk] [ch]     Start 5GHz AP (default ch36, IP $AP_IP/24, auto MAC-suffixed SSID if omitted)
+  ap2g [ssid] [psk] [ch]     Start 2.4GHz AP (default ch6, IP $AP_IP/24)
+  ap   [ssid] [psk] [band|ch]Start AP (default 2.4GHz; pass 5g or channel >=36 for 5GHz)
+
+Station (wpa_supplicant nl80211 + udhcpc):
+  sta [ssid] [psk]           Connect to AP (omitting args uses saved profile)
+  connect <ssid> [psk]       Alias for sta
+  reconnect                  Reconnect using saved STA profile
+  scan                       Scan visible 2.4GHz + 5GHz APs
+EOF
+}
+
+main()
+{
+    case "$ACTION" in
+        -h|--help|help)
+            Func_Usage
+            return 0
+            ;;
+        start)
+            API_Start
+            return $?
+            ;;
+        stop)
+            API_Stop
+            return $?
+            ;;
+        restart)
+            API_Restart
+            return $?
+            ;;
+        status)
+            API_Status
+            return $?
+            ;;
+        insmod)
+            Func_Insmod
+            return $?
+            ;;
+        rmmod)
+            Func_Rmmod
+            return $?
+            ;;
+        ap5g|ap_5g|ap2g|ap_2g|ap)
+            API_AP "$ACTION" "$ARG_SSID" "$ARG_PWD" "$ARG_BAND"
+            return $?
+            ;;
+        sta|connect)
+            API_STA "$ARG_SSID" "$ARG_PWD"
+            return $?
+            ;;
+        reconnect)
+            API_STA "" ""
+            return $?
+            ;;
+        scan)
+            API_Scan
+            return $?
+            ;;
+        *)
+            Func_Log "ERROR: unknown action '$ACTION' (use '$0 --help')"
+            return 1
+            ;;
+    esac
+}
+
+main
+exit $?

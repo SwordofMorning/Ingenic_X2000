@@ -1,0 +1,749 @@
+#!/bin/sh
+##
+ # @file S20mount
+ # @brief 3-Domain A/B GPT Partition Mounter for Ingenic X2000H Mini-Lite (Trap 7 PR #22 rw,noatime).
+ #
+ # @note Resolves GPT partitions dynamically via /sys/class/block/mmcblk0p*/uevent
+ #       (PARTNAME=<label>) with explicit fallback to the authoritative 15-partition
+ #       64 GB eMMC GPT layout:
+ #         p1: xboot         p2: env           p3: logo          p4: misc
+ #         p5: kernel_a      p6: kernel_b      p7: rootfs_a      p8: rootfs_b
+ #         p9: app_a         p10: app_b        p11: resource_a   p12: resource_b
+ #         p13: manufacturer p14: refactory    p15: userdata
+ #
+ # @note PR #22 rw,noatime & P0-02 non-blank data protection policy:
+ #         /, /app, /resource, /manufacturer -> ext4 rw,noatime (e2fsck -p before mount;
+#                       /app and /resource auto-expand 32M -> 256M via resize2fs on first
+#                       boot, and auto-format ONLY when strictly blank with no confirmed
+#                       A/B fallback slot)
+ #         /refactory -> UNMOUNTED by default (mounted ext4 rw,noatime via mount_refactory
+ #                       or recovery=1/mini_recovery=1 kernel cmdline flag)
+ #         /userdata  -> auto-detect ext4 vs vfat (with utf8), fsck; auto-format as
+ #                       journaled ext4 (-O ^64bit,^metadata_csum -L MINI_DATA) ONLY
+ #                       when strictly blank (all 0x00/0xFF). Non-blank partitions are
+ #                       NEVER auto-formatted on mount failure!
+ #         /tmp       -> 8M tmpfs (size=8m,nosuid,nodev)
+ #         VM tuning  -> dirty_background_bytes=2097152, dirty_bytes=6291456
+ #
+ # Usage: S20mount {start|stop|restart|status|mount_userdata|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}
+ #
+
+PROC_CMDLINE="/proc/cmdline"
+APP_MOUNT="/app"
+RES_MOUNT="/resource"
+MANUF_MOUNT="/manufacturer"
+REFACTORY_MOUNT="/refactory"
+USERDATA_MOUNT="/userdata"
+USERDATA_DEFAULT_FSTYPE="${USERDATA_DEFAULT_FSTYPE:-ext4}"
+VFAT_RW_OPTS="rw,noatime,utf8,umask=0,flush,errors=remount-ro"
+VFAT_RO_OPTS="ro,noatime,utf8,umask=0"
+
+find_ota_tool()
+{
+    if [ -x /usr/bin/xota ]; then
+        echo "/usr/bin/xota"
+    elif [ -x /usr/bin/xOTA ]; then
+        echo "/usr/bin/xOTA"
+    else
+        echo ""
+    fi
+}
+
+resolve_part_dev()
+{
+    local label="$1"
+    local fallback="$2"
+    local ue pname dname
+
+    for ue in /sys/class/block/mmcblk0p*/uevent; do
+        [ -r "$ue" ] || continue
+        pname=$(sed -n 's/^PARTNAME=//p' "$ue" 2>/dev/null | head -1)
+        if [ "$pname" = "$label" ]; then
+            dname=$(sed -n 's/^DEVNAME=//p' "$ue" 2>/dev/null | head -1)
+            if [ -n "$dname" ] && [ -b "/dev/$dname" ]; then
+                echo "/dev/$dname"
+                return 0
+            fi
+        fi
+    done
+
+    echo "$fallback"
+}
+
+resolve_all_partitions()
+{
+    ROOTFS_A_DEV=$(resolve_part_dev rootfs_a /dev/mmcblk0p7)
+    ROOTFS_B_DEV=$(resolve_part_dev rootfs_b /dev/mmcblk0p8)
+    APP_A_DEV=$(resolve_part_dev app_a /dev/mmcblk0p9)
+    APP_B_DEV=$(resolve_part_dev app_b /dev/mmcblk0p10)
+    RES_A_DEV=$(resolve_part_dev resource_a /dev/mmcblk0p11)
+    RES_B_DEV=$(resolve_part_dev resource_b /dev/mmcblk0p12)
+    MANUF_DEV=$(resolve_part_dev manufacturer /dev/mmcblk0p13)
+    REFACTORY_DEV=$(resolve_part_dev refactory /dev/mmcblk0p14)
+    USERDATA_DEV=$(resolve_part_dev userdata /dev/mmcblk0p15)
+}
+
+detect_slot_devices()
+{
+    local cmdline ota_tool status_out
+    resolve_all_partitions
+    ota_tool=$(find_ota_tool)
+    cmdline=$(cat "$PROC_CMDLINE" 2>/dev/null || echo "")
+
+    SYS_SLOT="A"
+    case " $cmdline " in
+        *" slot_suffix=_b "*|*" ab_slot=b "*|*" ab_slot=B "*|*" slot=b "*|*" slot=B "*|*" root=/dev/mmcblk0p8 "*|*" root=${ROOTFS_B_DEV} "*)
+            SYS_SLOT="B"
+            ;;
+        *" slot_suffix=_a "*|*" ab_slot=a "*|*" ab_slot=A "*|*" slot=a "*|*" slot=A "*|*" root=/dev/mmcblk0p7 "*|*" root=${ROOTFS_A_DEV} "*)
+            SYS_SLOT="A"
+            ;;
+        *)
+            if [ -n "$ota_tool" ]; then
+                status_out=$("$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true)
+                if echo "$status_out" | grep -qiE "active.*slot.*b|system.*slot.*b|current.*slot.*b"; then
+                    SYS_SLOT="B"
+                fi
+            fi
+            ;;
+    esac
+
+    APP_DEV=""
+    RES_DEV=""
+    if [ -n "$ota_tool" ]; then
+        APP_DEV=$("$ota_tool" --get-dev app 2>/dev/null || true)
+        RES_DEV=$("$ota_tool" --get-dev res 2>/dev/null || true)
+        [ -b "$APP_DEV" ] || APP_DEV=""
+        [ -b "$RES_DEV" ] || RES_DEV=""
+    fi
+
+    if [ -z "$APP_DEV" ]; then
+        if [ "$SYS_SLOT" = "B" ]; then
+            APP_DEV="$APP_B_DEV"
+        else
+            APP_DEV="$APP_A_DEV"
+        fi
+    fi
+    if [ -z "$RES_DEV" ]; then
+        if [ "$SYS_SLOT" = "B" ]; then
+            RES_DEV="$RES_B_DEV"
+        else
+            RES_DEV="$RES_A_DEV"
+        fi
+    fi
+}
+
+is_mounted()
+{
+    grep -q " $1 " /proc/mounts 2>/dev/null
+}
+
+# Verify dd read exact 4096-byte window(s) and ALL bytes are 0x00 or 0xFF.
+# Checks both offset 0 (FAT BPB + ext4 primary superblock @ +1024) and offset +32768
+# (backup boot/superblock region) so header-only corruption never looks blank!
+is_blank_device()
+{
+    local tmp_chk="/tmp/.blank_chk_$$"
+    local sz non_blank
+    rm -f "$tmp_chk"
+    if ! dd if="$1" of="$tmp_chk" bs=512 count=8 2>/dev/null; then
+        rm -f "$tmp_chk"
+        return 1
+    fi
+    sz=$(wc -c < "$tmp_chk" 2>/dev/null | tr -d ' ')
+    if [ "${sz:-0}" -ne 4096 ]; then
+        rm -f "$tmp_chk"
+        return 1
+    fi
+    non_blank=$(tr -d '\000\377' < "$tmp_chk" 2>/dev/null | wc -c | tr -d ' ')
+    rm -f "$tmp_chk"
+    [ "${non_blank:-1}" -eq 0 ] || return 1
+
+    # Secondary sample at +32 KiB (if partition >= 36 KiB)
+    if dd if="$1" of="$tmp_chk" bs=512 skip=64 count=8 2>/dev/null; then
+        sz=$(wc -c < "$tmp_chk" 2>/dev/null | tr -d ' ')
+        if [ "${sz:-0}" -eq 4096 ]; then
+            non_blank=$(tr -d '\000\377' < "$tmp_chk" 2>/dev/null | wc -c | tr -d ' ')
+            rm -f "$tmp_chk"
+            [ "${non_blank:-1}" -eq 0 ] || return 1
+        fi
+    fi
+    rm -f "$tmp_chk"
+    return 0
+}
+
+detect_fstype()
+{
+    local dev="$1"
+    local out fstype=""
+    if command -v blkid >/dev/null 2>&1; then
+        out=$(blkid "$dev" 2>/dev/null || true)
+        case "$out" in
+            *'TYPE="'*)
+                fstype="${out#*TYPE=\"}"
+                fstype="${fstype%%\"*}"
+                ;;
+        esac
+    fi
+    echo "$fstype"
+}
+
+run_e2fsck()
+{
+    local dev="$1"
+    if command -v e2fsck >/dev/null 2>&1; then
+        e2fsck -p "$dev" >/dev/null 2>&1 || true
+    fi
+}
+
+format_ext4_dev()
+{
+    local dev="$1"
+    local label="$2"
+    local ext_opts="nodiscard,lazy_itable_init=1,lazy_journal_init=1"
+    if command -v mke2fs >/dev/null 2>&1; then
+        mke2fs -t ext4 -F -E "$ext_opts" -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -E "$ext_opts" -O ^64bit -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mke2fs -t ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
+    elif command -v mkfs.ext4 >/dev/null 2>&1; then
+        mkfs.ext4 -F -E "$ext_opts" -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -E "$ext_opts" -O ^64bit -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -O ^64bit,^metadata_csum -L "$label" "$dev" >/dev/null 2>&1 || \
+            mkfs.ext4 -F -O ^64bit -L "$label" "$dev" >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+format_userdata_dev()
+{
+    local dev="$1"
+    if [ "$USERDATA_DEFAULT_FSTYPE" = "vfat" ]; then
+        if command -v mkfs.vfat >/dev/null 2>&1; then
+            mkfs.vfat -n MINI_DATA "$dev" >/dev/null 2>&1 && return 0
+        fi
+    fi
+    format_ext4_dev "$dev" "MINI_DATA"
+}
+
+mount_ext4_rw()
+{
+    local dev="$1"
+    local mp="$2"
+    [ -b "$dev" ] || return 1
+    mkdir -p "$mp"
+    run_e2fsck "$dev"
+    mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null || \
+        mount -o rw,noatime "$dev" "$mp" 2>/dev/null
+}
+
+# Expand a compact flashed ext4 image (e.g. 32 MiB app.ext4 / resource.ext4) to
+# fill its full GPT block device (256 MiB) when partition size exceeds filesystem
+# size by > 4 MiB (4096 KiB). Supports both offline pre-mount (resize2fs -f) and
+# online post-mount (resize2fs) execution.
+auto_expand_ext4_dev()
+{
+    local dev="$1"
+    local mp="${2:-}"
+    local bname size_sys part_sectors part_kb
+    local resize_bin="" hdr="" blk_cnt="" blk_sz="" fs_kb=0 c
+
+    [ -b "$dev" ] || return 0
+    bname="${dev#/dev/}"
+    size_sys="/sys/class/block/$bname/size"
+    [ -r "$size_sys" ] || return 0
+
+    part_sectors=$(cat "$size_sys" 2>/dev/null | tr -d '[:space:]')
+    case "$part_sectors" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    part_kb=$((part_sectors / 2))
+    [ "$part_kb" -gt 4096 ] || return 0
+
+    for c in /sbin/resize2fs /usr/sbin/resize2fs; do
+        if [ -x "$c" ]; then
+            resize_bin="$c"
+            break
+        fi
+    done
+    [ -n "$resize_bin" ] || resize_bin=$(command -v resize2fs 2>/dev/null || true)
+    [ -n "$resize_bin" ] || return 0
+
+    if [ -x /sbin/dumpe2fs ]; then
+        hdr=$(/sbin/dumpe2fs -h "$dev" 2>/dev/null || true)
+    elif command -v dumpe2fs >/dev/null 2>&1; then
+        hdr=$(dumpe2fs -h "$dev" 2>/dev/null || true)
+    elif [ -x /sbin/tune2fs ]; then
+        hdr=$(/sbin/tune2fs -l "$dev" 2>/dev/null || true)
+    elif command -v tune2fs >/dev/null 2>&1; then
+        hdr=$(tune2fs -l "$dev" 2>/dev/null || true)
+    fi
+
+    if [ -n "$hdr" ]; then
+        blk_cnt=$(printf '%s\n' "$hdr" | awk -F: '/^Block count:/{gsub(/[[:space:]]/, "", $2); print $2; exit}')
+        blk_sz=$(printf '%s\n' "$hdr" | awk -F: '/^Block size:/{gsub(/[[:space:]]/, "", $2); print $2; exit}')
+        case "${blk_cnt}:${blk_sz}" in
+            ''|:*|*:|*[!0-9:]*) ;;
+            *)
+                if [ "$blk_sz" -ge 1024 ]; then
+                    fs_kb=$(( blk_cnt * (blk_sz / 1024) ))
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "$fs_kb" -le 0 ] && [ -n "$mp" ] && is_mounted "$mp"; then
+        fs_kb=$(df -kP "$mp" 2>/dev/null | awk 'NR==2{print $2}')
+        case "$fs_kb" in
+            ''|*[!0-9]*) fs_kb=0 ;;
+        esac
+    fi
+
+    [ "$fs_kb" -gt 0 ] || return 0
+    [ "$part_kb" -gt $((fs_kb + 4096)) ] || return 0
+
+    echo "[S20mount] auto-expanding $dev ext4 (${fs_kb}K -> ${part_kb}K) ..."
+    if [ -n "$mp" ] && is_mounted "$mp"; then
+        "$resize_bin" "$dev" >/dev/null 2>&1 || \
+            echo "[S20mount] WARN: online resize2fs failed on $dev"
+    else
+        if command -v e2fsck >/dev/null 2>&1; then
+            e2fsck -fy "$dev" >/dev/null 2>&1 || e2fsck -p "$dev" >/dev/null 2>&1 || true
+        fi
+        "$resize_bin" -f "$dev" >/dev/null 2>&1 || \
+            "$resize_bin" "$dev" >/dev/null 2>&1 || \
+            echo "[S20mount] WARN: offline resize2fs failed on $dev"
+    fi
+    return 0
+}
+
+# Return 0 if an inactive fallback subslot for domain ('app' or 'res') is marked
+# both bootable=1 and successful=1 in misc metadata.
+has_confirmed_subslot_fallback()
+{
+    local ota_tool="$1"
+    local dom="$2"
+    local info=""
+
+    [ -n "$ota_tool" ] || return 1
+    info=$("$ota_tool" --status 2>/dev/null || "$ota_tool" --slot 2>/dev/null || true)
+    [ -n "$info" ] || return 1
+
+    if [ "$dom" = "app" ]; then
+        printf '%s\n' "$info" | sed -n '/^App Subslot:/,/^Resource Subslot:/p' | \
+            grep -q "bootable=1, successful=1, active=0"
+    else
+        printf '%s\n' "$info" | sed -n '/^Resource Subslot:/,$p' | \
+            grep -q "bootable=1, successful=1, active=0"
+    fi
+}
+
+# Mount an A/B ext4 subslot (/app or /resource) rw,noatime with:
+#   1. Automatic 32M -> 256M resize2fs expansion when GPT partition > ext4 + 4 MiB;
+#   2. Rollback to confirmed fallback subslot when available;
+#   3. Factory blank-partition fallback (mke2fs -t ext4 -O ^64bit,^metadata_csum)
+#      ONLY when strictly blank (0x00/0xFF at +0 and +32 KiB) and no confirmed
+#      fallback slot exists. Non-blank partitions are NEVER auto-formatted!
+mount_ab_ext4_slot()
+{
+    local dev="$1"
+    local mp="$2"
+    local label="$3"
+    local dom="$4"
+    local ota_tool="$5"
+    local fallback_dev="$6"
+
+    LAST_SLOT_DEV="$dev"
+    if is_mounted "$mp"; then
+        mount -o remount,rw,noatime "$mp" 2>/dev/null || true
+        auto_expand_ext4_dev "$dev" "$mp"
+        return 0
+    fi
+
+    if [ -b "$dev" ]; then
+        mkdir -p "$mp"
+        run_e2fsck "$dev"
+        auto_expand_ext4_dev "$dev"
+        if mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null || \
+           mount -o rw,noatime "$dev" "$mp" 2>/dev/null; then
+            auto_expand_ext4_dev "$dev" "$mp"
+            return 0
+        fi
+    fi
+
+    # Prefer rolling back to a confirmed fallback subslot before considering blank format
+    if [ -n "$ota_tool" ] && has_confirmed_subslot_fallback "$ota_tool" "$dom"; then
+        echo "[S20mount] WARN: Failed to mount $dev on $mp; attempting confirmed $label rollback ..."
+        if "$ota_tool" --rollback -d "$dom" 2>/dev/null; then
+            dev=$("$ota_tool" --get-dev "$dom" 2>/dev/null || echo "$fallback_dev")
+            LAST_SLOT_DEV="$dev"
+            if [ -b "$dev" ]; then
+                mkdir -p "$mp"
+                run_e2fsck "$dev"
+                auto_expand_ext4_dev "$dev"
+                if mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null || \
+                   mount -o rw,noatime "$dev" "$mp" 2>/dev/null; then
+                    auto_expand_ext4_dev "$dev" "$mp"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    # Factory blank-partition fallback: ONLY when strictly blank and no confirmed fallback exists
+    if [ -b "$dev" ] && ! has_confirmed_subslot_fallback "$ota_tool" "$dom" && is_blank_device "$dev"; then
+        echo "[S20mount] blank $label partition detected on $dev (no confirmed fallback slot), formatting as ext4 ..."
+        if format_ext4_dev "$dev" "$label" && mount_ext4_rw "$dev" "$mp"; then
+            return 0
+        fi
+        echo "[S20mount] WARN: Failed to format/mount blank $dev on $mp"
+    elif [ -n "$ota_tool" ] && "$ota_tool" --rollback -d "$dom" 2>/dev/null; then
+        echo "[S20mount] WARN: Failed to mount $dev on $mp; rolled back $label subslot ..."
+        dev=$("$ota_tool" --get-dev "$dom" 2>/dev/null || echo "$fallback_dev")
+        LAST_SLOT_DEV="$dev"
+        if [ -b "$dev" ]; then
+            mkdir -p "$mp"
+            run_e2fsck "$dev"
+            auto_expand_ext4_dev "$dev"
+            if mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null || \
+               mount -o rw,noatime "$dev" "$mp" 2>/dev/null; then
+                auto_expand_ext4_dev "$dev" "$mp"
+                return 0
+            fi
+        fi
+    else
+        echo "[S20mount] WARN: Failed to mount $dev on $mp (non-blank partition preserved; no fallback slot)"
+    fi
+
+    echo "${label}_mount_failed" >> /tmp/ab_mount_failed
+    return 1
+}
+
+mount_userdata_rw()
+{
+    local dev="$1"
+    local mp="$2"
+    local fstype
+
+    [ -b "$dev" ] || return 1
+    mkdir -p "$mp"
+    fstype=$(detect_fstype "$dev")
+
+    case "$fstype" in
+        ext4|ext3|ext2)
+            run_e2fsck "$dev"
+            mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+            ;;
+        vfat|msdos|fat*)
+            if command -v fsck.vfat >/dev/null 2>&1; then
+                fsck.vfat -a "$dev" >/dev/null 2>&1 || true
+            fi
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
+            ;;
+        *)
+            # Probe ext4 then vfat when blkid TYPE= is absent on a non-blank partition
+            if ! is_blank_device "$dev"; then
+                run_e2fsck "$dev"
+                mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+                if command -v fsck.vfat >/dev/null 2>&1; then
+                    fsck.vfat -a "$dev" >/dev/null 2>&1 || true
+                fi
+                mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
+                mount -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+            fi
+            ;;
+    esac
+
+    # P0-02 CRITICAL GUARD: ONLY format when the partition is strictly blank (all 0x00/0xFF)!
+    if ! is_blank_device "$dev"; then
+        echo "[S20mount] ERROR: non-blank userdata (${fstype:-unknown}) on $dev failed rw mount; refusing destructive format!"
+        case "$fstype" in
+            ext4|ext3|ext2)
+                if mount -t ext4 -o ro,noatime,noload "$dev" "$mp" 2>/dev/null || \
+                   mount -t ext4 -o ro,noatime "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+            vfat|msdos|fat*)
+                if mount -t vfat -o "$VFAT_RO_OPTS" "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+            *)
+                if mount -t ext4 -o ro,noatime,noload "$dev" "$mp" 2>/dev/null || \
+                   mount -t vfat -o "$VFAT_RO_OPTS" "$dev" "$mp" 2>/dev/null || \
+                   mount -o ro,noatime "$dev" "$mp" 2>/dev/null; then
+                    echo "[S20mount] WARN: mounted non-blank userdata $dev read-only on $mp to preserve user data"
+                    return 0
+                fi
+                ;;
+        esac
+        return 1
+    fi
+
+    echo "[S20mount] blank userdata detected on $dev, formatting as ${USERDATA_DEFAULT_FSTYPE} (MINI_DATA) ..."
+    if format_userdata_dev "$dev"; then
+        fstype=$(detect_fstype "$dev")
+        if [ "$fstype" = "vfat" ]; then
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
+        else
+            mount -t ext4 -o rw,noatime "$dev" "$mp" 2>/dev/null && return 0
+            mount -t vfat -o "$VFAT_RW_OPTS" "$dev" "$mp" 2>/dev/null && return 0
+        fi
+    fi
+
+    return 1
+}
+
+do_mount_userdata()
+{
+    resolve_all_partitions
+    if is_mounted "$USERDATA_MOUNT"; then
+        return 0
+    fi
+    if [ ! -b "$USERDATA_DEV" ]; then
+        echo "[S20mount] ERROR: $USERDATA_DEV block device not found"
+        return 1
+    fi
+    if mount_userdata_rw "$USERDATA_DEV" "$USERDATA_MOUNT"; then
+        echo "[S20mount] mounted $USERDATA_DEV on $USERDATA_MOUNT"
+        return 0
+    fi
+    echo "[S20mount] ERROR: Failed to mount $USERDATA_DEV on $USERDATA_MOUNT"
+    return 1
+}
+
+apply_vm_dirty_tuning()
+{
+    # Bound page-cache dirty writeback to limit power-cut data loss on rw ext4
+    echo 2097152 > /proc/sys/vm/dirty_background_bytes 2>/dev/null || true
+    echo 6291456 > /proc/sys/vm/dirty_bytes 2>/dev/null || true
+}
+
+do_start()
+{
+    local slot_err=0
+    local ota_tool cmdline
+
+    mkdir -p /tmp "$APP_MOUNT" "$RES_MOUNT" "$MANUF_MOUNT" "$REFACTORY_MOUNT" "$USERDATA_MOUNT"
+    is_mounted /tmp || mount -t tmpfs -o size=8m,nosuid,nodev tmpfs /tmp
+    rm -f /tmp/ab_mount_failed
+
+    apply_vm_dirty_tuning
+
+    # Ensure rootfs (/) is mounted rw,noatime (PR #22 / Trap 7)
+    mount -o remount,rw,noatime / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
+
+    ota_tool=$(find_ota_tool)
+    if [ -n "$ota_tool" ]; then
+        "$ota_tool" --boot-check 2>/dev/null || true
+    fi
+
+    detect_slot_devices
+    echo "[S20mount] Slot=$SYS_SLOT (rw,noatime): app=$APP_DEV, resource=$RES_DEV, manufacturer=$MANUF_DEV, userdata=$USERDATA_DEV"
+
+    # 1. Mount /app (ext4 rw,noatime, auto-expand 32M->256M, rollback or blank factory format)
+    if ! mount_ab_ext4_slot "$APP_DEV" "$APP_MOUNT" "app" "app" "$ota_tool" "$APP_A_DEV"; then
+        slot_err=1
+    fi
+    APP_DEV="$LAST_SLOT_DEV"
+
+    # 2. Mount /resource (ext4 rw,noatime, auto-expand 32M->256M, rollback or blank factory format)
+    if ! mount_ab_ext4_slot "$RES_DEV" "$RES_MOUNT" "resource" "res" "$ota_tool" "$RES_A_DEV"; then
+        slot_err=1
+    fi
+    RES_DEV="$LAST_SLOT_DEV"
+
+    # 3. Mount /manufacturer (ext4 rw,noatime); auto-format ONLY if strictly blank on first factory boot
+    if [ -b "$MANUF_DEV" ] && ! is_mounted "$MANUF_MOUNT"; then
+        if ! mount_ext4_rw "$MANUF_DEV" "$MANUF_MOUNT"; then
+            if is_blank_device "$MANUF_DEV"; then
+                echo "[S20mount] blank manufacturer partition detected, formatting $MANUF_DEV as ext4 ..."
+                if format_ext4_dev "$MANUF_DEV" "manufacturer"; then
+                    mount_ext4_rw "$MANUF_DEV" "$MANUF_MOUNT" || \
+                        echo "[S20mount] WARN: Failed to mount freshly formatted $MANUF_DEV"
+                else
+                    echo "[S20mount] WARN: Failed to format blank $MANUF_DEV"
+                fi
+            else
+                echo "[S20mount] WARN: Failed to mount $MANUF_DEV on $MANUF_MOUNT (non-blank partition preserved; run '$0 format manufacturer' to reformat)"
+            fi
+        fi
+    elif is_mounted "$MANUF_MOUNT"; then
+        mount -o remount,rw,noatime "$MANUF_MOUNT" 2>/dev/null || true
+    fi
+
+    # Honor persistent /manufacturer/enable_boot_ko opt-in now that /manufacturer is mounted
+    if [ -e "${MANUF_MOUNT}/enable_boot_ko" ] && [ -x /etc/init.d/S10ko ]; then
+        /etc/init.d/S10ko start || true
+    fi
+
+    # 4. /refactory stays UNMOUNTED during normal boot unless recovery boot flag is active
+    cmdline=$(cat "$PROC_CMDLINE" 2>/dev/null || echo "")
+    case " $cmdline " in
+        *" recovery=1 "*|*" mini_recovery=1 "*|*" mount_refactory=1 "*)
+            do_mount_refactory || true
+            ;;
+    esac
+
+    # 5. Mount /userdata (auto-detect ext4/vfat, fsck, auto-format ONLY if strictly blank)
+    if [ -b "$USERDATA_DEV" ] && ! is_mounted "$USERDATA_MOUNT"; then
+        if ! mount_userdata_rw "$USERDATA_DEV" "$USERDATA_MOUNT"; then
+            echo "[S20mount] WARN: Failed to mount $USERDATA_DEV on $USERDATA_MOUNT"
+        fi
+    fi
+
+    if [ "$slot_err" -ne 0 ]; then
+        return 1
+    fi
+    echo "[S20mount] all partitions mounted (rw,noatime)"
+    return 0
+}
+
+do_stop()
+{
+    sync
+    umount "$REFACTORY_MOUNT" 2>/dev/null || true
+    umount "$USERDATA_MOUNT"  2>/dev/null || true
+    umount "$MANUF_MOUNT"     2>/dev/null || true
+    umount "$RES_MOUNT"       2>/dev/null || true
+    umount "$APP_MOUNT"       2>/dev/null || true
+    mount -o remount,ro /     2>/dev/null || true
+    echo "[S20mount] partitions unmounted"
+    return 0
+}
+
+do_status()
+{
+    detect_slot_devices
+    echo "[S20mount] System Slot: $SYS_SLOT (app=$APP_DEV, resource=$RES_DEV, manufacturer=$MANUF_DEV, userdata=$USERDATA_DEV)"
+    for mp in / "$APP_MOUNT" "$RES_MOUNT" "$MANUF_MOUNT" "$USERDATA_MOUNT" /tmp; do
+        if is_mounted "$mp"; then
+            grep " ${mp} " /proc/mounts | head -1
+        else
+            echo "${mp}: UNMOUNTED"
+        fi
+    done
+    if [ -b "$REFACTORY_DEV" ]; then
+        if is_mounted "$REFACTORY_MOUNT"; then
+            grep " ${REFACTORY_MOUNT} " /proc/mounts | head -1
+        else
+            echo "${REFACTORY_MOUNT} (${REFACTORY_DEV}): PRESENT, UNMOUNTED (safe default)"
+        fi
+    else
+        echo "${REFACTORY_MOUNT} (${REFACTORY_DEV}): MISSING"
+    fi
+}
+
+do_mount_refactory()
+{
+    local mode="${1:-rw,noatime}"
+    resolve_all_partitions
+    if [ ! -b "$REFACTORY_DEV" ]; then
+        echo "[S20mount] ERROR: $REFACTORY_DEV block device not found"
+        return 1
+    fi
+    mkdir -p "$REFACTORY_MOUNT"
+    if is_mounted "$REFACTORY_MOUNT"; then
+        mount -o "remount,${mode}" "$REFACTORY_MOUNT" 2>/dev/null || true
+        echo "[S20mount] $REFACTORY_DEV already mounted on $REFACTORY_MOUNT ($mode)"
+        return 0
+    fi
+    run_e2fsck "$REFACTORY_DEV"
+    if mount -t ext4 -o "$mode" "$REFACTORY_DEV" "$REFACTORY_MOUNT" 2>/dev/null || \
+       mount -o "$mode" "$REFACTORY_DEV" "$REFACTORY_MOUNT" 2>/dev/null; then
+        echo "[S20mount] mounted $REFACTORY_DEV on $REFACTORY_MOUNT (ext4 $mode)"
+        return 0
+    fi
+    echo "[S20mount] ERROR: Failed to mount $REFACTORY_DEV on $REFACTORY_MOUNT"
+    return 1
+}
+
+do_umount_refactory()
+{
+    if is_mounted "$REFACTORY_MOUNT"; then
+        sync
+        umount "$REFACTORY_MOUNT" || return 1
+        echo "[S20mount] unmounted $REFACTORY_MOUNT"
+    else
+        echo "[S20mount] $REFACTORY_MOUNT is already unmounted"
+    fi
+    return 0
+}
+
+do_remount()
+{
+    local mode="$1"
+    local target="${2:-all}"
+    local opts="$mode"
+    local mp rc=0
+
+    [ "$mode" = "rw" ] && opts="rw,noatime"
+    [ "$mode" = "ro" ] && sync
+
+    case "$target" in
+        all)
+            for mp in "$MANUF_MOUNT" "$RES_MOUNT" "$APP_MOUNT" /; do
+                if is_mounted "$mp"; then
+                    mount -o "remount,${opts}" "$mp" || rc=1
+                fi
+            done
+            return "$rc"
+            ;;
+        /|root|rootfs)              mp="/" ;;
+        app|/app)                   mp="$APP_MOUNT" ;;
+        resource|/resource)         mp="$RES_MOUNT" ;;
+        manufacturer|/manufacturer) mp="$MANUF_MOUNT" ;;
+        refactory|/refactory)       mp="$REFACTORY_MOUNT" ;;
+        userdata|/userdata)         mp="$USERDATA_MOUNT" ;;
+        *)
+            echo "Usage: $0 remount_${mode} [all|root|app|resource|manufacturer|refactory|userdata]"
+            return 1
+            ;;
+    esac
+    mount -o "remount,${opts}" "$mp"
+}
+
+do_format()
+{
+    local target="${1:-userdata}"
+    resolve_all_partitions
+    case "$target" in
+        manufacturer)
+            umount "$MANUF_MOUNT" 2>/dev/null || true
+            format_ext4_dev "$MANUF_DEV" "manufacturer" && mount_ext4_rw "$MANUF_DEV" "$MANUF_MOUNT"
+            ;;
+        userdata)
+            umount "$USERDATA_MOUNT" 2>/dev/null || true
+            format_userdata_dev "$USERDATA_DEV" && mount_userdata_rw "$USERDATA_DEV" "$USERDATA_MOUNT"
+            ;;
+        all)
+            do_format manufacturer
+            do_format userdata
+            ;;
+        *)
+            echo "Error: Refusing to format slot partition '$target' (only manufacturer|userdata|all allowed)"
+            return 1
+            ;;
+    esac
+}
+
+case "$1" in
+    start)            do_start ;;
+    stop)             do_stop ;;
+    restart)          do_stop; do_start ;;
+    status)           do_status ;;
+    mount_userdata)   do_mount_userdata ;;
+    mount_refactory)  do_mount_refactory "$2" ;;
+    umount_refactory) do_umount_refactory ;;
+    remount_rw)       do_remount rw "$2" ;;
+    remount_ro)       do_remount ro "$2" ;;
+    format)           do_format "$2" ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status|mount_userdata|mount_refactory|umount_refactory|remount_rw|remount_ro|format [manufacturer|userdata|all]}"
+        exit 1
+        ;;
+esac

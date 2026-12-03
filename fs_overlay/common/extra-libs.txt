@@ -7,7 +7,7 @@
 # "libssp.so.0: cannot open shared object file".
 #
 # One shell glob per line; files are copied from the toolchain sysroot
-# (build/buildroot/buildroot/output/host/<tuple>/sysroot) into the image's /lib
+# (build/<product>/buildroot/buildroot/output/host/<tuple>/sysroot) into the image's /lib
 # during the filesystem stage, before the rootfs image is packed.
 
 libssp.so*

@@ -1,0 +1,129 @@
+#!/bin/sh
+##
+ # @file S01udev
+ # @brief Device hotplug/coldplug manager (mdev / udevd), devpts, and early entropy seed.
+ #
+ # @note X2000 Buildroot uses BusyBox mdev (BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_MDEV=y)
+ #       over kernel devtmpfs. If udevd is installed, it is used automatically;
+ #       otherwise mdev -s populates coldplug nodes and mdev -df handles hotplug.
+ #
+ # Usage: S01udev {start|stop|restart|status}
+ #
+
+MDEV_PIDFILE="/var/run/mdev.pid"
+
+is_mounted()
+{
+    grep -q " $1 " /proc/mounts 2>/dev/null
+}
+
+seed_early_entropy()
+{
+    local ent
+    ent=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo 0)
+    if [ "${ent:-0}" -lt 256 ] && [ -x /usr/sbin/haveged ] && ! pidof haveged >/dev/null 2>&1; then
+        /usr/sbin/haveged -w 1024 >/dev/null 2>&1 || true
+    fi
+    if [ -w /dev/urandom ]; then
+        {
+            date '+%s%N' 2>/dev/null || date
+            cat /proc/uptime /proc/stat /proc/interrupts 2>/dev/null
+            echo "$$"
+        } > /dev/urandom 2>/dev/null || true
+    fi
+}
+
+do_start()
+{
+    seed_early_entropy
+
+    mkdir -p /dev/pts /dev/shm /dev/snd /var/run
+    is_mounted /dev/pts || mount -t devpts -o defaults,gid=5,mode=620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || true
+    is_mounted /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+
+    if command -v udevd >/dev/null 2>&1; then
+        if [ -w /proc/sys/kernel/hotplug ]; then
+            echo "" > /proc/sys/kernel/hotplug 2>/dev/null || true
+        fi
+        mkdir -p /dev/.udev
+        if ! pidof udevd >/dev/null 2>&1; then
+            udevd --daemon
+        fi
+        udevadm trigger 2>/dev/null || true
+        echo "[S01udev] udevd started"
+    elif [ -x /sbin/mdev ]; then
+        # Clear /proc/sys/kernel/hotplug so the kernel does not fork /sbin/mdev
+        # concurrently alongside the mdev -df netlink daemon on every uevent.
+        if [ -w /proc/sys/kernel/hotplug ]; then
+            echo "" > /proc/sys/kernel/hotplug 2>/dev/null || true
+        fi
+        /sbin/mdev -s 2>/dev/null || true
+        if ! pidof mdev >/dev/null 2>&1; then
+            start-stop-daemon -S -b -m -p "$MDEV_PIDFILE" -x /sbin/mdev -- -df 2>/dev/null || \
+                (/sbin/mdev -df >/dev/null 2>&1 &)
+            usleep 100000 2>/dev/null || sleep 1
+        fi
+        if pidof mdev >/dev/null 2>&1; then
+            echo "[S01udev] mdev coldplug (-s) and netlink daemon (-df) started"
+        else
+            rm -f "$MDEV_PIDFILE" 2>/dev/null || true
+            if [ -w /proc/sys/kernel/hotplug ]; then
+                echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
+            fi
+            echo "[S01udev] mdev coldplug (-s) started (fallback to /proc/sys/kernel/hotplug)"
+        fi
+    else
+        echo "[S01udev] WARN: neither udevd nor /sbin/mdev found (relying on devtmpfs)"
+    fi
+    return 0
+}
+
+do_stop()
+{
+    if [ -w /proc/sys/kernel/hotplug ]; then
+        echo "" > /proc/sys/kernel/hotplug 2>/dev/null || true
+    fi
+    if pidof udevd >/dev/null 2>&1; then
+        killall udevd 2>/dev/null || true
+    fi
+    if [ -f "$MDEV_PIDFILE" ]; then
+        start-stop-daemon -K -p "$MDEV_PIDFILE" 2>/dev/null || true
+        rm -f "$MDEV_PIDFILE"
+    elif pidof mdev >/dev/null 2>&1; then
+        killall mdev 2>/dev/null || true
+    fi
+    echo "[S01udev] stopped"
+    return 0
+}
+
+do_status()
+{
+    if pidof udevd >/dev/null 2>&1; then
+        echo "[S01udev] udevd: RUNNING"
+    elif pidof mdev >/dev/null 2>&1; then
+        echo "[S01udev] mdev: RUNNING"
+    else
+        echo "[S01udev] hotplug daemon: STOPPED"
+    fi
+    if is_mounted /dev/pts; then
+        echo "[S01udev] /dev/pts: MOUNTED"
+    else
+        echo "[S01udev] /dev/pts: NOT MOUNTED"
+    fi
+    if is_mounted /dev/shm; then
+        echo "[S01udev] /dev/shm: MOUNTED"
+    else
+        echo "[S01udev] /dev/shm: NOT MOUNTED"
+    fi
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

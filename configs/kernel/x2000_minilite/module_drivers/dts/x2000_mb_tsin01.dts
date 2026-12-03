@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Device Tree for Ingenic X2000H Mini-Lite Thermal Sight
+ * Core board: A-PCB-MB-TSIN01 V1.0 (X2000H 512 MiB SiP LPDDR3 + 64 GB eMMC)
+ * Daughterboards: A-PCB-JK-THG-CNT_VA, THG02-USB_VA, THG02-WIFI, THG02-OLED
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include "x2000.dtsi"
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <generated/autoconf.h>
+
+/ {
+	model = "Ingenic X2000H Mini-Lite (A-PCB-MB-TSIN01)";
+	compatible = "ingenic,x2000-mb-tsin01", "ingenic,x2000";
+
+	aliases {
+		serial3 = &uart3;
+		i2c6 = &i2c_bq;
+	};
+
+	chosen {
+		/*
+		 * Do NOT hardcode bootargs / mem= here:
+		 * CONFIG_MIPS_CMDLINE_FROM_BOOTLOADER=y inherits U-Boot/SPL
+		 * cmdline (mem=192M@0x0 rmem=64M@0xc000000 mem=256M@0x30000000
+		 * root=/dev/mmcblk0p7|p8 ...).
+		 */
+		stdout-path = "serial3:115200n8";
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* 23.75 MiB contiguous DMA pool for Helix VPU & Felix decoder */
+		reserved_memory: reserved_mem@04000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x04000000 0x017c0000>;
+		};
+
+		/* 256 KiB uncompressed pstore/ramoops blackbox (0x057C0000..0x057FFFFF) */
+		ramoops@057c0000 {
+			compatible = "ramoops";
+			reg = <0x057c0000 0x00040000>;
+			no-map;
+			unbuffered;
+			record-size = <0x00010000>;	/* 2 x 64 KiB dmesg crash slots */
+			console-size = <0x00010000>;	/* 64 KiB persistent console ring */
+			pmsg-size = <0x00010000>;	/* 64 KiB userspace pmsg ring */
+		};
+	};
+
+	extclk: extclk {
+		clock-frequency = <24000000>;
+	};
+
+	/*
+	 * Bit-banged I2C bus (i2c-6) for TI BQ25798 dual-2S charger on THG02-USB_VA:
+	 *   SDA = PC10 (MB CON5.62/R198 <-> CNT CON1.40 SPI0_SDO  -> I2C0_SDA_3V3 -> USB CON7.12 -> U6.15)
+	 *   SCL = PC11 (MB CON5.60/R197 <-> CNT CON1.42 SPI0_SCLK -> I2C0_SCL_3V3 -> USB CON7.11 -> U6.14)
+	 * External 4.7 kOhm pull-ups R35/R36 to 3V3 on THG02-USB_VA p.4.
+	 */
+	i2c_bq: i2c-gpio {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		sda-gpios = <&gpc 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
+		scl-gpios = <&gpc 11 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
+		i2c-gpio,delay-us = <5>;	/* ~100 kHz */
+		status = "okay";
+
+		bq25798: bq25798@6b {
+			compatible = "ti,bq25798";
+			reg = <0x6b>;
+			/* PC12: MB CON5.17 <-> CNT CON1.83 -> USB CON7.18 BQ25798_INT (OD, R27 10K PU) */
+			interrupt-parent = <&gpc>;
+			interrupts = <12 IRQ_TYPE_EDGE_FALLING>;
+			irq-gpios = <&gpc 12 GPIO_ACTIVE_LOW INGENIC_GPIO_NOBIAS>;
+			/* PC14: MB CON5.21 <-> CNT CON1.79 -> USB CON7.17 BQ25798_CE (active-low /CE) */
+			ce-gpios = <&gpc 14 GPIO_ACTIVE_LOW INGENIC_GPIO_NOBIAS>;
+			/* PC04: MB CON5.51 <-> CNT CON1.49 -> USB CON7.13 BQ25798_QON (optional input) */
+			qon-gpios = <&gpc 4 GPIO_ACTIVE_LOW INGENIC_GPIO_NOBIAS>;
+			/*
+			 * Authoritative schematic SADC channel mapping (verified on PDFs):
+			 *   - Internal 2S 16340 (BAT_IN):  USB_VA CON7.8 -> CNT CON6.8 -> CNT CON1.63
+			 *                                  <-> MB CON5.37 (37+63=100, ADC_CH1_IN) -> SADC_AUX1 (Ball V1, ch 1)
+			 *   - External 2S 18650 (VBAT_OUT): USB_VA CON7.9 -> CNT CON6.9 -> CNT CON1.61
+			 *                                  <-> MB CON5.39 (39+61=100, ADC_CH0_IN) -> SADC_AUX0 (Ball T3, ch 0)
+			 */
+			ti,int-bat-adc-channel = <1>;
+			ti,ext-bat-adc-channel = <0>;
+			/* USB_VA p.2 voltage dividers: R3/R4 = 402 kOhm, R5/R6 = 100 kOhm */
+			ti,adc-divider-high-kohm = <402>;
+			ti,adc-divider-low-kohm = <100>;
+			status = "okay";
+		};
+	};
+
+	/*
+	 * 4 physical buttons on A-PCB-JK-THG02-WIFI (all active-low to DGND):
+	 *   Node name MUST remain "gpio_keys" (no @addr) -> /sys/devices/platform/gpio_keys/
+	 *   - SW1 UP:    PB28 (MB CON5.43 <-> CNT CON1.57, R21 4.7K PU to 3V3)
+	 *   - SW3 DOWN:  PB29 (MB CON5.45 <-> CNT CON1.55, R22 4.7K PU to 3V3)
+	 *   - SW2 MENU:  PE25/BOOT_SEL0 (MB CON5.49 <-> CNT CON1.51; double N-MOS Q8+Q3 non-inverting, R156 4.7K PU)
+	 *   - SW4 POWER: PE31/RTC_WKUP_N (MB CON5.47 <-> CNT CON1.53; R169 4.7K PU to VDDIORTC)
+	 */
+	gpio_keys: gpio_keys {
+		compatible = "gpio-keys";
+		label = "gpio_keys";
+		autorepeat;
+
+		keyup {
+			label = "key-up";
+			linux,code = <KEY_UP>;
+			gpios = <&gpb 28 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+			debounce-interval = <20>;
+			gpio-key,wakeup;
+		};
+
+		keydown {
+			label = "key-down";
+			linux,code = <KEY_DOWN>;
+			gpios = <&gpb 29 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+			debounce-interval = <20>;
+			gpio-key,wakeup;
+		};
+
+		menu {
+			label = "control-menu";
+			linux,code = <KEY_MENU>;
+			gpios = <&gpe 25 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+			debounce-interval = <20>;
+			gpio-key,wakeup;
+		};
+
+		power {
+			label = "key-power";
+			linux,code = <KEY_POWER>;
+			gpios = <&gpe 31 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLUP>;
+			debounce-interval = <20>;
+			gpio-key,wakeup;
+		};
+	};
+};
+
+&cpufreq {
+	status = "disabled";
+	operating-points = <
+		/* kHz   uV */
+		1200000 900000
+		750000  900000
+		600000  900000
+		500000  900000
+		400000  900000
+		375000  900000
+		300000  900000
+		200000  900000
+	>;
+};
+
+&pinctrl {
+	/*
+	 * Apply safe-off initial low states (PB00, PB07, PC05, PC07, PE22) via
+	 * pinctrl hog so runtime drivers / SSH sysfs export can still claim them.
+	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&board_init_pb_low &board_init_pc_low &board_init_pe_low>;
+
+	/* Lock Port A (VIC0 DVP) and Port E/MSC2 (VDDIO_SD: AIC8800 / ICM-20948 INT1) to 1.8V */
+	ingenic,gpa_voltage = <GPIO_VOLTAGE_1V8>;
+	ingenic,gpe_msc_voltage = <GPIO_VOLTAGE_1V8>;
+};
+
+/*
+ * Hardware-safety GPIO hogs (permanently locked against accidental runtime export):
+ *   - PC00 (vddio-sd-1v8-en): keep 1.8V VDDIO_SD rail enabled.
+ *   - PE23 (efuse-pwr-off): keep MB Q2 CJ3139K P-MOS gate HIGH so AVDEFUSE stays 0V.
+ *   - Do NOT hog PB01/PE02 (WiFi), PE05 (IMU INT1), or PB00/PB07/PC05/PC07/PE22.
+ */
+&gpc {
+	vddio-sd-1v8-hog {
+		gpio-hog;
+		gpios = <0 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
+		output-high;
+		line-name = "vddio-sd-1v8-en";
+	};
+};
+
+&gpe {
+	/* PE23: MB Q2 CJ3139K P-MOS gate EFUSE_N (active-low -> high keeps AVDEFUSE off) */
+	efuse-pwr-off-hog {
+		gpio-hog;
+		gpios = <23 GPIO_ACTIVE_HIGH INGENIC_GPIO_HIZ>;
+		output-high;
+		line-name = "efuse-pwr-off";
+	};
+};
+
+/* UARTs: UART2 (IR core), UART3 (debug console), UART9 (LRF); disable UART0/UART1 to avoid pin conflicts */
+&uart0 {
+	status = "disabled";
+};
+
+&uart1 {
+	status = "disabled";
+};
+
+&uart2 {
+	status = "okay";
+	clock-names = "gate_uart2";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart2_pd>;
+};
+
+&uart3 {
+	status = "okay";
+	clock-names = "gate_uart3";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pc>;
+};
+
+&uart9 {
+	status = "okay";
+	clock-names = "gate_uart9";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart9_pb>;
+};
+
+/* Hardware I2C buses: I2C1 (OLED SY049 0x4E + TPS65132 0x3E), I2C5 (ICM-20948 0x68); disable unused I2C0/2/3/4 */
+&i2c0 {
+	status = "disabled";
+};
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pc>;
+};
+
+&i2c2 {
+	status = "disabled";
+};
+
+&i2c3 {
+	status = "disabled";
+};
+
+&i2c4 {
+	status = "disabled";
+};
+
+&i2c5 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c5_pc>;
+
+	/*
+	 * TDK InvenSense ICM-20948 9-axis IMU on THG-CNT_VA p.5 (AD0 -> GND via R27 1K => 0x68):
+	 *   SCL = PC27 (MB CON5.11 <-> CNT CON1.89), SDA = PC28 (MB CON5.7 <-> CNT CON1.93)
+	 *   INT1 = PE05 (MB CON5.61 <-> CNT CON1.39 -> 20948_INT_1V8, active-low OD, R26 2.2K PU to 1.8V)
+	 */
+	icm20948: icm20948@68 {
+		compatible = "invensense,icm20948";
+		reg = <0x68>;
+		interrupt-parent = <&gpe>;
+		interrupts = <5 IRQ_TYPE_EDGE_FALLING>;
+		irq-gpios = <&gpe 5 GPIO_ACTIVE_LOW INGENIC_GPIO_NOBIAS>;
+		status = "okay";
+	};
+};
+
+/* MSC0: 64 GB eMMC (FEMDNN064G-C9A61 / FEMDRW064G-88A19), 8-bit 1.8V HS200 on PD17..PD26 */
+&msc0 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&msc0_8bit>;
+	bus-width = <8>;
+	max-frequency = <100000000>;
+	non-removable;
+	cap-mmc-highspeed;
+	mmc-hs200-1_8v;
+	no-sd;
+	no-sdio;
+	ingenic,sdr-gpios = <0>;
+	ingenic,rst-gpios = <0>;
+};
+
+/*
+ * MSC1: AIC8800D80 (BL-M8800DS2) 1.8V 4-bit SDIO WiFi on PD08..PD13.
+ *   - ingenic,sdio_clk = <1> adds msc1 (pdev->id == 1) to manual_list for ingenic_mmc_manual_detect(1, 1|0).
+ *   - Default/disable pinctrl state holds PD08..PD13 in input pull-down (0V) so 1.8V SDIO pull-ups
+ *     never back-power unpowered BL-M8800DS2 when WiFi rails are at 0V; ingenic_mmc_manual_detect(1, 1)
+ *     switches to "enable" (msc1_4bit) with internal 1.8V pull-ups on CMD/DAT0..3.
+ */
+&msc1 {
+	status = "okay";
+	pinctrl-names = "default", "enable", "disable";
+	pinctrl-0 = <&msc1_4bit_off>;
+	pinctrl-1 = <&msc1_4bit>;
+	pinctrl-2 = <&msc1_4bit_off>;
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	no-mmc;
+	no-sd;
+	ingenic,sdio_clk = <1>;
+	ingenic,sdr-gpios = <0>;
+	ingenic,rst-gpios = <0>;
+	ingenic,removal-manual;
+};
+
+/* MSC2 pins (PE00..PE05) are used as GPIOs (PE02=WL_REG_ON, PE05=ICM-20948 INT1); keep disabled */
+&msc2 {
+	status = "disabled";
+};
+
+/* Pure eMMC platform: disable SFC so PE16..PE21 are never probed */
+&sfc {
+	status = "disabled";
+};
+
+/* USB 2.0 DWC2: pure peripheral gadget (hardware Descriptor-DMA, no external ID/VBUS pin) */
+&otg {
+	g-use-dma;
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&otg_phy {
+	status = "okay";
+};
+
+/* Core SoC peripherals */
+&sadc {
+	status = "okay";
+};
+
+&rtc {
+	status = "okay";
+	system-power-controller;
+	power-on-press-ms = <1000>;
+};
+
+&watchdog {
+	status = "okay";
+};
+
+&pdma {
+	status = "okay";
+};
+
+&dtrng {
+	status = "okay";
+};
+
+&helix {
+	status = "okay";
+	memory-region = <&reserved_memory>;
+};
+
+&felix {
+	status = "okay";
+	memory-region = <&reserved_memory>;
+};
+
+/* Disable unused built-in blocks (display/camera/rotator use out-of-tree module_driver in Stage 2/3) */
+&dpu {
+	status = "disabled";
+};
+
+&rotate {
+	status = "disabled";
+};
+
+&icodec {
+	status = "disabled";
+};
+
+&pwm {
+	status = "disabled";
+};
+
+&mac0 {
+	status = "disabled";
+};
+
+&mac1 {
+	status = "disabled";
+};
+
+&spi0 {
+	status = "disabled";
+};
+
+&spi1 {
+	status = "disabled";
+};
+
+&nemc {
+	status = "disabled";
+};
+
+&efuse {
+	status = "disabled";
+};
+
+/* Board sleep GPIO defaults */
+&gpa {
+	ingenic,gpio-sleep-pullup	= <>;
+	ingenic,gpio-sleep-pulldown	= <>;
+	ingenic,gpio-sleep-hiz		= <>;
+	ingenic,gpio-sleep-low		= <>;
+	ingenic,gpio-sleep-high		= <>;
+	ingenic,gpio-sleep-wakeup	= <>;
+};
+
+&gpb {
+	ingenic,gpio-sleep-pullup	= <>;
+	ingenic,gpio-sleep-pulldown	= <>;
+	ingenic,gpio-sleep-hiz		= <>;
+	ingenic,gpio-sleep-low		= <>;
+	ingenic,gpio-sleep-high		= <>;
+	ingenic,gpio-sleep-wakeup	= <>;
+};
+
+&gpc {
+	ingenic,gpio-sleep-pullup	= <>;
+	ingenic,gpio-sleep-pulldown	= <>;
+	ingenic,gpio-sleep-hiz		= <>;
+	ingenic,gpio-sleep-low		= <>;
+	ingenic,gpio-sleep-high		= <>;
+	ingenic,gpio-sleep-wakeup	= <>;
+};
+
+&gpd {
+	ingenic,gpio-sleep-pullup	= <>;
+	ingenic,gpio-sleep-pulldown	= <>;
+	ingenic,gpio-sleep-hiz		= <>;
+	ingenic,gpio-sleep-low		= <>;
+	ingenic,gpio-sleep-high		= <>;
+	ingenic,gpio-sleep-wakeup	= <>;
+};
+
+&gpe {
+	ingenic,gpio-sleep-pullup	= <>;
+	ingenic,gpio-sleep-pulldown	= <>;
+	ingenic,gpio-sleep-hiz		= <>;
+	ingenic,gpio-sleep-low		= <>;
+	ingenic,gpio-sleep-high		= <>;
+	ingenic,gpio-sleep-wakeup	= <>;
+};
