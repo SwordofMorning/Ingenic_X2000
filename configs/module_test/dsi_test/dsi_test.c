@@ -1918,8 +1918,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* 9. Clean teardown (or keep image displayed when --keep is set) */
-	bool keep_now = opt_keep && (exit_rc != EXIT_HW_I2C_NACK);
+	/* 9. Clean teardown (or keep image/DSI stream active when --keep is set,
+	 * even on 0x4E I2C NACK, so bench DMM/oscilloscope probing sees live rails & HS) */
+	bool keep_now = opt_keep && !g_stop;
 	close_fb(&fb, keep_now, want_colorbar);
 
 	if (keep_now)

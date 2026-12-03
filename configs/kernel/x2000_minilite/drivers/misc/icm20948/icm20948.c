@@ -114,9 +114,13 @@ static struct icm20948_dev *g_icm20948;
 
 static inline struct icm20948_dev *icm20948_from_dev(struct device *dev)
 {
-	struct icm20948_dev *icm = dev ? dev_get_drvdata(dev) : NULL;
+	void *drv = dev ? dev_get_drvdata(dev) : NULL;
+	struct icm20948_dev *g = READ_ONCE(g_icm20948);
 
-	return icm ? icm : g_icm20948;
+	if (g && (dev == g->miscdev.this_device || drv == &g->miscdev))
+		return g;
+
+	return drv ? (struct icm20948_dev *)drv : g;
 }
 
 static int icm20948_write_reg_locked(struct icm20948_dev *icm, u8 reg, u8 val)
@@ -2086,7 +2090,8 @@ static int icm20948_probe(struct i2c_client *client,
 		goto err_class;
 	}
 	if (icm->miscdev.this_device) {
-		dev_set_drvdata(icm->miscdev.this_device, icm);
+		/* Never overwrite miscdev.this_device drvdata: misc_deregister()
+		 * expects drvdata == &icm->miscdev inside misc_devnode(). */
 		if (sysfs_create_group(&icm->miscdev.this_device->kobj,
 				       &icm20948_attr_group))
 			dev_warn(dev, "misc sysfs group attach warning\n");
