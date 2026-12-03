@@ -13,12 +13,37 @@
 # -lrt, -lm, etc.) or set tool-specific flags are never clobbered.
 
 SDK_ROOT      ?= $(abspath ..)
-SYSROOT       ?= $(SDK_ROOT)/buildroot/buildroot/output/staging
-DESTDIR       ?= $(SDK_ROOT)/buildroot/buildroot/output/target
+ifeq ($(strip $(SYSROOT)),)
+  ifneq ($(wildcard $(SDK_ROOT)/buildroot/buildroot/output/staging/usr/include),)
+    SYSROOT   := $(SDK_ROOT)/buildroot/buildroot/output/staging
+  else ifneq ($(wildcard $(abspath ../..)/build/x2000_minilite/buildroot/buildroot/output/staging/usr/include),)
+    SYSROOT   := $(abspath ../..)/build/x2000_minilite/buildroot/buildroot/output/staging
+  else
+    SYSROOT   := $(SDK_ROOT)/buildroot/buildroot/output/staging
+  endif
+endif
+ifeq ($(strip $(DESTDIR)),)
+  ifneq ($(wildcard $(SDK_ROOT)/buildroot/buildroot/output/target/usr),)
+    DESTDIR   := $(SDK_ROOT)/buildroot/buildroot/output/target
+  else ifneq ($(wildcard $(abspath ../..)/build/x2000_minilite/buildroot/buildroot/output/target/usr),)
+    DESTDIR   := $(abspath ../..)/build/x2000_minilite/buildroot/buildroot/output/target
+  else
+    DESTDIR   := $(SDK_ROOT)/buildroot/buildroot/output/target
+  endif
+endif
 TARGET_DIR    ?= $(DESTDIR)
 
 CROSS_COMPILE ?= mips-linux-gnu-
 HOSTCC        ?= gcc
+ifeq ($(origin CC),default)
+CC            := $(CROSS_COMPILE)gcc
+endif
+ifeq ($(origin CXX),default)
+CXX           := $(CROSS_COMPILE)g++
+endif
+ifeq ($(origin AR),default)
+AR            := $(CROSS_COMPILE)ar
+endif
 CC            ?= $(CROSS_COMPILE)gcc
 CXX           ?= $(CROSS_COMPILE)g++
 AR            ?= $(CROSS_COMPILE)ar
@@ -28,15 +53,17 @@ CFLAGS   ?= -EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa -D_FILE_OFFSET_
 CXXFLAGS ?= $(CFLAGS)
 LDFLAGS  ?=
 
-ifneq ($(wildcard $(SYSROOT)/usr/include),)
-  ifeq (,$(findstring --sysroot,$(CFLAGS)))
-    CFLAGS   += --sysroot=$(SYSROOT) -I$(SYSROOT)/usr/include
-  endif
-  ifeq (,$(findstring --sysroot,$(CXXFLAGS)))
-    CXXFLAGS += --sysroot=$(SYSROOT) -I$(SYSROOT)/usr/include
-  endif
-  ifeq (,$(findstring --sysroot,$(LDFLAGS)))
-    LDFLAGS  += --sysroot=$(SYSROOT) -L$(SYSROOT)/usr/lib -L$(SYSROOT)/lib
+ifneq ($(strip $(SYSROOT)),)
+  ifneq ($(wildcard $(SYSROOT)/usr/include),)
+    ifeq (,$(findstring --sysroot,$(CFLAGS)))
+      CFLAGS   += --sysroot=$(SYSROOT) -I$(SYSROOT)/usr/include
+    endif
+    ifeq (,$(findstring --sysroot,$(CXXFLAGS)))
+      CXXFLAGS += --sysroot=$(SYSROOT) -I$(SYSROOT)/usr/include
+    endif
+    ifeq (,$(findstring --sysroot,$(LDFLAGS)))
+      LDFLAGS  += --sysroot=$(SYSROOT) -L$(SYSROOT)/usr/lib -L$(SYSROOT)/lib -Wl,-rpath-link,$(SYSROOT)/usr/lib -Wl,-rpath-link,$(SYSROOT)/lib
+    endif
   endif
 endif
 
