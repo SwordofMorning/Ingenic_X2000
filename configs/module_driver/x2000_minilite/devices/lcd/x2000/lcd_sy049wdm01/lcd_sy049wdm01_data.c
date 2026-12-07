@@ -145,7 +145,7 @@ static const struct sy049_mode_cfg g_sy049_modes[] = {
         .p12_c2 = { 0xC1, 0x03, 0x92, 0x00, 0x0D, 0x00, 0xE4 },
     },
     {
-        /* 1280x720@50Hz (SCACTRL=1, CASET=0x0050, HTOT=1391, VTOT=998) */
+        /* 1280x720@50Hz -> 1920x1080 (1.5x SCACTRL=2, CASET=0x0000, F22F=0, HTOT=1391, VTOT=998) */
         .name = "1280p50",
         .alias = "720p50",
         .width = 1280, .height = 720, .fps = 50,
@@ -153,10 +153,10 @@ static const struct sy049_mode_cfg g_sy049_modes[] = {
         .vsa = 2,  .vbp = 14, .vfp = 262,
         .pclk_hz = 70222222U,
         .byte_clock_khz = 118750U,
-        .scactrl = 0x0001,
-        .col_offset_2a = 0x0050,
-        .f22f = 0x0001,
-        .reg_80 = { 0x01, 0x40, 0x68, 0x0E, 0x00, 0x31 },
+        .scactrl = 0x0002,
+        .col_offset_2a = 0x0000,
+        .f22f = 0x0000,
+        .reg_80 = { 0x01, 0x40, 0xE0, 0x0E, 0x00, 0x31 },
         .reg_81 = { 0x03, 0x04, 0x00, 0x10, 0x01, 0x06, 0x00 },
         .p12_c2 = { 0xC1, 0x03, 0x92, 0x00, 0x0D, 0x00, 0xE4 },
     },
@@ -494,7 +494,7 @@ static int sy049_write_panel_table(struct sy049_dev *sdev,
     u16 em_hi = (em_wd >> 8) & 0x03U;
     u16 em_lo = em_wd & 0xFFU;
     u16 r8106_val = (scaler_r8106 && mc->scactrl != 0) ? 0x0001 : mc->reg_81[6];
-    u16 f22f_val = (mc->width <= 1440U) ? 0x0001 : 0x0000;
+    u16 f22f_val = mc->f22f;
     int i;
 
     /* Page 0: DBV Brightness & Scaler geometry */
@@ -1392,7 +1392,11 @@ static void __exit lcd_sy049wdm01_exit(void)
     kfree(sdev);
 }
 
+#ifdef MODULE
 module_init(lcd_sy049wdm01_init);
+#else
+late_initcall(lcd_sy049wdm01_init);
+#endif
 module_exit(lcd_sy049wdm01_exit);
 
 MODULE_DESCRIPTION("SeeYA 0.49-inch MIPI-DSI Micro-OLED (SY049WDM01) + TPS65132 Driver for X2000H");

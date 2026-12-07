@@ -31,6 +31,40 @@ module_param(rmem_start, ulong, 0644);
 static unsigned int rmem_size = 0;
 module_param(rmem_size, uint, 0644);
 
+#ifndef MODULE
+/*
+ * Parse U-Boot SPL's "rmem=<size>@<phys>" kernel bootarg (e.g. rmem=64M@0xc000000)
+ * when rmem_manager is built-in (=y), while still allowing explicit
+ * rmem_manager.rmem_start / rmem_manager.rmem_size overrides on bootargs.
+ */
+static int __init rmem_cmdline_setup(char *str)
+{
+    char *endp;
+    unsigned long long sz, base;
+
+    if (!str || !*str)
+        return 0;
+
+    if (rmem_start && rmem_size)
+        return 1;
+
+    sz = memparse(str, &endp);
+    if (!sz || *endp != '@')
+        return 0;
+
+    base = memparse(endp + 1, &endp);
+    if (!base || sz > (unsigned long long)UINT_MAX || base > (unsigned long long)ULONG_MAX)
+        return 0;
+
+    if (!rmem_size)
+        rmem_size = (unsigned int)sz;
+    if (!rmem_start)
+        rmem_start = (unsigned long)base;
+    return 1;
+}
+__setup("rmem=", rmem_cmdline_setup);
+#endif
+
 static unsigned int rmem_total_size = 0;
 
 static LIST_HEAD(free_list);

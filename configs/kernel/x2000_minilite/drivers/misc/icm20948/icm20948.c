@@ -2306,6 +2306,7 @@ static struct i2c_driver icm20948_driver = {
 		.name = ICM20948_DRV_NAME,
 		.of_match_table = icm20948_of_match,
 		.pm = &icm20948_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = icm20948_probe,
 	.remove = icm20948_remove,

@@ -523,6 +523,51 @@ apply_vm_dirty_tuning()
     echo 6291456 > /proc/sys/vm/dirty_bytes 2>/dev/null || true
 }
 
+# Ensure the secondary (backup) GPT header & partition table reside at the physical
+# end of eMMC (e.g. 59680 MiB rather than the 59000 MiB image size flashed by
+# u-boot-with-spl-mbr-gpt.bin). Performs a read-only 'sgdisk -v' probe first and
+# invokes 'sgdisk -e' ONLY when gpt.cc reports an un-relocated or missing backup
+# GPT with a valid main header; subsequent boots perform zero writes to eMMC.
+ensure_backup_gpt_at_end()
+{
+    local blk="${1:-/dev/mmcblk0}"
+    local sgdisk_bin="" verify_out="" verify_rc=0 reloc_out="" reloc_rc=0
+
+    [ -b "$blk" ] || return 0
+    sgdisk_bin=$(command -v sgdisk 2>/dev/null || true)
+    if [ -z "$sgdisk_bin" ] && [ -x /usr/sbin/sgdisk ]; then
+        sgdisk_bin="/usr/sbin/sgdisk"
+    fi
+    [ -n "$sgdisk_bin" ] && [ -x "$sgdisk_bin" ] || return 0
+
+    verify_out=$("$sgdisk_bin" -v "$blk" 2>&1) || verify_rc=$?
+    if [ "$verify_rc" -ne 0 ]; then
+        echo "[S20mount] WARN: $sgdisk_bin -v $blk exited $verify_rc; skipping backup GPT relocation"
+        return 0
+    fi
+
+    case "$verify_out" in
+        *"invalid main GPT header"*|*"Main header: ERROR"*|*"Disk is too small"*)
+            echo "[S20mount] WARN: main GPT anomaly on $blk; skipping automatic backup GPT relocation"
+            return 0
+            ;;
+    esac
+
+    case "$verify_out" in
+        *"doesn't reside"*"at the end of the disk"*|*"invalid backup GPT header, but valid main header"*)
+            echo "[S20mount] backup GPT not at end of $blk; relocating via $sgdisk_bin -e ..."
+            reloc_out=$("$sgdisk_bin" -e "$blk" 2>&1) || reloc_rc=$?
+            if [ "$reloc_rc" -eq 0 ]; then
+                sync
+                echo "[S20mount] relocated backup GPT to end of $blk"
+            else
+                echo "[S20mount] WARN: $sgdisk_bin -e $blk failed (rc=$reloc_rc): $reloc_out"
+            fi
+            ;;
+    esac
+    return 0
+}
+
 do_start()
 {
     local slot_err=0
@@ -536,6 +581,9 @@ do_start()
 
     # Ensure rootfs (/) is mounted rw,noatime (PR #22 / Trap 7)
     mount -o remount,rw,noatime / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
+
+    # Ensure backup GPT resides at physical end of eMMC (one-time idempotent repair)
+    ensure_backup_gpt_at_end /dev/mmcblk0
 
     ota_tool=$(find_ota_tool)
     if [ -n "$ota_tool" ]; then

@@ -602,7 +602,11 @@ static int __init ingenic_adc_init(void)
 {
 	return platform_driver_register(&ingenic_adc_driver);
 }
+#ifdef MODULE
 module_init(ingenic_adc_init);
+#else
+fs_initcall(ingenic_adc_init);
+#endif
 
 static void __exit ingenic_adc_exit(void)
 {

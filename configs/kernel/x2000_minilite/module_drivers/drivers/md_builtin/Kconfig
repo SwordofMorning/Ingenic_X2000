@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0
+
+menuconfig MD_BUILTIN
+	bool "Ingenic X2000H Mini-Lite built-in module_driver display & core stack"
+	depends on SOC_X2000 && FB
+	default y
+	help
+	  Compiles the Ingenic module_driver core utilities, rmem_manager,
+	  DPU rotator/layer_mixer/jzfb+mipi_dsi, and SeeYA SY049WDM01 OLED
+	  panel driver directly into vmlinux (xImage) in strict initcall order.
+
+if MD_BUILTIN
+
+config MD_BUILTIN_UTILS
+	bool "Ingenic module_driver core utilities (utils)"
+	default y
+
+config MD_BUILTIN_RMEM_MANAGER
+	bool "Ingenic reserved memory manager (rmem_manager)"
+	depends on MD_BUILTIN_UTILS
+	default y
+
+config MD_BUILTIN_SOC_ROTATOR
+	bool "Ingenic X2000 rotator driver (soc_rotator)"
+	depends on MD_BUILTIN_UTILS
+	default y
+
+config MD_BUILTIN_SOC_FB_LAYER_MIXER
+	bool "Ingenic X2000 DPU layer mixer driver (soc_fb_layer_mixer)"
+	depends on MD_BUILTIN_UTILS
+	default y
+
+config MD_BUILTIN_SOC_FB
+	bool "Ingenic X2000 DPU framebuffer & MIPI-DSI driver (soc_fb)"
+	depends on MD_BUILTIN_UTILS && MD_BUILTIN_RMEM_MANAGER && MD_BUILTIN_SOC_ROTATOR && MD_BUILTIN_SOC_FB_LAYER_MIXER
+	default y
+
+config MD_BUILTIN_LCD_SY049WDM01
+	bool "SeeYA 0.49-inch SY049WDM01 MIPI-DSI OLED + TPS65132 driver (lcd_sy049wdm01)"
+	depends on MD_BUILTIN_SOC_FB && I2C
+	default y
+
+endif # MD_BUILTIN

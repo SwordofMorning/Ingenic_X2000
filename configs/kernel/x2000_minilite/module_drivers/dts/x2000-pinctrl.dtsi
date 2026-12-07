@@ -102,6 +102,10 @@
 			ingenic,pinmux = <&gpc 23 24>;
 			ingenic,pinmux-funcsel = <PINCTL_FUNCTION2>;
 		};
+		i2c1_pc_gpio: i2c1-pc-gpio {
+			ingenic,pinmux = <&gpc 23 24>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCINPUT>;
+		};
 	};
 
 	i2c2_pin: i2c2-pin {
@@ -141,6 +145,10 @@
 		i2c5_pc: i2c5-pc {
 			ingenic,pinmux = <&gpc 27 28>;
 			ingenic,pinmux-funcsel = <PINCTL_FUNCTION1>;
+		};
+		i2c5_pc_gpio: i2c5-pc-gpio {
+			ingenic,pinmux = <&gpc 27 28>;
+			ingenic,pinmux-funcsel = <PINCTL_FUNCINPUT>;
 		};
 	};
 

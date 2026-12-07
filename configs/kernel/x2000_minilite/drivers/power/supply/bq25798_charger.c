@@ -39,6 +39,7 @@
 #include <linux/math64.h>
 #include <linux/pm.h>
 #include <linux/spinlock.h>
+#include <linux/of.h>
 #include <linux/mfd/ingenic_adc.h>
 #include "bq25798_charger.h"
 
@@ -3589,6 +3590,29 @@ static int bq25798_probe(struct i2c_client *client,
 		return ret;
 	}
 
+	/*
+	 * Ensure X2000 SADC AUX channels (BAT_IN / VBAT_OUT) have probed before
+	 * running initial 2S charge policy when ingenic,x2000-sadc is enabled.
+	 */
+	{
+		struct device_node *sadc_np =
+			of_find_compatible_node(NULL, NULL, "ingenic,x2000-sadc");
+		bool sadc_enabled = sadc_np && of_device_is_available(sadc_np);
+
+		of_node_put(sadc_np);
+		if (sadc_enabled) {
+			unsigned int raw_probe = 0, mv_probe = 0;
+
+			if (ingenic_sadc_read_raw((int)bq_dev->int_bat_adc_ch,
+						  &raw_probe, &mv_probe) == -ENODEV ||
+			    ingenic_sadc_read_raw((int)bq_dev->ext_bat_adc_ch,
+						  &raw_probe, &mv_probe) == -ENODEV) {
+				bq25798_set_ce_gpio(bq_dev, false);
+				return -EPROBE_DEFER;
+			}
+		}
+	}
+
 	ret = bq25798_hw_init(bq_dev);
 	if (ret) {
 		dev_err(dev, "failed to initialize 2S charging parameters: %d\n", ret);
@@ -3956,6 +3980,7 @@ static struct i2c_driver bq25798_driver = {
 		.of_match_table = bq25798_of_match,
 		.acpi_match_table = ACPI_PTR(bq25798_acpi_match),
 		.pm = &bq25798_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = bq25798_probe,
 	.remove = bq25798_remove,

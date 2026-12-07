@@ -3,17 +3,20 @@
  # @file S90haveged
  # @brief Entropy daemon / persistent random-seed manager for X2000H Mini-Lite.
  #
- # @note If /usr/sbin/haveged exists, starts '/usr/sbin/haveged -w 1024'.
- #       Otherwise (offline Stage 1 build without haveged):
- #         - start: restores /manufacturer/random-seed into /dev/urandom, mixes
- #                  system timing, sysfs/eMMC/MAC/pstore/interrupts entropy into
- #                  /dev/urandom, and refreshes /manufacturer/random-seed.
- #         - stop : saves 512 bytes from /dev/urandom to /manufacturer/random-seed.
+ # @note Runs alongside the X2000 hardware DTRNG (/dev/hwrng, CONFIG_HW_RANDOM_INGENIC):
+ #         - start: restores /manufacturer/random-seed (if present) and mixes /dev/hwrng
+ #                  plus system timing/sysfs/eMMC/MAC/pstore entropy into /dev/urandom,
+ #                  starts '/usr/sbin/haveged -w 1024 -r 0 -p /var/run/haveged.pid'
+ #                  (which tops up /dev/random via RNDADDENTROPY when entropy_avail < 1024
+ #                  without contending for /dev/hwrng), and refreshes /manufacturer/random-seed.
+ #         - stop : saves 512 bytes from /dev/urandom to /manufacturer/random-seed and
+ #                  stops haveged cleanly (waiting for exit so restart is race-free).
  #
  # Usage: S90haveged {start|stop|restart|status}
  #
 
 HAVEGED_BIN="/usr/sbin/haveged"
+PID_FILE="/var/run/haveged.pid"
 SEED_FILE="${SEED_FILE:-/manufacturer/random-seed}"
 SEED_BYTES=512
 
@@ -58,48 +61,70 @@ mix_system_entropy()
 
 do_start()
 {
-    if [ -x "$HAVEGED_BIN" ]; then
-        if pidof haveged >/dev/null 2>&1; then
-            echo "[S90haveged] haveged already running (pid $(pidof haveged))"
-            return 0
-        fi
-        if "$HAVEGED_BIN" -w 1024 2>/dev/null; then
-            echo "[S90haveged] started $HAVEGED_BIN -w 1024"
-            return 0
-        fi
-        echo "[S90haveged] WARN: $HAVEGED_BIN failed to start, falling back to random-seed"
-    fi
-
     if [ -s "$SEED_FILE" ] && [ -w /dev/urandom ]; then
         dd if="$SEED_FILE" of=/dev/urandom bs="$SEED_BYTES" count=1 2>/dev/null || true
         echo "[S90haveged] restored random seed from $SEED_FILE"
     fi
 
     mix_system_entropy
+
+    if [ -x "$HAVEGED_BIN" ]; then
+        if pidof haveged >/dev/null 2>&1; then
+            echo "[S90haveged] haveged already running (pid $(pidof haveged))"
+        else
+            mkdir -p /var/run 2>/dev/null || true
+            if "$HAVEGED_BIN" -w 1024 -r 0 -p "$PID_FILE" 2>/dev/null; then
+                echo "[S90haveged] started $HAVEGED_BIN -w 1024 -r 0"
+            else
+                echo "[S90haveged] WARN: $HAVEGED_BIN failed to start, continuing with DTRNG/seed entropy"
+            fi
+        fi
+    else
+        echo "[S90haveged] mixed system timing/sysfs/pstore/MAC entropy into /dev/urandom"
+    fi
+
     save_random_seed
-    echo "[S90haveged] mixed system timing/sysfs/pstore/MAC entropy into /dev/urandom"
     return 0
 }
 
 do_stop()
 {
+    local pid="" i=0
     save_random_seed
+    if [ -r "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null | tr -d '[:space:]')
+        case "$pid" in
+            ''|*[!0-9]*) pid="" ;;
+        esac
+    fi
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+    fi
     if pidof haveged >/dev/null 2>&1; then
         killall haveged 2>/dev/null || true
-        rm -f /var/run/haveged.pid 2>/dev/null || true
+        while pidof haveged >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+            usleep 100000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pidof haveged >/dev/null 2>&1; then
+            killall -9 haveged 2>/dev/null || true
+        fi
     fi
-    echo "[S90haveged] saved random seed to $SEED_FILE"
+    rm -f "$PID_FILE" 2>/dev/null || true
+    echo "[S90haveged] stopped haveged and saved random seed to $SEED_FILE"
     return 0
 }
 
 do_status()
 {
-    local ent
+    local ent thresh hwrng_state="ABSENT"
     ent=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo "unknown")
+    thresh=$(cat /proc/sys/kernel/random/write_wakeup_threshold 2>/dev/null || echo "unknown")
+    [ -r /dev/hwrng ] && hwrng_state="PRESENT"
     if pidof haveged >/dev/null 2>&1; then
-        echo "[S90haveged] haveged: RUNNING (pid $(pidof haveged), entropy_avail=$ent)"
+        echo "[S90haveged] haveged: RUNNING (pid $(pidof haveged), entropy_avail=$ent, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
     else
-        echo "[S90haveged] haveged: not running (seed-fallback mode, entropy_avail=$ent)"
+        echo "[S90haveged] haveged: not running (seed-fallback mode, entropy_avail=$ent, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
     fi
     if [ -s "$SEED_FILE" ]; then
         echo "[S90haveged] seed: PRESENT ($(wc -c < "$SEED_FILE" 2>/dev/null) bytes) $SEED_FILE"

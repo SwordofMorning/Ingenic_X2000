@@ -533,6 +533,7 @@ static void ab_get_mem_args(char *buf, size_t buf_sz)
 static int ab_set_bootargs(char slot)
 {
 	int part_idx = (slot == 'a') ? g_parts.rootfs_a_part : g_parts.rootfs_b_part;
+	const char *extra_args = getenv("extra_bootargs");
 	char root_dev[32];
 	char mem_args[192];
 	int n;
@@ -543,10 +544,20 @@ static int ab_set_bootargs(char slot)
 
 	ab_get_mem_args(mem_args, sizeof(mem_args));
 
-	n = snprintf(g_bootargs, sizeof(g_bootargs),
-		     "console=ttyS3,115200n8 %s root=%s rootfstype=ext4 rw "
-		     "rootwait panic=3 slot_suffix=_%c",
-		     mem_args, root_dev, slot);
+	while (extra_args && (*extra_args == ' ' || *extra_args == '\t'))
+		extra_args++;
+
+	if (extra_args && *extra_args) {
+		n = snprintf(g_bootargs, sizeof(g_bootargs),
+			     "console=ttyS3,115200n8 %s root=%s rootfstype=ext4 rw "
+			     "rootwait panic=3 slot_suffix=_%c %s",
+			     mem_args, root_dev, slot, extra_args);
+	} else {
+		n = snprintf(g_bootargs, sizeof(g_bootargs),
+			     "console=ttyS3,115200n8 %s root=%s rootfstype=ext4 rw "
+			     "rootwait panic=3 slot_suffix=_%c",
+			     mem_args, root_dev, slot);
+	}
 	if (n <= 0 || n >= (int)sizeof(g_bootargs)) {
 		printf("AB Boot: ERROR - bootargs buffer overflow (%d)\n", n);
 		return -1;

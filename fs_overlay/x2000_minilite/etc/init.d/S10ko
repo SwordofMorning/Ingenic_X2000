@@ -1,24 +1,22 @@
 #!/bin/sh
 ##
  # @file S10ko
- # @brief Safe-boot-first kernel module loader for Ingenic X2000H Mini-Lite.
+ # @brief Kernel driver & media module manager for Ingenic X2000H Mini-Lite.
  #
- # @note Safe-Boot Default (User Directive #3):
- #   `S10ko start` (invoked automatically by rcS at boot) is a SAFE NO-OP by
- #   default unless `/manufacturer/enable_boot_ko` exists or `STAGE1_BOOT_LOAD_KO=1`,
- #   ensuring 100% peripheral-free boot into Linux + USB/SSH even if optional
- #   sub-boards or display/camera peripherals are unpopulated.
+ # @note Built-in (=y) vs Loadable (.ko =m) Architecture:
+ #   - Core, OLED display, and peripheral drivers (`utils`, `rmem_manager`,
+ #     `soc_rotator`, `soc_fb_layer_mixer`, `soc_fb`, `lcd_sy049wdm01`,
+ #     `bq25798_charger`, `icm20948`) are compiled built-in (=y) into `xImage`
+ #     and detected automatically via `is_builtin()` (zero insmod warnings).
+ #   - Deferred media drivers (`soc_camera.ko` + Stage 3 camera sensor `.ko`s)
+ #     remain loadable `.ko` modules (`=m`), deferred by default on boot unless
+ #     `/manufacturer/enable_boot_ko` exists or `STAGE1_BOOT_LOAD_KO=1`.
+ #   - WiFi modules (`aic8800_bsp.ko` / `aic8800_fdrv.ko`) are managed by `S60WiFi`.
+ #   - `switch-srdma {on|off|status}` toggles DPU `SRDMA_DISPLAY` (`/dev/fb4`
+ #     writeback for Stage 3 `TASK-08/09`) live via sysfs + `/sys/devices/platform/seeya049/mode`
+ #     without rebooting.
  #
- # @note Interactive On-Demand Subcommands (over SSH / UART):
- #   - load-periph  : bq25798_charger.ko + icm20948.ko
- #   - load-core    : utils.ko + soc_utils.ko + rmem_manager.ko (64 MiB @ 0x0c000000)
- #   - load-display : load-core + soc_rotator.ko + soc_fb_layer_mixer.ko +
- #                    soc_fb.ko + lcd_sy049wdm01.ko (optional SY049_DEFAULT_MODE)
- #   - load-media   : load-display + soc_camera.ko
- #   - load-all     : load-periph + load-media
- #   WiFi modules (aic8800_bsp.ko / aic8800_fdrv.ko) are managed by S60WiFi.
- #
- # Usage: S10ko {start|stop|restart|status|load-periph|load-core|load-display|load-media|load-all}
+ # Usage: S10ko {start|stop|restart|status|load-periph|load-core|load-display|load-media|load-all|switch-srdma}
  #
 
 RMEM_START_DEFAULT="0x0c000000"
@@ -28,6 +26,12 @@ FB_MIXER_ENABLE="${FB_MIXER_ENABLE:-0}"
 FB_SRDMA_FRAMES="${FB_SRDMA_FRAMES:-0}"
 SY049_DEFAULT_MODE="${SY049_DEFAULT_MODE:-}"
 BOOT_KO_FLAG="/manufacturer/enable_boot_ko"
+
+SEEYA_MODE_SYSFS="/sys/devices/platform/seeya049/mode"
+MIXER_SRDMA_PARAM="/sys/module/soc_fb_layer_mixer/parameters/fb_is_srdma"
+SOC_FB_PARAM_DIR="/sys/module/soc_fb/parameters"
+
+TRACKED_DRIVERS="bq25798_charger icm20948 utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb lcd_sy049wdm01 soc_camera"
 
 find_ko()
 {
@@ -62,6 +66,45 @@ is_loaded()
     lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$1"
 }
 
+is_builtin()
+{
+    local mod_name="$1"
+
+    if is_loaded "$mod_name"; then
+        return 1
+    fi
+
+    if [ -d "/sys/module/${mod_name}" ]; then
+        return 0
+    fi
+
+    case "$mod_name" in
+        bq25798_charger)
+            [ -d /sys/bus/i2c/drivers/bq25798-charger ] && return 0
+            ;;
+        icm20948)
+            [ -d /sys/bus/i2c/drivers/icm20948 ] && return 0
+            ;;
+        rmem_manager)
+            [ -c /dev/rmem_manager ] || [ -d /sys/bus/platform/drivers/rmem-manager ] && return 0
+            ;;
+        soc_rotator)
+            [ -c /dev/jz_rotator ] || [ -d /sys/bus/platform/drivers/ingenic-rotator ] && return 0
+            ;;
+        soc_fb_layer_mixer)
+            [ -d /sys/bus/platform/drivers/fb-layer-mixer ] && return 0
+            ;;
+        soc_fb)
+            [ -d /sys/bus/platform/drivers/ingenic-fb ] && return 0
+            ;;
+        lcd_sy049wdm01)
+            [ -d /sys/devices/platform/seeya049 ] && return 0
+            ;;
+    esac
+
+    return 1
+}
+
 load_mod()
 {
     local ko_name="$1"
@@ -69,7 +112,7 @@ load_mod()
     local mod_name="${ko_name%.ko}"
     local ko_path
 
-    if is_loaded "$mod_name"; then
+    if is_loaded "$mod_name" || is_builtin "$mod_name"; then
         return 0
     fi
 
@@ -84,6 +127,27 @@ load_mod()
     else
         echo "[S10ko] WARN: insmod $ko_name failed (tolerated in Stage 1)"
         return 0
+    fi
+}
+
+stop_dsi_test_if_running()
+{
+    local i
+    if pidof dsi_test >/dev/null 2>&1; then
+        killall -TERM dsi_test 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ] && pidof dsi_test >/dev/null 2>&1; do
+            usleep 100000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pidof dsi_test >/dev/null 2>&1; then
+            killall -KILL dsi_test 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 10 ] && pidof dsi_test >/dev/null 2>&1; do
+                usleep 100000 2>/dev/null || sleep 1
+                i=$((i + 1))
+            done
+        fi
     fi
 }
 
@@ -113,7 +177,7 @@ do_load_periph()
 {
     load_mod bq25798_charger.ko
     load_mod icm20948.ko
-    echo "[S10ko] peripheral modules processed (bq25798_charger, icm20948)"
+    echo "[S10ko] peripheral drivers ready (bq25798_charger, icm20948)"
     return 0
 }
 
@@ -121,16 +185,15 @@ do_load_core()
 {
     parse_rmem_cmdline
 
-    # 1. Core utilities (used by rmem_manager, rotator, fb, camera, aic8800)
+    # 1. Core utilities (built-in =y, exported to camera & aic8800)
     load_mod utils.ko
-    load_mod soc_utils.ko
 
     # 2. Reserved memory manager (64 MiB @ 0x0c000000)
     load_mod rmem_manager.ko \
         "rmem_start=${RMEM_START}" \
         "rmem_size=${RMEM_SIZE}"
 
-    echo "[S10ko] core modules processed (rmem=${RMEM_SIZE}@${RMEM_START})"
+    echo "[S10ko] core drivers ready (rmem=${RMEM_SIZE}@${RMEM_START})"
     return 0
 }
 
@@ -138,11 +201,11 @@ do_load_fb_stack()
 {
     do_load_core
 
-    # 3. Display pipeline dependencies (soc_fb imports symbols from rotator & fb_layer_mixer)
+    # 3. Display pipeline dependencies
     load_mod soc_rotator.ko
     load_mod soc_fb_layer_mixer.ko "fb_is_srdma=${FB_IS_SRDMA}"
 
-    # 4. Framebuffer / DPU driver (L0/L1=0 frames, L2=2 frames alpha=255; Stage 1 panel may be absent)
+    # 4. Framebuffer / DPU driver (L0/L1=0 frames, L2=2 frames alpha=255)
     load_mod soc_fb.ko \
         lcd_is_inited=0 \
         pan_display_sync=1 \
@@ -161,7 +224,18 @@ do_load_fb_stack()
 
 do_load_sy049()
 {
-    # Stage 2 Seeya 0.49" SY049WDM01 MIPI-DSI OLED panel module (MUST load AFTER soc_fb.ko)
+    local cur_mode
+
+    if is_builtin lcd_sy049wdm01 || is_loaded lcd_sy049wdm01; then
+        if [ -n "$SY049_DEFAULT_MODE" ] && [ -w "$SEEYA_MODE_SYSFS" ]; then
+            cur_mode=$(cat "$SEEYA_MODE_SYSFS" 2>/dev/null | tr -d ' \t\r\n')
+            if [ "$cur_mode" != "$SY049_DEFAULT_MODE" ]; then
+                printf '%s' "$SY049_DEFAULT_MODE" > "$SEEYA_MODE_SYSFS" 2>/dev/null || true
+            fi
+        fi
+        return 0
+    fi
+
     if find_ko lcd_sy049wdm01.ko >/dev/null 2>&1; then
         if [ -n "$SY049_DEFAULT_MODE" ]; then
             load_mod lcd_sy049wdm01.ko "default_mode=${SY049_DEFAULT_MODE}"
@@ -177,7 +251,7 @@ do_load_display()
 {
     do_load_fb_stack
     do_load_sy049
-    echo "[S10ko] display modules processed (soc_fb + lcd_sy049wdm01)"
+    echo "[S10ko] display drivers ready (soc_fb + lcd_sy049wdm01)"
     return 0
 }
 
@@ -195,10 +269,10 @@ do_load_media()
         vic1_is_enable=0 \
         cim_is_enable=0
 
-    # 6. Stage 2 OLED panel module (loaded AFTER soc_fb.ko)
+    # 6. Stage 2 OLED panel driver
     do_load_sy049
 
-    echo "[S10ko] media modules processed"
+    echo "[S10ko] media drivers ready"
     return 0
 }
 
@@ -209,10 +283,126 @@ do_load_all()
     return 0
 }
 
+srdma_fb_dev()
+{
+    local idx=0 l
+    for l in 0 1 2 3; do
+        if [ "$(cat "${SOC_FB_PARAM_DIR}/layer${l}_enable" 2>/dev/null)" = "1" ]; then
+            idx=$((idx + 1))
+        fi
+    done
+    [ "$idx" -gt 0 ] || idx=3
+    printf '/dev/fb%d' "$idx"
+}
+
+do_switch_srdma()
+{
+    local action="${1:-status}"
+    local frames="${2:-3}"
+    local cur_mode prev_fb_srdma prev_mixer prev_srdma prev_frames srdma_fb
+
+    case "$action" in
+        status)
+            cur_mode=$(cat "$SEEYA_MODE_SYSFS" 2>/dev/null | tr -d '\r\n')
+            srdma_fb="$(srdma_fb_dev)"
+            echo "[S10ko] SRDMA_DISPLAY status:"
+            echo "  seeya049/mode      : ${cur_mode:-N/A}"
+            echo "  fb_is_srdma        : $(cat "$MIXER_SRDMA_PARAM" 2>/dev/null || echo N/A)"
+            echo "  mixer_enable       : $(cat "${SOC_FB_PARAM_DIR}/mixer_enable" 2>/dev/null || echo N/A)"
+            echo "  srdma_enable       : $(cat "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null || echo N/A)"
+            echo "  srdma_frames       : $(cat "${SOC_FB_PARAM_DIR}/srdma_frames" 2>/dev/null || echo N/A)"
+            if [ "$(cat "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null)" = "1" ] && [ -c "$srdma_fb" ]; then
+                echo "  ${srdma_fb} writeback : PRESENT"
+            else
+                echo "  ${srdma_fb} writeback : absent (COMPOSER_DISPLAY)"
+            fi
+            return 0
+            ;;
+        on|1|enable)
+            case "$frames" in
+                ''|*[!0-9]*|0)
+                    echo "[S10ko] ERROR: invalid srdma_frames='$frames' (must be >= 1)" >&2
+                    return 1
+                    ;;
+            esac
+            if [ ! -w "$SEEYA_MODE_SYSFS" ] || [ ! -w "$MIXER_SRDMA_PARAM" ] || [ ! -w "${SOC_FB_PARAM_DIR}/mixer_enable" ]; then
+                FB_IS_SRDMA=1 FB_MIXER_ENABLE=1 FB_SRDMA_FRAMES="$frames" do_load_display
+                srdma_fb="$(srdma_fb_dev)"
+                [ "$(cat "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null)" = "1" ] && [ -c "$srdma_fb" ] && return 0
+                echo "[S10ko] ERROR: display sysfs parameters unavailable for SRDMA switch" >&2
+                return 1
+            fi
+
+            stop_dsi_test_if_running
+            cur_mode=$(cat "$SEEYA_MODE_SYSFS" 2>/dev/null | tr -d ' \t\r\n')
+            [ -n "$cur_mode" ] || cur_mode="960p50"
+
+            prev_fb_srdma=$(cat "$MIXER_SRDMA_PARAM" 2>/dev/null || echo 0)
+            prev_mixer=$(cat "${SOC_FB_PARAM_DIR}/mixer_enable" 2>/dev/null || echo 0)
+            prev_srdma=$(cat "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null || echo 0)
+            prev_frames=$(cat "${SOC_FB_PARAM_DIR}/srdma_frames" 2>/dev/null || echo 0)
+
+            echo 1 > "$MIXER_SRDMA_PARAM"
+            echo 1 > "${SOC_FB_PARAM_DIR}/layer0_enable"
+            echo 1 > "${SOC_FB_PARAM_DIR}/mixer_enable"
+            echo 1 > "${SOC_FB_PARAM_DIR}/srdma_enable"
+            echo "$frames" > "${SOC_FB_PARAM_DIR}/srdma_frames"
+
+            if ! printf '%s' "$cur_mode" > "$SEEYA_MODE_SYSFS" 2>/dev/null; then
+                echo "$prev_fb_srdma" > "$MIXER_SRDMA_PARAM" 2>/dev/null || true
+                echo "$prev_mixer" > "${SOC_FB_PARAM_DIR}/mixer_enable" 2>/dev/null || true
+                echo "$prev_srdma" > "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null || true
+                echo "$prev_frames" > "${SOC_FB_PARAM_DIR}/srdma_frames" 2>/dev/null || true
+                echo "[S10ko] ERROR: seeya049/mode reinit busy; close all /dev/fb* descriptors first" >&2
+                return 1
+            fi
+            srdma_fb="$(srdma_fb_dev)"
+            echo "[S10ko] switched to SRDMA_DISPLAY (mode=${cur_mode}, srdma_frames=${frames}, ${srdma_fb} ready)"
+            return 0
+            ;;
+        off|0|disable)
+            if [ ! -w "$SEEYA_MODE_SYSFS" ] || [ ! -w "$MIXER_SRDMA_PARAM" ] || [ ! -w "${SOC_FB_PARAM_DIR}/mixer_enable" ]; then
+                echo "[S10ko] ERROR: display sysfs parameters unavailable for SRDMA switch" >&2
+                return 1
+            fi
+
+            stop_dsi_test_if_running
+            cur_mode=$(cat "$SEEYA_MODE_SYSFS" 2>/dev/null | tr -d ' \t\r\n')
+            [ -n "$cur_mode" ] || cur_mode="960p50"
+            srdma_fb="$(srdma_fb_dev)"
+
+            prev_fb_srdma=$(cat "$MIXER_SRDMA_PARAM" 2>/dev/null || echo 1)
+            prev_mixer=$(cat "${SOC_FB_PARAM_DIR}/mixer_enable" 2>/dev/null || echo 1)
+            prev_srdma=$(cat "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null || echo 1)
+            prev_frames=$(cat "${SOC_FB_PARAM_DIR}/srdma_frames" 2>/dev/null || echo 3)
+
+            echo 0 > "$MIXER_SRDMA_PARAM"
+            echo 0 > "${SOC_FB_PARAM_DIR}/mixer_enable"
+            echo 0 > "${SOC_FB_PARAM_DIR}/srdma_enable"
+            echo 0 > "${SOC_FB_PARAM_DIR}/srdma_frames"
+
+            if ! printf '%s' "$cur_mode" > "$SEEYA_MODE_SYSFS" 2>/dev/null; then
+                echo "$prev_fb_srdma" > "$MIXER_SRDMA_PARAM" 2>/dev/null || true
+                echo "$prev_mixer" > "${SOC_FB_PARAM_DIR}/mixer_enable" 2>/dev/null || true
+                echo "$prev_srdma" > "${SOC_FB_PARAM_DIR}/srdma_enable" 2>/dev/null || true
+                echo "$prev_frames" > "${SOC_FB_PARAM_DIR}/srdma_frames" 2>/dev/null || true
+                echo "[S10ko] ERROR: seeya049/mode reinit busy; close all /dev/fb* descriptors first" >&2
+                return 1
+            fi
+            echo "[S10ko] switched to COMPOSER_DISPLAY (mode=${cur_mode}, ${srdma_fb} released)"
+            return 0
+            ;;
+        *)
+            echo "Usage: $0 switch-srdma {on [frames]|off|status}" >&2
+            return 1
+            ;;
+    esac
+}
+
 do_start()
 {
     if [ "${STAGE1_BOOT_LOAD_KO:-0}" != "1" ] && [ ! -e "$BOOT_KO_FLAG" ]; then
-        echo "[S10ko] Safe-boot default: peripheral/media .ko modules deferred (use 'S10ko load-periph|load-core|load-display|load-media|load-all' over SSH)"
+        echo "[S10ko] Built-in core/display/periph active; optional media .ko modules deferred (use 'S10ko load-media|switch-srdma|status')"
         return 0
     fi
 
@@ -222,39 +412,26 @@ do_start()
 
 do_stop()
 {
-    local mod i
-    if pidof dsi_test >/dev/null 2>&1; then
-        killall -TERM dsi_test 2>/dev/null || true
-        i=0
-        while [ "$i" -lt 20 ] && pidof dsi_test >/dev/null 2>&1; do
-            usleep 100000 2>/dev/null || sleep 1
-            i=$((i + 1))
-        done
-        if pidof dsi_test >/dev/null 2>&1; then
-            killall -KILL dsi_test 2>/dev/null || true
-            i=0
-            while [ "$i" -lt 10 ] && pidof dsi_test >/dev/null 2>&1; do
-                usleep 100000 2>/dev/null || sleep 1
-                i=$((i + 1))
-            done
-        fi
-    fi
-    # Unload lcd_sy049wdm01 BEFORE soc_fb so jzfb_unregister_lcd() runs before soc_fb removal
-    for mod in icm20948 bq25798_charger lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager soc_utils utils; do
+    local mod
+    stop_dsi_test_if_running
+    # Unload loadable modules in reverse dependency order (built-ins are skipped by is_loaded)
+    for mod in icm20948 bq25798_charger lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager utils; do
         if is_loaded "$mod"; then
             rmmod "$mod" 2>/dev/null || true
         fi
     done
-    echo "[S10ko] kernel modules unloaded"
+    echo "[S10ko] loadable kernel modules unloaded (built-in drivers remain active)"
     return 0
 }
 
 do_status()
 {
     local mod
-    for mod in bq25798_charger icm20948 utils soc_utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb lcd_sy049wdm01 soc_camera; do
+    for mod in $TRACKED_DRIVERS; do
         if is_loaded "$mod"; then
             echo "[S10ko] $mod: LOADED"
+        elif is_builtin "$mod"; then
+            echo "[S10ko] $mod: BUILT-IN"
         else
             echo "[S10ko] $mod: not loaded"
         fi
@@ -262,17 +439,18 @@ do_status()
 }
 
 case "$1" in
-    start)                     do_start ;;
-    stop)                      do_stop ;;
-    restart)                   do_stop; do_start ;;
-    status)                    do_status ;;
-    load-periph|load_periph)   do_load_periph ;;
-    load-core|load_core)       do_load_core ;;
-    load-display|load_display) do_load_display ;;
-    load-media|load_media)     do_load_media ;;
-    load-all|load_all)         do_load_all ;;
+    start)                       do_start ;;
+    stop)                        do_stop ;;
+    restart)                     do_stop; do_start ;;
+    status)                      do_status ;;
+    load-periph|load_periph)     do_load_periph ;;
+    load-core|load_core)         do_load_core ;;
+    load-display|load_display)   do_load_display ;;
+    load-media|load_media)       do_load_media ;;
+    load-all|load_all)           do_load_all ;;
+    switch-srdma|switch_srdma)   shift; do_switch_srdma "$@" ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|load-periph|load-core|load-display|load-media|load-all}"
+        echo "Usage: $0 {start|stop|restart|status|load-periph|load-core|load-display|load-media|load-all|switch-srdma}"
         exit 1
         ;;
 esac

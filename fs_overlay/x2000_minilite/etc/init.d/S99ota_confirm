@@ -6,19 +6,34 @@
  # @note Invokes /usr/bin/xota --confirm (falling back to --mark-successful if
  #       needed) once all boot services complete cleanly without mount errors.
  #       Optionally launches post-SSH boot logo display in background when
- #       /manufacturer/enable_boot_logo is present.
+ #       /manufacturer/enable_boot_logo is present and S02logo has not already
+ #       activated the display.
  #
  # Usage: S99ota_confirm {start|stop|restart|status}
  #
 
 BOOT_LOGO_FLAG="/manufacturer/enable_boot_logo"
+SEEYA_STATUS="/sys/devices/platform/seeya049/status"
 
 maybe_start_boot_logo()
 {
+    if [ -r "$SEEYA_STATUS" ] && grep -q '^state=ACTIVE$' "$SEEYA_STATUS" 2>/dev/null; then
+        echo "[S99ota_confirm] boot logo already active; skipping"
+        return 0
+    fi
+    if pidof dsi_test >/dev/null 2>&1; then
+        echo "[S99ota_confirm] boot logo already active; skipping"
+        return 0
+    fi
     if [ -f "$BOOT_LOGO_FLAG" ] && [ -x /usr/bin/dsi_test ]; then
         echo "[S99ota_confirm] boot logo enabled ($BOOT_LOGO_FLAG); starting display logo"
-        (/etc/init.d/S10ko load-display && /usr/bin/dsi_test --logo --keep) >/dev/null 2>&1 &
+        if [ -r "$SEEYA_STATUS" ]; then
+            /usr/bin/dsi_test -m 960p50 --logo --keep --no-wait-softstart </dev/null >/dev/null 2>&1 &
+        else
+            (/etc/init.d/S10ko load-display && /usr/bin/dsi_test -m 960p50 --logo --keep --no-wait-softstart) </dev/null >/dev/null 2>&1 &
+        fi
     fi
+    return 0
 }
 
 find_ota_tool()

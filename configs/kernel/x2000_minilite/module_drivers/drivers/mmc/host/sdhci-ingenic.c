@@ -5,6 +5,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/gpio.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -39,6 +40,20 @@ static struct clk *g_msc_exck_clk;
 #define INGENIC_MMC_EXCK_ENABLED	3
 #define INGENIC_MMC_MANUAL_REMOVAL	4
 #define INGENIC_MMC_CLK_ENABLED		5
+#define INGENIC_MMC_CGU_ENABLED		6
+#define INGENIC_MMC_RX_PHASE_SET	7
+#define INGENIC_MMC_RX_PHASE_SHIFT	8
+#define INGENIC_MMC_RX_PHASE_BITS	(0x7UL << INGENIC_MMC_RX_PHASE_SHIFT)
+#define INGENIC_MMC_TX_PHASE_SET	11
+#define INGENIC_MMC_TX_PHASE_SHIFT	12
+#define INGENIC_MMC_TX_PHASE_BITS	(0x3UL << INGENIC_MMC_TX_PHASE_SHIFT)
+
+/* CPM_MSCnCDR bit definitions (X2000_PM_20230711) */
+#define INGENIC_MSCCDR_BUSY		BIT(28)
+#define INGENIC_MSCCDR_STOP		BIT(27)
+#define INGENIC_MSCCDR_TUNING_DIS	BIT(20)
+#define INGENIC_MSCCDR_RX_PHASE_MASK	(0x7U << 17)
+#define INGENIC_MSCCDR_TX_PHASE_MASK	(0x3U << 15)
 
 #ifdef CONFIG_FPGA_TEST
 #ifdef CONFIG_SOC_X2500
@@ -141,31 +156,123 @@ static void sdhci_ingenic_cpm_rmw(struct sdhci_ingenic *sdhci_ing,
 		spin_unlock_irqrestore(mux->lock, flags);
 }
 
+static u32 sdhci_ingenic_cpm_read(struct sdhci_ingenic *sdhci_ing)
+{
+	struct clk_hw *hw;
+	struct clk_mux *mux;
+
+	if (!sdhci_ing || IS_ERR_OR_NULL(sdhci_ing->clk_mux))
+		return 0;
+
+	hw = __clk_get_hw(sdhci_ing->clk_mux);
+	if (!hw)
+		return 0;
+
+	mux = to_clk_mux(hw);
+	if (!mux || !mux->reg)
+		return 0;
+
+	return readl(mux->reg);
+}
+
+static bool sdhci_ingenic_is_hw_tuning_timing(unsigned char timing)
+{
+	return timing == MMC_TIMING_UHS_SDR50 ||
+	       timing == MMC_TIMING_UHS_SDR104 ||
+	       timing == MMC_TIMING_MMC_HS200 ||
+	       timing == MMC_TIMING_MMC_HS400;
+}
+
+static bool sdhci_ingenic_is_hs_timing(unsigned char timing)
+{
+	return timing == MMC_TIMING_SD_HS ||
+	       timing == MMC_TIMING_MMC_HS ||
+	       timing == MMC_TIMING_UHS_SDR25 ||
+	       timing == MMC_TIMING_UHS_DDR50 ||
+	       timing == MMC_TIMING_MMC_DDR52 ||
+	       sdhci_ingenic_is_hw_tuning_timing(timing);
+}
+
 /**
  * sdhci_ingenic_en_msc_tuning - Enable MSC controller RX phase hardware tuning
+ *
+ * Only enable hardware RX tuning (TUNING_DIS=0) in modes that actually run
+ * CMD19/CMD21 tuning (SDR50/SDR104/HS200/HS400); non-tuning modes such as
+ * MMC_TIMING_SD_HS must keep TUNING_DIS=1 so an uncalibrated HW tap never
+ * defaults to RX_SEL=0.
  */
 static void sdhci_ingenic_en_msc_tuning(struct sdhci_host *host,
 					struct sdhci_ingenic *sdhci_ing)
 {
-	unsigned char timing = host->mmc->ios.timing;
+	if (sdhci_ingenic_is_hw_tuning_timing(host->mmc->ios.timing))
+		sdhci_ingenic_cpm_rmw(sdhci_ing, INGENIC_MSCCDR_TUNING_DIS, 0);
+	else
+		sdhci_ingenic_cpm_rmw(sdhci_ing, 0, INGENIC_MSCCDR_TUNING_DIS);
+}
 
-	if (timing == MMC_TIMING_UHS_SDR50 ||
-	    timing == MMC_TIMING_UHS_SDR104 ||
-	    timing == MMC_TIMING_MMC_HS400 ||
-	    timing == MMC_TIMING_MMC_HS200) {
-		sdhci_ingenic_cpm_rmw(sdhci_ing, BIT(20), 0);
+static void sdhci_ingenic_sel_rx_phase(struct sdhci_ingenic *sdhci_ing,
+				       u32 rx_phase)
+{
+	/* TUNING_DIS (bit 20): software RX phase (rx_phase * 45 deg) */
+	sdhci_ingenic_cpm_rmw(sdhci_ing, INGENIC_MSCCDR_RX_PHASE_MASK,
+			      INGENIC_MSCCDR_TUNING_DIS |
+			      ((rx_phase & 0x7U) << 17));
+}
+
+static void sdhci_ingenic_sel_tx_phase(struct sdhci_ingenic *sdhci_ing,
+				       u32 tx_phase)
+{
+	sdhci_ingenic_cpm_rmw(sdhci_ing, INGENIC_MSCCDR_TX_PHASE_MASK,
+			      ((tx_phase & 0x3U) << 15));
+}
+
+static bool sdhci_ingenic_wait_int_clk(struct sdhci_host *host,
+				       u16 *clk_out, const char *what)
+{
+	ktime_t timeout = ktime_add_ms(ktime_get(), 150);
+	u16 clk;
+
+	while (1) {
+		bool timedout = ktime_after(ktime_get(), timeout);
+
+		clk = sdhci_readw(host, SDHCI_CLOCK_CONTROL);
+		if (clk & SDHCI_CLOCK_INT_STABLE) {
+			if (clk_out)
+				*clk_out = clk;
+			return true;
+		}
+		if (timedout) {
+			pr_err("%s: %s clock never stabilised.\n",
+			       mmc_hostname(host->mmc), what);
+			sdhci_dumpregs(host);
+			return false;
+		}
+		udelay(10);
 	}
 }
 
-static void sdhci_ingenic_sel_rx_phase(struct sdhci_ingenic *sdhci_ing)
+static bool sdhci_ingenic_enable_internal_clk(struct sdhci_host *host,
+					      u16 clk, u16 *clk_out)
 {
-	/* TUNING_DIS (bit 20): software RX phase 315/325 deg */
-	sdhci_ingenic_cpm_rmw(sdhci_ing, 0x7U << 17, BIT(20) | (0x7U << 17));
-}
+	clk &= ~SDHCI_CLOCK_CARD_EN;
+	clk |= SDHCI_CLOCK_INT_EN;
+	sdhci_writew(host, clk, SDHCI_CLOCK_CONTROL);
 
-static void sdhci_ingenic_sel_tx_phase(struct sdhci_ingenic *sdhci_ing)
-{
-	sdhci_ingenic_cpm_rmw(sdhci_ing, 0x3U << 15, 0x3U << 15);
+	if (!sdhci_ingenic_wait_int_clk(host, &clk, "Internal"))
+		return false;
+
+	if (host->version >= SDHCI_SPEC_410 && host->v4_mode) {
+		clk |= SDHCI_CLOCK_PLL_EN;
+		clk &= ~(SDHCI_CLOCK_INT_STABLE | SDHCI_CLOCK_CARD_EN);
+		sdhci_writew(host, clk, SDHCI_CLOCK_CONTROL);
+
+		if (!sdhci_ingenic_wait_int_clk(host, &clk, "PLL"))
+			return false;
+	}
+
+	if (clk_out)
+		*clk_out = clk;
+	return true;
 }
 
 /**
@@ -181,12 +288,27 @@ static void sdhci_ingenic_set_clock(struct sdhci_host *host, unsigned int clock)
 #ifndef CONFIG_FPGA_TEST
 	struct sdhci_ingenic *sdhci_ing = sdhci_priv(host);
 	unsigned char timing = host->mmc->ios.timing;
+	unsigned long cgu_rate;
 	char clkname[16];
+	u16 clk;
 
-	if (clock == 0)
+	if (clock == 0) {
+		sdhci_set_clock(host, 0);
 		return;
+	}
 
-	sdhci_set_clock(host, clock);
+	/*
+	 * Gate SDCLK output to the card first (external CLK pad held LOW),
+	 * then enable MSC internal/PLL clock so X2000 CPM MSCnCDR BUSY
+	 * handshakes complete immediately while the card sees zero glitches
+	 * across non-glitch-free EXCLK <-> MPLL mux & divider updates.
+	 */
+	host->mmc->actual_clock = 0;
+	sdhci_writew(host, 0, SDHCI_CLOCK_CONTROL);
+
+	clk = sdhci_calc_clk(host, clock, &host->mmc->actual_clock);
+	if (!sdhci_ingenic_enable_internal_clk(host, clk, &clk))
+		return;
 
 	if (!sdhci_ing->clk_mux) {
 		snprintf(clkname, sizeof(clkname), "mux_msc%d", sdhci_ing->pdev->id);
@@ -213,19 +335,40 @@ static void sdhci_ingenic_set_clock(struct sdhci_host *host, unsigned int clock)
 		clk_set_rate(sdhci_ing->clk_cgu, clock);
 	}
 
-	if (timing == MMC_TIMING_MMC_HS200 ||
-	    timing == MMC_TIMING_MMC_HS400 ||
-	    timing == MMC_TIMING_UHS_SDR104 ||
-	    timing == MMC_TIMING_UHS_SDR50) {
+	cgu_rate = clk_get_rate(sdhci_ing->clk_cgu);
+	if (cgu_rate)
+		host->mmc->actual_clock = cgu_rate;
+
+	if (clock > 400000 && sdhci_ingenic_is_hs_timing(timing)) {
 		/* RX phase select / hardware tuning */
-		if (sdhci_ing->pdata->enable_cpm_rx_tuning == 1)
-			sdhci_ingenic_sel_rx_phase(sdhci_ing);
-		else
+		if (test_bit(INGENIC_MMC_RX_PHASE_SET, &sdhci_ing->flags)) {
+			u32 rx_phase = (sdhci_ing->flags & INGENIC_MMC_RX_PHASE_BITS) >>
+				       INGENIC_MMC_RX_PHASE_SHIFT;
+			sdhci_ingenic_sel_rx_phase(sdhci_ing, rx_phase);
+		} else if (sdhci_ing->pdata->enable_cpm_rx_tuning == 1) {
+			sdhci_ingenic_sel_rx_phase(sdhci_ing, 7);
+		} else {
 			sdhci_ingenic_en_msc_tuning(host, sdhci_ing);
+		}
 		/* TX phase select */
-		if (sdhci_ing->pdata->enable_cpm_tx_tuning == 1)
-			sdhci_ingenic_sel_tx_phase(sdhci_ing);
+		if (test_bit(INGENIC_MMC_TX_PHASE_SET, &sdhci_ing->flags)) {
+			u32 tx_phase = (sdhci_ing->flags & INGENIC_MMC_TX_PHASE_BITS) >>
+				       INGENIC_MMC_TX_PHASE_SHIFT;
+			sdhci_ingenic_sel_tx_phase(sdhci_ing, tx_phase);
+		} else if (sdhci_ing->pdata->enable_cpm_tx_tuning == 1) {
+			sdhci_ingenic_sel_tx_phase(sdhci_ing, 3);
+		}
+	} else {
+		/* Legacy <=400kHz / Default Speed: disable HS RX tuning */
+		sdhci_ingenic_cpm_rmw(sdhci_ing, INGENIC_MSCCDR_RX_PHASE_MASK,
+				      INGENIC_MSCCDR_TUNING_DIS);
 	}
+
+	if (!sdhci_ingenic_wait_int_clk(host, &clk, "Internal"))
+		return;
+
+	clk |= SDHCI_CLOCK_CARD_EN;
+	sdhci_writew(host, clk, SDHCI_CLOCK_CONTROL);
 #else //CONFIG_FPGA_TEST
 	sdhci_ingenic_fpga_clk(clock);
 #endif
@@ -356,20 +499,89 @@ static void ingenic_mmc_get_gpio(struct device_node *np, struct ingenic_mmc_pin 
 	printk("mmc gpio %s num:%d en-level: %d\n", gpioname, pin->num, pin->enable_level);
 }
 
-static inline void ingenic_mmc_clk_onoff(struct sdhci_ingenic *ingenic_ing, unsigned int on)
+static void ingenic_mmc_clk_onoff(struct sdhci_ingenic *ingenic_ing, unsigned int on)
 {
+	struct sdhci_host *host = ingenic_ing->host;
+	struct clk_hw *gate_hw;
+	bool need_mpll_park;
+	u32 cdr;
+
 	if (on) {
-		if (!test_and_set_bit(INGENIC_MMC_CLK_ENABLED, &ingenic_ing->flags)) {
+		if (!test_and_set_bit(INGENIC_MMC_CGU_ENABLED, &ingenic_ing->flags)) {
+			cdr = sdhci_ingenic_cpm_read(ingenic_ing);
+			need_mpll_park =
+				(cdr & (INGENIC_MSCCDR_STOP | INGENIC_MSCCDR_BUSY)) ||
+				(!IS_ERR_OR_NULL(ingenic_ing->clk_mux) &&
+				 !IS_ERR_OR_NULL(ingenic_ing->clk_mpll) &&
+				 clk_get_parent(ingenic_ing->clk_mux) != ingenic_ing->clk_mpll);
+
+			/*
+			 * Self-heal across warm resets if an earlier boot left
+			 * MSCnCDR stopped or on gated EXCLK with MSCn_BUSY=1.
+			 */
+			if (need_mpll_park) {
+				if (!IS_ERR_OR_NULL(g_msc_exck_clk))
+					clk_enable(g_msc_exck_clk);
+				gate_hw = __clk_get_hw(ingenic_ing->clk_gate);
+				if (gate_hw)
+					clk_gate_ops.enable(gate_hw);
+				if (host && host->ioaddr &&
+				    (cdr & (INGENIC_MSCCDR_STOP | INGENIC_MSCCDR_BUSY)))
+					sdhci_writew(host, SDHCI_CLOCK_INT_EN,
+						     SDHCI_CLOCK_CONTROL);
+				if (!IS_ERR_OR_NULL(ingenic_ing->clk_mux) &&
+				    !IS_ERR_OR_NULL(ingenic_ing->clk_mpll))
+					clk_set_parent(ingenic_ing->clk_mux,
+						       ingenic_ing->clk_mpll);
+			}
+
 			clk_prepare_enable(ingenic_ing->clk_cgu);
-			clk_prepare_enable(ingenic_ing->clk_gate);
+
+			if (need_mpll_park && !IS_ERR_OR_NULL(g_msc_exck_clk))
+				clk_disable(g_msc_exck_clk);
 		}
+		if (!test_and_set_bit(INGENIC_MMC_CLK_ENABLED, &ingenic_ing->flags))
+			clk_prepare_enable(ingenic_ing->clk_gate);
 	} else {
-		if (test_and_clear_bit(INGENIC_MMC_EXCK_ENABLED, &ingenic_ing->flags) &&
-		    !IS_ERR_OR_NULL(g_msc_exck_clk))
-			clk_disable(g_msc_exck_clk);
 		if (test_and_clear_bit(INGENIC_MMC_CLK_ENABLED, &ingenic_ing->flags)) {
-			clk_disable_unprepare(ingenic_ing->clk_cgu);
+			need_mpll_park =
+				test_bit(INGENIC_MMC_EXCK_ENABLED, &ingenic_ing->flags) ||
+				(!IS_ERR_OR_NULL(ingenic_ing->clk_mux) &&
+				 !IS_ERR_OR_NULL(ingenic_ing->clk_mpll) &&
+				 clk_get_parent(ingenic_ing->clk_mux) != ingenic_ing->clk_mpll);
+
+			/*
+			 * Reparent mux_mscN back to live MPLL while clk_gate
+			 * and MSC internal clock are still active BEFORE
+			 * disabling shared MSC_EXCK_E (CPM_MSC0CDR[21]);
+			 * otherwise MSCn_BUSY wedges on a 0 Hz EXCLK parent.
+			 */
+			if (need_mpll_park &&
+			    !IS_ERR_OR_NULL(ingenic_ing->clk_mux) &&
+			    !IS_ERR_OR_NULL(ingenic_ing->clk_mpll)) {
+				if (host && host->ioaddr)
+					sdhci_ingenic_enable_internal_clk(host, 0, NULL);
+				clk_set_parent(ingenic_ing->clk_mux, ingenic_ing->clk_mpll);
+				clk_set_rate(ingenic_ing->clk_cgu, 25000000);
+			}
+
+			if (test_and_clear_bit(INGENIC_MMC_EXCK_ENABLED, &ingenic_ing->flags) &&
+			    !IS_ERR_OR_NULL(g_msc_exck_clk))
+				clk_disable(g_msc_exck_clk);
+
+			if (host && host->ioaddr)
+				sdhci_writew(host, 0, SDHCI_CLOCK_CONTROL);
+
+			/*
+			 * Gate the controller root clock in CPM_CLKGR while
+			 * keeping div_mscN unstopped on MPLL (matching MSC2
+			 * idle state 0x40108000), avoiding X2000's gated-MSC
+			 * MSCn_STOP -> MSCn_BUSY timeout on re-enable.
+			 */
 			clk_disable_unprepare(ingenic_ing->clk_gate);
+		} else if (test_and_clear_bit(INGENIC_MMC_EXCK_ENABLED, &ingenic_ing->flags) &&
+			   !IS_ERR_OR_NULL(g_msc_exck_clk)) {
+			clk_disable(g_msc_exck_clk);
 		}
 	}
 }
@@ -622,11 +834,24 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 	sdhci_ingenic_init_exck_gate_locked();
 	mutex_unlock(&manual_list_lock);
 
-	if (pdev->dev.of_node &&
-	    of_property_read_bool(pdev->dev.of_node, "ingenic,removal-manual"))
-		set_bit(INGENIC_MMC_MANUAL_REMOVAL, &sdhci_ing->flags);
+	if (pdev->dev.of_node) {
+		u32 phase;
 
-	ingenic_mmc_clk_onoff(sdhci_ing, 1);
+		if (of_property_read_bool(pdev->dev.of_node, "ingenic,removal-manual"))
+			set_bit(INGENIC_MMC_MANUAL_REMOVAL, &sdhci_ing->flags);
+		if (!of_property_read_u32(pdev->dev.of_node, "ingenic,cpm-rx-phase", &phase) &&
+		    phase <= 7U) {
+			sdhci_ing->flags &= ~INGENIC_MMC_RX_PHASE_BITS;
+			sdhci_ing->flags |= ((unsigned long)phase << INGENIC_MMC_RX_PHASE_SHIFT) |
+					    BIT(INGENIC_MMC_RX_PHASE_SET);
+		}
+		if (!of_property_read_u32(pdev->dev.of_node, "ingenic,cpm-tx-phase", &phase) &&
+		    phase <= 3U) {
+			sdhci_ing->flags &= ~INGENIC_MMC_TX_PHASE_BITS;
+			sdhci_ing->flags |= ((unsigned long)phase << INGENIC_MMC_TX_PHASE_SHIFT) |
+					    BIT(INGENIC_MMC_TX_PHASE_SET);
+		}
+	}
 
 	sdhci_ing->host = host;
 	sdhci_ing->dev  = &pdev->dev;
@@ -638,6 +863,8 @@ static int sdhci_ingenic_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto err_put_clks;
 	}
+
+	ingenic_mmc_clk_onoff(sdhci_ing, 1);
 
 	platform_set_drvdata(pdev, host);
 
@@ -765,8 +992,11 @@ err_unmap:
 	if (pdata->sdio_clk && of_get_child_count(pdev->dev.of_node) > 0)
 		ingenic_sdio_wlan_deinit(&pdev->dev);
 	iounmap(host->ioaddr);
+	host->ioaddr = NULL;
 err_put_clks:
 	ingenic_mmc_clk_onoff(sdhci_ing, 0);
+	if (test_and_clear_bit(INGENIC_MMC_CGU_ENABLED, &sdhci_ing->flags))
+		clk_disable_unprepare(sdhci_ing->clk_cgu);
 	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mux))
 		clk_put(sdhci_ing->clk_mux);
 	if (!IS_ERR_OR_NULL(sdhci_ing->clk_mpll))
@@ -799,6 +1029,8 @@ static int sdhci_ingenic_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 
 	ingenic_mmc_clk_onoff(sdhci_ing, 0);
+	if (test_and_clear_bit(INGENIC_MMC_CGU_ENABLED, &sdhci_ing->flags))
+		clk_disable_unprepare(sdhci_ing->clk_cgu);
 
 	if (pdata->sdio_clk && of_get_child_count(pdev->dev.of_node) > 0)
 		ingenic_sdio_wlan_deinit(&pdev->dev);

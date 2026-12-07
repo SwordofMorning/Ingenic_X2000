@@ -136,7 +136,16 @@ static struct {
     int unregistering;
 
     struct device *dev;
-} jzfb;
+} jzfb = {
+    .pan_display_sync = 1,
+    .fbdev = {
+        [0] = { .is_enable = 1, .frame_count = 0, .alpha = 255 },
+        [1] = { .is_enable = 1, .frame_count = 0, .alpha = 255 },
+        [2] = { .is_enable = 1, .frame_count = 2, .alpha = 255 },
+        [3] = { .is_enable = 0, .frame_count = 0, .alpha = 255 },
+        [4] = { .is_enable = 0, .frame_count = 0, .alpha = 0 },
+    },
+};
 
 int lcd_is_inited = 0;
 module_param(lcd_is_inited, int, 0644);
@@ -485,7 +494,7 @@ static int free_mem(void)
 
     for (i = 0; i < 5; i++) {
         struct fbdev_data *fbdev = &jzfb.fbdev[i];
-        if (fbdev->frame_count && fbdev->fb_mem) {
+        if (fbdev->fb_mem) {
             m_dma_free_coherent(fbdev->fb_mem, fbdev->fb_mem_size);
             fbdev->fb_mem = NULL;
             fbdev->fb_mem_size = 0;
@@ -1445,7 +1454,7 @@ static void release_one_fb(struct fbdev_data *fbdev)
 {
     struct fb_info *fb;
 
-    if (!fbdev->is_enable || !fbdev->fb)
+    if (!fbdev->fb)
         return;
 
     fb = fbdev->fb;

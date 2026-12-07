@@ -287,8 +287,8 @@ Func_Insmod()
         return 0
     fi
 
-    # Ensure utils.ko is loaded before AIC8800D80 modules when S10ko deferred boot .ko loading
-    if ! lsmod 2>/dev/null | grep -q "^utils "; then
+    # Ensure utils.ko is loaded before AIC8800D80 modules when not built-in (=y)
+    if [ ! -d /sys/module/utils ] && ! lsmod 2>/dev/null | grep -q "^utils "; then
         utils_ko=$(Func_ResolveKoPath "" "utils" 2>/dev/null || true)
         if [ -n "$utils_ko" ]; then
             insmod "$utils_ko" 2>/dev/null || true
@@ -521,7 +521,7 @@ API_AP()
     local mode_hint="$1" ssid="$2" psk="$3" band_arg="$4"
     local band_sel="${band_arg:-$WIFI_BAND}"
     local hw_mode="g" band_label="2.4GHz" ch="$WIFI_CHANNEL" ref_conf="$REF_HOSTAPD_2G"
-    local mac_suf="" hostapd_bin="" freq
+    local mac_suf="" hostapd_bin="" freq auto_5g_ch=0
 
     case "$mode_hint" in
         ap5g|ap_5g) band_sel="${band_sel:-5g}" ;;
@@ -533,6 +533,7 @@ API_AP()
             hw_mode="a"; band_label="5GHz"; ref_conf="$REF_HOSTAPD_5G"
             if [ -z "$ch" ] || [ "$ch" -lt 36 ] 2>/dev/null; then
                 ch=36
+                auto_5g_ch=1
             fi
             ;;
         2.4g|2.4G|2.4ghz|2.4GHz|2.4GHZ|2g|2G|g|G|"")
@@ -644,6 +645,7 @@ API_AP()
         ap_ready=0
         while [ "$w" -lt 30 ]; do
             if ! pidof hostapd >/dev/null 2>&1; then
+                [ "$hw_mode" = "a" ] && [ "$auto_5g_ch" -eq 1 ] && [ "$ch" -eq 36 ] && break
                 Func_Log "ERROR: hostapd exited during channel=$ch bring-up (invalid/unsupported channel or config)"
                 return 2
             fi
@@ -653,6 +655,7 @@ API_AP()
                     ap_ready=1
                     break
                 elif [ "$state" = "DISABLED" ] && [ "$w" -ge 3 ]; then
+                    [ "$hw_mode" = "a" ] && [ "$auto_5g_ch" -eq 1 ] && [ "$ch" -eq 36 ] && break
                     Func_Log "ERROR: hostapd entered DISABLED state on channel=$ch"
                     Func_KillHostapd >/dev/null 2>&1 || true
                     return 2
@@ -672,6 +675,36 @@ API_AP()
             usleep 200000 2>/dev/null || sleep 1
             w=$((w + 1))
         done
+
+        if [ "$ap_ready" -ne 1 ] || ! pidof hostapd >/dev/null 2>&1; then
+            # Fallback to UNII-3 ch=149 (non-DFS under CN regdb) if default ch=36 hit DFS/NO-IR
+            if [ "$hw_mode" = "a" ] && [ "$auto_5g_ch" -eq 1 ] && [ "$ch" -eq 36 ]; then
+                Func_Log "WARN: channel=36 unavailable under active regdomain; retrying UNII-3 channel=149"
+                Func_KillHostapd >/dev/null 2>&1 || true
+                ch=149
+                sed -i 's/^channel=.*/channel=149/' "$HOSTAPD_CONF" 2>/dev/null || true
+                rm -rf /var/run/hostapd 2>/dev/null || true
+                if "$hostapd_bin" -B "$HOSTAPD_CONF" 2>&1; then
+                    w=0
+                    ap_ready=0
+                    while [ "$w" -lt 30 ]; do
+                        pidof hostapd >/dev/null 2>&1 || break
+                        if [ -n "$hostapd_cli_bin" ] && [ -e "/var/run/hostapd/${WIFI_IF}" ]; then
+                            state=$("$hostapd_cli_bin" -p /var/run/hostapd -i "$WIFI_IF" status 2>/dev/null | sed -n 's/^state=//p')
+                            [ "$state" = "ENABLED" ] && { ap_ready=1; break; }
+                            [ "$state" = "DISABLED" ] && [ "$w" -ge 3 ] && break
+                        elif [ -n "$iw_bin" ]; then
+                            iw_out=$("$iw_bin" dev "$WIFI_IF" info 2>/dev/null || true)
+                            case "$iw_out" in *"type AP"*"channel "*) ap_ready=1; break ;; esac
+                        elif [ "$(cat "/sys/class/net/${WIFI_IF}/carrier" 2>/dev/null)" = "1" ]; then
+                            ap_ready=1; break
+                        fi
+                        usleep 200000 2>/dev/null || sleep 1
+                        w=$((w + 1))
+                    done
+                fi
+            fi
+        fi
 
         if [ "$ap_ready" -ne 1 ] || ! pidof hostapd >/dev/null 2>&1; then
             Func_Log "ERROR: hostapd failed to reach ENABLED AP state on channel=$ch"

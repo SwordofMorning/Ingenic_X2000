@@ -1,0 +1,117 @@
+#!/bin/sh
+##
+ # @file S02logo
+ # @brief Early boot logo launcher for SeeYA SY049WDM01 MIPI-DSI Micro-OLED.
+ #
+ # @note Runs right after S00devs/S01udev once built-in soc_fb + lcd_sy049wdm01
+ #       sysfs (/sys/devices/platform/seeya049/status) and /dev/fb2 are ready.
+ #       Launches dsi_test in the background with --keep --no-wait-softstart so
+ #       S05zram and S20mount proceed in parallel with the ~650 ms SY049 dark
+ #       curtain. Pass `bootlogo=0` on the kernel cmdline to disable.
+ #
+ # Usage: S02logo {start|stop|restart|status}
+ #
+
+SEEYA_STATUS="/sys/devices/platform/seeya049/status"
+FB_DEV="/dev/fb2"
+DSI_TEST="/usr/bin/dsi_test"
+LOGO_MODE="960p50"
+
+bootlogo_disabled()
+{
+    local token
+    for token in $(cat /proc/cmdline 2>/dev/null); do
+        case "$token" in
+            bootlogo=0) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+seeya_state()
+{
+    if [ ! -r "$SEEYA_STATUS" ]; then
+        echo "absent"
+        return 0
+    fi
+    awk -F= '$1 == "state" { print $2; exit }' "$SEEYA_STATUS" 2>/dev/null || echo "UNKNOWN"
+}
+
+do_start()
+{
+    local force="$1"
+
+    if bootlogo_disabled; then
+        echo "[S02logo] disabled via kernel cmdline (bootlogo=0)"
+        return 0
+    fi
+
+    if [ ! -r "$SEEYA_STATUS" ] || [ ! -e "$FB_DEV" ] || [ ! -x "$DSI_TEST" ]; then
+        echo "[S02logo] display prerequisites not ready (${SEEYA_STATUS}, ${FB_DEV}, ${DSI_TEST}); skipping"
+        return 0
+    fi
+
+    if [ "$force" != "force" ]; then
+        if grep -q '^state=ACTIVE$' "$SEEYA_STATUS" 2>/dev/null; then
+            echo "[S02logo] display already ACTIVE; skipping"
+            return 0
+        fi
+        if pidof dsi_test >/dev/null 2>&1; then
+            echo "[S02logo] dsi_test already running; skipping"
+            return 0
+        fi
+    fi
+
+    echo "[S02logo] starting early boot logo (${LOGO_MODE} on ${FB_DEV}, background)"
+    "$DSI_TEST" -m "$LOGO_MODE" --logo --keep --no-wait-softstart </dev/null >/dev/null 2>&1 &
+    return 0
+}
+
+do_stop()
+{
+    local i
+    if pidof dsi_test >/dev/null 2>&1; then
+        killall -TERM dsi_test 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 15 ] && pidof dsi_test >/dev/null 2>&1; do
+            usleep 100000 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pidof dsi_test >/dev/null 2>&1; then
+            killall -KILL dsi_test 2>/dev/null || true
+        fi
+        echo "[S02logo] stopped running dsi_test (leaving ${FB_DEV} intact)"
+    fi
+    return 0
+}
+
+do_status()
+{
+    local st mode
+    if [ ! -r "$SEEYA_STATUS" ]; then
+        echo "[S02logo] seeya049/status: absent"
+        return 0
+    fi
+    st=$(seeya_state)
+    mode=$(awk -F= '$1 == "mode" { print $2; exit }' "$SEEYA_STATUS" 2>/dev/null)
+    if [ -z "$st" ]; then
+        st="UNKNOWN"
+    fi
+    if pidof dsi_test >/dev/null 2>&1; then
+        echo "[S02logo] seeya049/status: state=${st} mode=${mode:-unknown} (dsi_test: RUNNING)"
+    else
+        echo "[S02logo] seeya049/status: state=${st} mode=${mode:-unknown}"
+    fi
+    return 0
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; do_start force ;;
+    status)  do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

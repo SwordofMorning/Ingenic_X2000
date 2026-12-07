@@ -1472,7 +1472,13 @@ static int evaluate_health_gates(const struct seeya_telemetry *st)
 			st->has_0500 ? "" : "MISSING/", st->r0500);
 		ok = false;
 	}
-	if (!st->has_6600 || st->r6600 != 0x0000U) {
+	bool r6600_softstart_exempt = (st->has_softstart && st->softstart_active != 0 &&
+				       st->has_6600 && st->r6600 == 0x0001U &&
+				       st->has_6800 && st->r6800 == 0x0000U);
+
+	if (r6600_softstart_exempt) {
+		printf("[dsi_test] INFO: 6600=0x0001 transient during <1600ms post-SLPOUT softstart (PASS)\n");
+	} else if (!st->has_6600 || st->r6600 != 0x0000U) {
 		fprintf(stderr, "[dsi_test] FAIL gate: 6600 = %s0x%04X (expected 0x0000)\n",
 			st->has_6600 ? "" : "MISSING/", st->r6600);
 		ok = false;
@@ -1504,10 +1510,66 @@ static int evaluate_health_gates(const struct seeya_telemetry *st)
 	if (!ok)
 		return EXIT_LINK_OR_FB_ERR;
 
-	printf("[dsi_test] PASS: sy049_ack=1 0A00=0x%04X 0500=0x%04X 6600=0x%04X 6800=0x%04X B608=%s underrun=%ld\n",
-	       st->r0a00, st->r0500, st->r6600, st->r6800,
+	printf("[dsi_test] PASS: sy049_ack=1 0A00=0x%04X 0500=0x%04X 6600=0x%04X%s 6800=0x%04X B608=%s underrun=%ld\n",
+	       st->r0a00, st->r0500, st->r6600,
+	       r6600_softstart_exempt ? "(SOFTSTART_EXEMPT)" : "",
+	       st->r6800,
 	       st->has_b608 ? "OK" : "SOFTSTART_GUARDED", st->underrun_count);
 	return EXIT_OK;
+}
+
+static bool read_seeya_softstart_active(int *active_out)
+{
+	char status_buf[2048];
+	char *p;
+
+	if (read_text_file(SEEYA_STATUS_PATH, status_buf, sizeof(status_buf)) != 0)
+		return false;
+
+	p = strstr(status_buf, "softstart_active=");
+	if (!p)
+		return false;
+	*active_out = atoi(p + strlen("softstart_active="));
+	return true;
+}
+
+static int latch_exit_rc(int cur_rc, int sample_rc)
+{
+	if (cur_rc == EXIT_HW_I2C_NACK || sample_rc == EXIT_HW_I2C_NACK)
+		return EXIT_HW_I2C_NACK;
+	if (cur_rc != EXIT_OK)
+		return cur_rc;
+	return sample_rc;
+}
+
+struct health_tracker {
+	bool steady_checked;
+	bool any_steady_fail;
+	int  steady_fail_rc;
+	int  softstart_rc;
+};
+
+static void record_health_sample(struct health_tracker *ht,
+				 const struct seeya_telemetry *st, int rc)
+{
+	bool in_softstart = (st->has_softstart && st->softstart_active != 0);
+
+	if (in_softstart) {
+		ht->softstart_rc = latch_exit_rc(ht->softstart_rc, rc);
+	} else {
+		ht->steady_checked = true;
+		if (rc != EXIT_OK) {
+			ht->any_steady_fail = true;
+			ht->steady_fail_rc = latch_exit_rc(ht->steady_fail_rc, rc);
+		}
+	}
+}
+
+static int finalize_health_rc(const struct health_tracker *ht)
+{
+	if (ht->steady_checked && ht->any_steady_fail)
+		return latch_exit_rc(ht->softstart_rc, ht->steady_fail_rc);
+	return ht->softstart_rc;
 }
 
 static void print_fb_inventory(void)
@@ -1618,13 +1680,14 @@ static void print_usage(const char *prog)
 	printf("  -t, --time <sec>         Duration in seconds (default: 15 interactive, 0 with --keep/--oneshot)\n");
 	printf("  -k, --keep               Keep rendered image/logo lit on exit instead of blanking /dev/fb*\n");
 	printf("  -1, --oneshot            Render, verify telemetry once, and exit immediately\n");
+	printf("      --no-wait-softstart  Skip post-SLPOUT softstart wait when time=0 (--keep/--oneshot)\n");
 	printf("  -b, --brightness <0..1023> Set panel brightness via seeya049/brightness\n");
 	printf("  -r, --rotate <0..3>      Set hardware scan mirror/flip via seeya049/mirror_flip (3=180 deg)\n");
 	printf("  -d, --dev </dev/fbN>     Explicit framebuffer device (default: auto-select /dev/fb2)\n");
 	printf("  -S, --status             Auto-load modules + dump seeya049 status, clocks, & underrun count\n");
 	printf("  -h, --help               Show this help message and exit 0\n\n");
 	printf("Exit codes:\n");
-	printf("  0 : All panel & DPU health gates passed (0A00=0x009C, 0500/6600/6800=0, B608>=0x0050, underrun=0)\n");
+	printf("  0 : All panel & DPU health gates passed (0A00=0x009C, 0500/6600/6800=0 [6600=0x0001 ok in softstart], B608>=0x0050, underrun=0)\n");
 	printf("  1 : DSI link error, DPU underrun, framebuffer error, or invalid arguments\n");
 	printf("  2 : SY049WDM01 I2C1 0x4E hardware NACK (check J3 B2B, 1.8V C204, PE22 RESX FPC / MB R148)\n");
 }
@@ -1632,6 +1695,7 @@ static void print_usage(const char *prog)
 enum {
 	OPT_LOGO = 1000,
 	OPT_ONESHOT,
+	OPT_NO_WAIT_SOFTSTART,
 };
 
 int main(int argc, char **argv)
@@ -1647,23 +1711,25 @@ int main(int argc, char **argv)
 	bool time_set = false;
 	bool opt_keep = false;
 	bool opt_oneshot = false;
+	bool opt_no_wait_softstart = false;
 	bool opt_status_only = false;
 
 	static const struct option long_opts[] = {
-		{ "mode",       required_argument, NULL, 'm' },
-		{ "pattern",    required_argument, NULL, 'p' },
-		{ "logo",       optional_argument, NULL, OPT_LOGO },
-		{ "time",       required_argument, NULL, 't' },
-		{ "keep",       no_argument,       NULL, 'k' },
-		{ "hold",       no_argument,       NULL, 'k' },
-		{ "oneshot",    no_argument,       NULL, OPT_ONESHOT },
-		{ "brightness", required_argument, NULL, 'b' },
-		{ "rotate",     required_argument, NULL, 'r' },
-		{ "dev",        required_argument, NULL, 'd' },
-		{ "status",     no_argument,       NULL, 'S' },
-		{ "color",      required_argument, NULL, 'c' },
-		{ "help",       no_argument,       NULL, 'h' },
-		{ NULL,         0,                 NULL, 0 }
+		{ "mode",              required_argument, NULL, 'm' },
+		{ "pattern",           required_argument, NULL, 'p' },
+		{ "logo",              optional_argument, NULL, OPT_LOGO },
+		{ "time",              required_argument, NULL, 't' },
+		{ "keep",              no_argument,       NULL, 'k' },
+		{ "hold",              no_argument,       NULL, 'k' },
+		{ "oneshot",           no_argument,       NULL, OPT_ONESHOT },
+		{ "no-wait-softstart", no_argument,       NULL, OPT_NO_WAIT_SOFTSTART },
+		{ "brightness",        required_argument, NULL, 'b' },
+		{ "rotate",            required_argument, NULL, 'r' },
+		{ "dev",               required_argument, NULL, 'd' },
+		{ "status",            no_argument,       NULL, 'S' },
+		{ "color",             required_argument, NULL, 'c' },
+		{ "help",              no_argument,       NULL, 'h' },
+		{ NULL,                0,                 NULL, 0 }
 	};
 
 	int opt;
@@ -1708,6 +1774,9 @@ int main(int argc, char **argv)
 		case '1':
 		case OPT_ONESHOT:
 			opt_oneshot = true;
+			break;
+		case OPT_NO_WAIT_SOFTSTART:
+			opt_no_wait_softstart = true;
 			break;
 		case 'b': {
 			char *end = NULL;
@@ -1880,14 +1949,57 @@ int main(int argc, char **argv)
 		(void)write_sysfs_str(SEEYA_BRIGHTNESS_PATH, buf);
 	}
 
-	/* 8. Poll telemetry at +0s, every +5s, and at completion */
+	/* 8. Poll telemetry at +0s, post-softstart (when time=0), every +5s, and at completion */
 	struct seeya_telemetry last_st;
+	struct health_tracker ht;
+	long long t0_ms = monotonic_ms();
+	int rc0;
 	int exit_rc;
 
-	collect_and_print_telemetry(0, &last_st);
-	exit_rc = evaluate_health_gates(&last_st);
+	memset(&ht, 0, sizeof(ht));
+	ht.steady_fail_rc = EXIT_OK;
+	ht.softstart_rc = EXIT_OK;
 
-	if (run_sec > 0 && !g_stop && exit_rc != EXIT_HW_I2C_NACK) {
+	collect_and_print_telemetry(0, &last_st);
+	rc0 = evaluate_health_gates(&last_st);
+	record_health_sample(&ht, &last_st, rc0);
+
+	if (run_sec == 0 && !opt_no_wait_softstart && !g_stop &&
+	    rc0 != EXIT_HW_I2C_NACK &&
+	    last_st.has_softstart && last_st.softstart_active != 0) {
+		long long wait_start_ms = monotonic_ms();
+		int ss_active = 1;
+
+		printf("[dsi_test] waiting passively for <1600ms post-SLPOUT softstart window to clear...\n");
+		fflush(stdout);
+
+		/*
+		 * Do NOT poll seeya049/status over I2C1 during the <1600ms
+		 * post-SLPOUT charge-pump softstart ramp (sy049_post_dsi_enable
+		 * already waited ~500ms after SLPOUT, so ~1100ms remains).
+		 */
+		while (!g_stop && (monotonic_ms() - wait_start_ms) < 1250LL)
+			usleep(50 * 1000);
+
+		if (!g_stop && read_seeya_softstart_active(&ss_active) && ss_active != 0) {
+			long long extra_start_ms = monotonic_ms();
+
+			while (!g_stop && (monotonic_ms() - extra_start_ms) < 500LL)
+				usleep(50 * 1000);
+		}
+
+		if (!g_stop) {
+			long long total_ms = monotonic_ms() - t0_ms;
+			int elapsed_s = (int)((total_ms + 500LL) / 1000LL);
+
+			if (elapsed_s < 1)
+				elapsed_s = 1;
+			collect_and_print_telemetry(elapsed_s, &last_st);
+			int rc = evaluate_health_gates(&last_st);
+
+			record_health_sample(&ht, &last_st, rc);
+		}
+	} else if (run_sec > 0 && !g_stop && rc0 != EXIT_HW_I2C_NACK) {
 		long long start_ms = monotonic_ms();
 		int next_mark_sec = 5;
 		int last_printed_sec = 0;
@@ -1898,25 +2010,33 @@ int main(int argc, char **argv)
 			if (elapsed_ms >= (long long)run_sec * 1000LL)
 				break;
 
-			if (elapsed_ms >= (long long)next_mark_sec * 1000LL) {
+			if (next_mark_sec < run_sec &&
+			    elapsed_ms >= (long long)next_mark_sec * 1000LL) {
 				collect_and_print_telemetry(next_mark_sec, &last_st);
 				int rc = evaluate_health_gates(&last_st);
 
-				if (rc != EXIT_OK)
-					exit_rc = rc;
+				record_health_sample(&ht, &last_st, rc);
 				last_printed_sec = next_mark_sec;
 				next_mark_sec += 5;
+				if (rc == EXIT_HW_I2C_NACK)
+					break;
 			}
 			usleep(100 * 1000);
 		}
 
-		if (last_printed_sec < run_sec) {
+		if (finalize_health_rc(&ht) != EXIT_HW_I2C_NACK) {
 			int final_mark = g_stop ? (int)((monotonic_ms() - start_ms) / 1000LL) : run_sec;
 
-			collect_and_print_telemetry(final_mark, &last_st);
-			exit_rc = evaluate_health_gates(&last_st);
+			if (!g_stop || final_mark > last_printed_sec) {
+				collect_and_print_telemetry(final_mark, &last_st);
+				int rc = evaluate_health_gates(&last_st);
+
+				record_health_sample(&ht, &last_st, rc);
+			}
 		}
 	}
+
+	exit_rc = finalize_health_rc(&ht);
 
 	/* 9. Clean teardown (or keep image/DSI stream active when --keep is set,
 	 * even on 0x4E I2C NACK, so bench DMM/oscilloscope probing sees live rails & HS) */

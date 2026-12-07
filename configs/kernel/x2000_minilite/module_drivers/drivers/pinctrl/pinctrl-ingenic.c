@@ -616,6 +616,27 @@ static int ingenic_gpio_direction_output(struct gpio_chip *chip,
 	return pinctrl_gpio_direction_output(chip->base + pin);
 }
 
+static int ingenic_gpio_get_direction(struct gpio_chip *chip,
+		unsigned int pin)
+{
+	struct ingenic_gpio_chip *jzgc = gc_to_ingenic_gc(chip);
+	u32 bit = BIT(pin);
+	u32 pxint, pxmsk, pxpat1;
+
+	if (WARN_ON(pin >= chip->ngpio))
+		return -EINVAL;
+
+	pxint = ingenic_gpio_readl(jzgc, PxINT);
+	pxmsk = ingenic_gpio_readl(jzgc, PxMSK);
+	pxpat1 = ingenic_gpio_readl(jzgc, PxPAT1);
+
+	/* GPIO_OUTPUT0 (0x04) / GPIO_OUTPUT1 (0x05): INT=0, MSK=1, PAT1=0 */
+	if (!(pxint & bit) && (pxmsk & bit) && !(pxpat1 & bit))
+		return GPIO_LINE_DIRECTION_OUT;
+
+	return GPIO_LINE_DIRECTION_IN;
+}
+
 static int ingenic_gpio_to_irq(struct gpio_chip *chip,
 		unsigned pin)
 {
@@ -662,6 +683,7 @@ static const struct gpio_chip ingenic_gpiolib_chip = {
 	.owner = THIS_MODULE,
 	.set = ingenic_gpio_set,
 	.get = ingenic_gpio_get,
+	.get_direction = ingenic_gpio_get_direction,
 	.direction_input = ingenic_gpio_direction_input,
 	.direction_output = ingenic_gpio_direction_output,
 	.to_irq = ingenic_gpio_to_irq,
