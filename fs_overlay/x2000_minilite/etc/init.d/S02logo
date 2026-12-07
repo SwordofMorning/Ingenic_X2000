@@ -12,10 +12,12 @@
  # Usage: S02logo {start|stop|restart|status}
  #
 
+SEEYA_SYSFS="/sys/devices/platform/seeya049"
 SEEYA_STATUS="/sys/devices/platform/seeya049/status"
 FB_DEV="/dev/fb2"
 DSI_TEST="/usr/bin/dsi_test"
 LOGO_MODE="960p50"
+BOOTLOGO_FLAG="/dev/.bootlogo_launched"
 
 bootlogo_disabled()
 {
@@ -41,35 +43,35 @@ do_start()
 {
     local force="$1"
 
+    if [ "$force" != "force" ] && [ -f "$BOOTLOGO_FLAG" ]; then
+        return 0
+    fi
+
     if bootlogo_disabled; then
         echo "[S02logo] disabled via kernel cmdline (bootlogo=0)"
         return 0
     fi
 
-    if [ ! -r "$SEEYA_STATUS" ] || [ ! -e "$FB_DEV" ] || [ ! -x "$DSI_TEST" ]; then
-        echo "[S02logo] display prerequisites not ready (${SEEYA_STATUS}, ${FB_DEV}, ${DSI_TEST}); skipping"
+    if [ ! -d "$SEEYA_SYSFS" ] || [ ! -e "$FB_DEV" ] || [ ! -x "$DSI_TEST" ]; then
+        echo "[S02logo] display prerequisites not ready (${SEEYA_SYSFS}, ${FB_DEV}, ${DSI_TEST}); skipping"
         return 0
     fi
 
-    if [ "$force" != "force" ]; then
-        if grep -q '^state=ACTIVE$' "$SEEYA_STATUS" 2>/dev/null; then
-            echo "[S02logo] display already ACTIVE; skipping"
-            return 0
-        fi
-        if pidof dsi_test >/dev/null 2>&1; then
-            echo "[S02logo] dsi_test already running; skipping"
-            return 0
-        fi
+    if [ "$force" != "force" ] && pidof dsi_test >/dev/null 2>&1; then
+        echo "[S02logo] dsi_test already running; skipping"
+        return 0
     fi
 
+    : > "$BOOTLOGO_FLAG" 2>/dev/null || true
     echo "[S02logo] starting early boot logo (${LOGO_MODE} on ${FB_DEV}, background)"
-    "$DSI_TEST" -m "$LOGO_MODE" --logo --keep --no-wait-softstart </dev/null >/dev/null 2>&1 &
+    "$DSI_TEST" -m "$LOGO_MODE" --logo --keep --no-wait-softstart --no-telemetry </dev/null >/dev/null 2>&1 &
     return 0
 }
 
 do_stop()
 {
     local i
+    rm -f "$BOOTLOGO_FLAG" 2>/dev/null || true
     if pidof dsi_test >/dev/null 2>&1; then
         killall -TERM dsi_test 2>/dev/null || true
         i=0

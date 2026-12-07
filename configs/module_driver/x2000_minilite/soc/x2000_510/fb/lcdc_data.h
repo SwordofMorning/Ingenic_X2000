@@ -282,6 +282,9 @@ int slcd_read_data_only(int reg, int count, char *buffer);
 int jzfb_try_unregister_lcd(struct lcdc_data *pdata);
 int jzfb_get_open_count(void);
 void jzfb_set_vpg_keep(bool keep);
+int jzfb_boot_enable_fb(struct lcdc_data *pdata, int preferred_layer);
+void jzfb_dsi_standby_enter(void);
+void jzfb_dsi_standby_resume(bool vpg_en);
 #endif
 
 #endif /* _LCDC_DATA_H_ */

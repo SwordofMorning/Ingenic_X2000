@@ -519,7 +519,11 @@ static int __init rmem_manager_init(void)
 
     return 0;
 }
+#ifdef MODULE
 module_init(rmem_manager_init);
+#else
+fs_initcall_sync(rmem_manager_init);
+#endif
 
 static void __exit rmem_manager_exit(void)
 {

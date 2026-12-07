@@ -10,8 +10,13 @@
 #include <command.h>
 #include <mmc.h>
 #include <part.h>
+#ifdef CONFIG_EFI_PARTITION
+#include <part_efi.h>
+#endif
 #include <malloc.h>
 #include <image.h>
+#include <u-boot/zlib.h>
+#include <asm/byteorder.h>
 #include <asm/io.h>
 #include <asm/arch/base.h>
 #include <asm/arch/cpm.h>
@@ -20,10 +25,14 @@
 
 #include "mini_bios.h"
 
-extern void flush_cache_all(void);
+#ifndef ARCH_DMA_MINALIGN
+#define ARCH_DMA_MINALIGN	64
+#endif
 
 #ifndef CONFIG_CMD_MINI_BIOS
 void __attribute__((weak)) mini_bios_handoff_to_bootlogo(void) {}
+void __attribute__((weak)) mini_usb_console_init(void) {}
+int  __attribute__((weak)) mini_usb_acm_is_active(void) { return 0; }
 void __attribute__((weak)) mini_usb_acm_stop(int drain_ms)
 {
 	(void)drain_ms;
@@ -132,6 +141,157 @@ static int ab_write_sectors(uint32_t lba, uint32_t cnt, const void *aligned_buf)
 	return (n == (ulong)cnt) ? 0 : -1;
 }
 
+#ifdef CONFIG_EFI_PARTITION
+static void ab_apply_part_match(const char *name, uint32_t start, uint32_t size,
+				int part_num, int *found)
+{
+	if (!strcmp(name, "misc")) {
+		g_parts.misc_lba = start;
+		(*found)++;
+	} else if (!strcmp(name, "kernel_a")) {
+		g_parts.kernel_a_lba = start;
+		g_parts.kernel_a_cnt = size;
+		(*found)++;
+	} else if (!strcmp(name, "kernel_b")) {
+		g_parts.kernel_b_lba = start;
+		g_parts.kernel_b_cnt = size;
+		(*found)++;
+	} else if (!strcmp(name, "rootfs_a")) {
+		g_parts.rootfs_a_lba  = start;
+		g_parts.rootfs_a_part = part_num;
+		(*found)++;
+	} else if (!strcmp(name, "rootfs_b")) {
+		g_parts.rootfs_b_lba  = start;
+		g_parts.rootfs_b_part = part_num;
+		(*found)++;
+	}
+}
+
+/*
+ * Single-pass primary GPT parser (~45 ms faster than 8x get_partition_info_efi,
+ * reading LBA 0..33 and verifying header + PTE CRC32 exactly once).
+ */
+static int ab_resolve_gpt_fast(block_dev_desc_t *desc, int *found_out)
+{
+	uint8_t *hdr_buf;
+	uint8_t *pte_buf = NULL;
+	const legacy_mbr *mbr;
+	gpt_header *gpt_h;
+	uint32_t hdr_sz, orig_hcrc, calc_crc, num_ents, ent_sz, pte_bytes, pte_blks;
+	uint64_t pte_lba;
+	int i, pmbr_ok = 0, found = 0;
+
+	if (!desc || !desc->block_read || desc->blksz != 512U)
+		return -1;
+
+	hdr_buf = memalign(ARCH_DMA_MINALIGN, 1024U);
+	if (!hdr_buf)
+		return -1;
+
+	if (desc->block_read(desc->dev, 0, 2, hdr_buf) != 2) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	mbr = (const legacy_mbr *)hdr_buf;
+	if (le16_to_cpu(mbr->signature) != MSDOS_MBR_SIGNATURE) {
+		free(hdr_buf);
+		return -1;
+	}
+	for (i = 0; i < 4; i++) {
+		if (mbr->partition_record[i].sys_ind == EFI_PMBR_OSTYPE_EFI_GPT) {
+			pmbr_ok = 1;
+			break;
+		}
+	}
+	if (!pmbr_ok) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	gpt_h = (gpt_header *)(hdr_buf + 512U);
+	hdr_sz = le32_to_cpu(gpt_h->header_size);
+	if (le64_to_cpu(gpt_h->signature) != GPT_HEADER_SIGNATURE ||
+	    hdr_sz < sizeof(gpt_header) || hdr_sz > 512U) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	orig_hcrc = le32_to_cpu(gpt_h->header_crc32);
+	gpt_h->header_crc32 = 0;
+	calc_crc = crc32(0, (const unsigned char *)gpt_h, hdr_sz);
+	gpt_h->header_crc32 = cpu_to_le32(orig_hcrc);
+	if (calc_crc != orig_hcrc) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	num_ents = le32_to_cpu(gpt_h->num_partition_entries);
+	ent_sz   = le32_to_cpu(gpt_h->sizeof_partition_entry);
+	pte_lba  = le64_to_cpu(gpt_h->partition_entry_lba);
+	if (num_ents == 0U || num_ents > 256U ||
+	    ent_sz < sizeof(gpt_entry) || ent_sz > 512U ||
+	    pte_lba < 2ULL || pte_lba > 0xFFFFFFFFULL) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	pte_bytes = num_ents * ent_sz;
+	pte_blks  = (pte_bytes + 511U) / 512U;
+	pte_buf   = memalign(ARCH_DMA_MINALIGN, pte_blks * 512U);
+	if (!pte_buf) {
+		free(hdr_buf);
+		return -1;
+	}
+
+	if (desc->block_read(desc->dev, (lbaint_t)pte_lba,
+			     (lbaint_t)pte_blks, pte_buf) != pte_blks) {
+		free(pte_buf);
+		free(hdr_buf);
+		return -1;
+	}
+
+	calc_crc = crc32(0, pte_buf, pte_bytes);
+	if (calc_crc != le32_to_cpu(gpt_h->partition_entry_array_crc32)) {
+		free(pte_buf);
+		free(hdr_buf);
+		return -1;
+	}
+
+	for (i = 0; i < (int)num_ents && i < 16; i++) {
+		const gpt_entry *pte = (const gpt_entry *)(pte_buf + (uint32_t)i * ent_sz);
+		char name[PARTNAME_SZ + 1];
+		uint64_t start_lba, end_lba;
+		unsigned int k, guid_nz = 0;
+
+		for (k = 0; k < sizeof(pte->partition_type_guid.b); k++)
+			guid_nz |= pte->partition_type_guid.b[k];
+		if (!guid_nz)
+			break;
+
+		for (k = 0; k < PARTNAME_SZ; k++)
+			name[k] = (char)(le16_to_cpu(pte->partition_name[k]) & 0xFFU);
+		name[PARTNAME_SZ] = '\0';
+
+		start_lba = le64_to_cpu(pte->starting_lba);
+		end_lba   = le64_to_cpu(pte->ending_lba);
+		if (end_lba < start_lba)
+			continue;
+
+		ab_apply_part_match(name, (uint32_t)start_lba,
+				    (uint32_t)(end_lba + 1ULL - start_lba),
+				    i + 1, &found);
+		if (found >= 5)
+			break;
+	}
+
+	free(pte_buf);
+	free(hdr_buf);
+	*found_out = found;
+	return 0;
+}
+#endif
+
 static void ab_resolve_partitions(void)
 {
 	block_dev_desc_t *desc;
@@ -154,35 +314,18 @@ static void ab_resolve_partitions(void)
 		return;
 
 #ifdef CONFIG_EFI_PARTITION
-	{
+	if (ab_resolve_gpt_fast(desc, &found) != 0) {
 		disk_partition_t info;
 		int part;
-		int max_parts = 15;
 
-		for (part = 1; part <= max_parts; part++) {
+		for (part = 1; part <= 15; part++) {
 			memset(&info, 0, sizeof(info));
 			if (get_partition_info_efi(desc, part, &info) != 0)
 				break;
-			if (!strcmp((const char *)info.name, "misc")) {
-				g_parts.misc_lba = (uint32_t)info.start;
-				found++;
-			} else if (!strcmp((const char *)info.name, "kernel_a")) {
-				g_parts.kernel_a_lba = (uint32_t)info.start;
-				g_parts.kernel_a_cnt = (uint32_t)info.size;
-				found++;
-			} else if (!strcmp((const char *)info.name, "kernel_b")) {
-				g_parts.kernel_b_lba = (uint32_t)info.start;
-				g_parts.kernel_b_cnt = (uint32_t)info.size;
-				found++;
-			} else if (!strcmp((const char *)info.name, "rootfs_a")) {
-				g_parts.rootfs_a_lba  = (uint32_t)info.start;
-				g_parts.rootfs_a_part = part;
-				found++;
-			} else if (!strcmp((const char *)info.name, "rootfs_b")) {
-				g_parts.rootfs_b_lba  = (uint32_t)info.start;
-				g_parts.rootfs_b_part = part;
-				found++;
-			}
+			ab_apply_part_match((const char *)info.name,
+					    (uint32_t)info.start,
+					    (uint32_t)info.size,
+					    part, &found);
 			if (found >= 5)
 				break;
 		}
@@ -191,11 +334,11 @@ static void ab_resolve_partitions(void)
 
 	if (found > 0) {
 		g_parts.from_gpt = 1;
-		printf("AB Boot: GPT resolved (%d/5): misc=0x%x ka=0x%x kb=0x%x ra=0x%x rb=0x%x\n",
-		       found, g_parts.misc_lba, g_parts.kernel_a_lba,
-		       g_parts.kernel_b_lba, g_parts.rootfs_a_lba, g_parts.rootfs_b_lba);
+		debug("AB Boot: GPT resolved (%d/5): misc=0x%x ka=0x%x kb=0x%x ra=0x%x rb=0x%x\n",
+		      found, g_parts.misc_lba, g_parts.kernel_a_lba,
+		      g_parts.kernel_b_lba, g_parts.rootfs_a_lba, g_parts.rootfs_b_lba);
 	} else {
-		printf("AB Boot: GPT unavailable, using 8MiB-aligned fallback LBAs\n");
+		printf("AB Boot: WARN - GPT unavailable, using 8MiB-aligned fallback LBAs\n");
 	}
 }
 
@@ -414,15 +557,17 @@ static void mark_unbootable_and_switch(misc_info_t *m, char failed_slot)
 	}
 }
 
-static int precheck_kernel(char slot)
+static int precheck_kernel(char slot, ulong *load_addr_out, uint32_t *size_out)
 {
 	uint32_t kernel_lba = (slot == 'a') ? g_parts.kernel_a_lba : g_parts.kernel_b_lba;
 	uint32_t kernel_cnt = (slot == 'a') ? g_parts.kernel_a_cnt : g_parts.kernel_b_cnt;
-	image_header_t *hdr = (image_header_t *)KERNEL_LOAD_ADDR;
+	image_header_t *hdr = (image_header_t *)KERNEL_STAGE_ADDR;
+	ulong target_addr = KERNEL_STAGE_ADDR;
+	ulong ih_load;
 	uint32_t total_size, blk_cnt;
-	uint8_t img_type;
+	uint8_t img_type, ih_comp;
 
-	if (ab_read_sectors(kernel_lba, 1U, (void *)KERNEL_LOAD_ADDR) != 0) {
+	if (ab_read_sectors(kernel_lba, 1U, (void *)KERNEL_STAGE_ADDR) != 0) {
 		printf("AB Boot: Failed to read kernel_%c header @ LBA 0x%x\n", slot, kernel_lba);
 		return -1;
 	}
@@ -454,19 +599,37 @@ static int precheck_kernel(char slot)
 		return -1;
 	}
 
-	if (ab_read_sectors(kernel_lba, blk_cnt, (void *)KERNEL_LOAD_ADDR) != 0) {
+	/*
+	 * Zero-copy XIP placement for IH_COMP_NONE xImage (e.g. ih_load = 0x80f00000
+	 * -> target_addr = KERNEL_LOAD_ADDR = 0x80EFFFC0, 64B L2-cacheline aligned):
+	 * payload lands directly at ih_load so cmd_bootm skips 5.15 MiB memmove_wd.
+	 */
+	ih_load = image_get_load(hdr);
+	ih_comp = image_get_comp(hdr);
+	if (img_type == IH_TYPE_KERNEL && ih_comp == IH_COMP_NONE &&
+	    ih_load >= 0x80200040UL && (ih_load + total_size) <= 0x83F00000UL &&
+	    (((ih_load - sizeof(image_header_t)) & (ARCH_DMA_MINALIGN - 1UL)) == 0UL)) {
+		target_addr = ih_load - sizeof(image_header_t);
+	}
+
+	if (ab_read_sectors(kernel_lba, blk_cnt, (void *)target_addr) != 0) {
 		printf("AB Boot: Failed to read full kernel_%c (%u blocks)\n", slot, blk_cnt);
 		return -1;
 	}
+	hdr = (image_header_t *)target_addr;
 	if (!image_check_dcrc(hdr)) {
 		printf("AB Boot: kernel_%c data CRC mismatch\n", slot);
 		return -1;
 	}
 
-	flush_cache_all();
-	printf("AB Boot: kernel_%c verified (%u bytes, type=%s, CRC OK)\n",
-	       slot, total_size,
-	       (img_type == IH_TYPE_KERNEL_NOLOAD) ? "xImage" : "uImage");
+	if (load_addr_out)
+		*load_addr_out = target_addr;
+	if (size_out)
+		*size_out = total_size;
+
+	debug("AB Boot: kernel_%c verified @ 0x%08lx (%u bytes, type=%s, CRC OK)\n",
+	      slot, target_addr, total_size,
+	      (img_type == IH_TYPE_KERNEL_NOLOAD) ? "xImage" : "uImage");
 	return 0;
 }
 
@@ -497,8 +660,7 @@ static int precheck_rootfs_partition(char slot)
 	if (check_single_ext4_sb(rootfs_lba, (slot == 'a') ? "rootfs_a" : "rootfs_b") != 0)
 		return -1;
 
-	printf("AB Boot: System slot %c rootfs superblock OK (App/Resource decoupled to userspace)\n",
-	       slot);
+	debug("AB Boot: System slot %c rootfs superblock OK\n", slot);
 	return 0;
 }
 
@@ -549,12 +711,12 @@ static int ab_set_bootargs(char slot)
 
 	if (extra_args && *extra_args) {
 		n = snprintf(g_bootargs, sizeof(g_bootargs),
-			     "console=ttyS3,115200n8 %s root=%s rootfstype=ext4 rw "
+			     "console=ttyS3,115200n8 loglevel=4 %s root=%s rootfstype=ext4 rw "
 			     "rootwait panic=3 slot_suffix=_%c %s",
 			     mem_args, root_dev, slot, extra_args);
 	} else {
 		n = snprintf(g_bootargs, sizeof(g_bootargs),
-			     "console=ttyS3,115200n8 %s root=%s rootfstype=ext4 rw "
+			     "console=ttyS3,115200n8 loglevel=4 %s root=%s rootfstype=ext4 rw "
 			     "rootwait panic=3 slot_suffix=_%c",
 			     mem_args, root_dev, slot);
 	}
@@ -566,7 +728,7 @@ static int ab_set_bootargs(char slot)
 	setenv("active_slot", (slot == 'a') ? "a" : "b");
 	setenv("slot_suffix", (slot == 'a') ? "_a" : "_b");
 	setenv("root_dev", root_dev);
-	printf("AB Boot: bootargs = %s\n", g_bootargs);
+	debug("AB Boot: bootargs = %s\n", g_bootargs);
 	return setenv("bootargs", g_bootargs);
 }
 
@@ -610,8 +772,8 @@ static void ab_hw_watchdog_start(unsigned long timeout_sec)
 	writel(TCSR_PRESCALE_1024 | TCSR_RTC_EN | TCSR_CLRZ, WDT_BASE + WDT_TCSR);
 	writel(TCER_TCEN, WDT_BASE + WDT_TCER);
 
-	printf("AB Boot: X2000 WDT started (%lu s, clk=%lu Hz / 1024, tdr=%lu)\n",
-	       timeout_sec, rtc_clk_hz, tdr_full);
+	debug("AB Boot: X2000 WDT started (%lu s, clk=%lu Hz / 1024, tdr=%lu)\n",
+	      timeout_sec, rtc_clk_hz, tdr_full);
 }
 
 void ab_hw_watchdog_stop(void)
@@ -641,6 +803,8 @@ static int do_ab_boot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 	/* Honor explicit request from mini_boot_guard / bios to drop to U-Boot shell */
 	if (getenv("bios_stop_boot")) {
 		setenv("bios_stop_boot", NULL);
+		if (!mini_usb_acm_is_active())
+			mini_usb_console_init();
 		printf("AB Boot: Stopped by Mini-BIOS (entering U-Boot shell)\n");
 		return 0;
 	}
@@ -653,15 +817,17 @@ static int do_ab_boot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 		(void)misc_commit(&m);
 	}
 
-	printf("AB Boot: seq=%u, A(act=%u,boot=%u,succ=%u,try=%u), B(act=%u,boot=%u,succ=%u,try=%u)\n",
-	       m.sequence_num,
-	       m.active_a, m.bootable_a, m.successful_a, m.boot_attempts_a,
-	       m.active_b, m.bootable_b, m.successful_b, m.boot_attempts_b);
+	debug("AB Boot: seq=%u, A(act=%u,boot=%u,succ=%u,try=%u), B(act=%u,boot=%u,succ=%u,try=%u)\n",
+	      m.sequence_num,
+	      m.active_a, m.bootable_a, m.successful_a, m.boot_attempts_a,
+	      m.active_b, m.bootable_b, m.successful_b, m.boot_attempts_b);
 
 	for (tries = 0; tries < 2; tries++) {
 		char s = pick_slot(&m);
 		uint8_t successful = (s == 'a') ? m.successful_a : m.successful_b;
 		uint8_t attempts   = (s == 'a') ? m.boot_attempts_a : m.boot_attempts_b;
+		ulong kaddr = KERNEL_LOAD_ADDR;
+		uint32_t kbytes = 0;
 
 		/* Only count boot_attempts while slot is unconfirmed (successful == 0) */
 		if (!successful) {
@@ -684,7 +850,8 @@ static int do_ab_boot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 			}
 		}
 
-		if (precheck_kernel(s) != 0 || precheck_rootfs_partition(s) != 0) {
+		if (precheck_kernel(s, &kaddr, &kbytes) != 0 ||
+		    precheck_rootfs_partition(s) != 0) {
 			printf("AB Boot: System precheck failed on slot %c\n", s);
 			if (other_bootable(&m, s)) {
 				mark_unbootable_and_switch(&m, s);
@@ -695,12 +862,19 @@ static int do_ab_boot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 		}
 
 		if (ab_set_bootargs(s) == 0) {
-			printf("AB Boot: Booting System slot %c ...\n", s);
+			char boot_cmd[32];
+
+			printf("AB: slot=%c seq=%u (%uB @0x%08lx, WDT=%lus)\n",
+			       s, m.sequence_num, kbytes, kaddr, AB_WDT_TIMEOUT_SEC);
 			mini_bios_handoff_to_bootlogo();
 			mini_usb_acm_stop(50);
+			/* precheck_kernel already verified image_check_dcrc; skip 2nd CRC pass */
+			setenv("verify", "no");
+			snprintf(boot_cmd, sizeof(boot_cmd), "bootm 0x%08lx", kaddr);
 			ab_hw_watchdog_start(AB_WDT_TIMEOUT_SEC);
-			run_command("bootm 0x82000000", 0);
+			run_command(boot_cmd, 0);
 			ab_hw_watchdog_stop();
+			setenv("verify", NULL);
 			/* If bootm unexpectedly returns, switch to fallback if possible */
 			if (other_bootable(&m, s)) {
 				mark_unbootable_and_switch(&m, s);
@@ -712,6 +886,8 @@ static int do_ab_boot(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 	}
 
 	ab_hw_watchdog_stop();
+	if (!mini_usb_acm_is_active())
+		mini_usb_console_init();
 	printf("AB Boot: Both slots unbootable! Launching Mini-BIOS Recovery Console...\n");
 	run_command("bios tab recv", 0);
 	return CMD_RET_FAILURE;

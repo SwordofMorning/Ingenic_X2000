@@ -2,7 +2,7 @@
 #
 # Composite built-in targets preserving exact KBUILD_MODNAME ("utils",
 # "rmem_manager", "soc_rotator", "soc_fb_layer_mixer", "soc_fb",
-# "lcd_sy049wdm01") and strict device_initcall link order:
+# "lcd_sy049wdm01") and strict fs_initcall_sync link order:
 #   utils -> rmem_manager -> soc_rotator -> soc_fb_layer_mixer -> soc_fb -> lcd_sy049wdm01
 #
 

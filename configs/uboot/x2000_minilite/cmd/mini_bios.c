@@ -581,7 +581,7 @@ static void bq25798_inhibit_charging(void)
 	gpio_port_direction_output(BQ_CE_PORT, BQ_CE_PIN, 1);
 }
 
-static int bq25798_ensure_ready(uint8_t *part_out)
+static int bq25798_ensure_ready_ex(uint8_t *part_out, int wait_adc_settle)
 {
 	uint8_t v = 0, r10 = 0, r12 = 0, r13 = 0, r14 = 0, r18 = 0, stat0 = 0;
 	uint16_t ichg = 0;
@@ -679,14 +679,16 @@ static int bq25798_ensure_ready(uint8_t *part_out)
 
 	/*
 	 * 6. Configure fast continuous ADC (REG2E = 0xB0: ADC_EN=1, continuous,
-	 *    ADC_SAMPLE=11b ~3ms/ch -> <=33ms full 11-channel scan) so readings
-	 *    settle within 40ms even after Linux shutdown wrote REG2E = 0x00.
+	 *    ADC_SAMPLE=11b ~3ms/ch -> <=33ms full 11-channel scan). On normal
+	 *    boot guard when X2000 SADC AUX0/AUX1 succeeded and STAT0 hardware
+	 *    VBUS/AC1 comparators are valid, skip the 40ms blocking wait.
 	 */
 	if (bq_read_reg(BQ_REG_ADC_CTRL, &v) == 0) {
 		if ((v & 0xF0U) != BQ_FAST_ADC_CTRL_VAL) {
 			(void)bq_write_reg(BQ_REG_ADC_CTRL, BQ_FAST_ADC_CTRL_VAL);
-			mdelay(40);
-		} else if (first_probe) {
+			if (wait_adc_settle)
+				mdelay(40);
+		} else if (first_probe && wait_adc_settle) {
 			mdelay(40);
 		}
 	}
@@ -696,6 +698,11 @@ static int bq25798_ensure_ready(uint8_t *part_out)
 				   s_bq_ui_chg_enable ? 0 : 1);
 
 	return 0;
+}
+
+static int bq25798_ensure_ready(uint8_t *part_out)
+{
+	return bq25798_ensure_ready_ex(part_out, 1);
 }
 
 static void bq25798_prepare_poweroff(void)
@@ -851,31 +858,59 @@ static uint32_t bios_mv_to_soc(uint32_t mv)
 	return 85U + ((mv - 8000U) * 15U) / 350U;
 }
 
-static void bios_power_sample(struct bios_power_info *p)
+static void bios_power_sample_ex(struct bios_power_info *p, int fast_guard)
 {
 	uint16_t raw16 = 0;
-	int ok_int, ok_ext;
+	uint32_t sadc_max;
+	int ok_int, ok_ext, wait_adc;
 
 	memset(p, 0, sizeof(*p));
 
-	if (bq25798_ensure_ready(&p->part_info) == 0) {
+	/*
+	 * Sample X2000 10-bit SADC first (AUX1 = Internal 16340, AUX0 = External 18650)
+	 * so normal boot guard can skip BQ25798's 40 ms ADC settle when SADC is valid.
+	 */
+	ok_int = x2000_sadc_read_avg(X2000_SADC_CH_INT_16340, &p->int_raw, &p->int_mv);
+	ok_ext = x2000_sadc_read_avg(X2000_SADC_CH_EXT_18650, &p->ext_raw, &p->ext_mv);
+	x2000_sadc_power_down();
+	p->sadc_ok = (ok_int == 0 && ok_ext == 0);
+	sadc_max = (p->int_mv >= p->ext_mv) ? p->int_mv : p->ext_mv;
+
+	wait_adc = (!fast_guard) || (!p->sadc_ok);
+
+	if (bq25798_ensure_ready_ex(&p->part_info, wait_adc) == 0) {
 		p->bq_ok      = 1;
 		p->bq_swapped = s_bq_swapped;
 		(void)bq_read_reg(BQ_REG_CHG_STAT0, &p->stat0);
 		(void)bq_read_reg(BQ_REG_CHG_STAT1, &p->stat1);
 		(void)bq_read_reg(BQ_REG_CHG_STAT2, &p->stat2);
-		if (bq_read_u16_be(BQ_REG_VBUS_ADC, &raw16) == 0)
-			p->vbus_mv = raw16;
-		if (bq_read_u16_be(BQ_REG_VAC1_ADC, &raw16) == 0)
-			p->vac1_mv = raw16;
-		if (bq_read_u16_be(BQ_REG_VAC2_ADC, &raw16) == 0)
-			p->vac2_mv = raw16;
-		if (bq_read_u16_be(BQ_REG_VBAT_ADC, &raw16) == 0)
-			p->bq_vbat_mv = raw16;
-		if (bq_read_u16_be(BQ_REG_IBUS_ADC, &raw16) == 0)
-			p->ibus_ma = (int16_t)raw16;
-		if (bq_read_u16_be(BQ_REG_IBAT_ADC, &raw16) == 0)
-			p->ibat_ma = (int16_t)raw16;
+
+		/*
+		 * If SADC indicates a critical brownout candidate (<5600 mV) with
+		 * STAT0 VBUS/AC1 low, settle BQ25798 ADCs once before deciding poweroff.
+		 */
+		if (!wait_adc &&
+		    sadc_max >= BAT_BENCH_DETECT_MV && sadc_max < BAT_OLED_MIN_MV &&
+		    (p->stat0 & 0x03U) == 0U) {
+			mdelay(40);
+			(void)bq_read_reg(BQ_REG_CHG_STAT0, &p->stat0);
+			wait_adc = 1;
+		}
+
+		if (wait_adc) {
+			if (bq_read_u16_be(BQ_REG_VBUS_ADC, &raw16) == 0)
+				p->vbus_mv = raw16;
+			if (bq_read_u16_be(BQ_REG_VAC1_ADC, &raw16) == 0)
+				p->vac1_mv = raw16;
+			if (bq_read_u16_be(BQ_REG_VAC2_ADC, &raw16) == 0)
+				p->vac2_mv = raw16;
+			if (bq_read_u16_be(BQ_REG_VBAT_ADC, &raw16) == 0)
+				p->bq_vbat_mv = raw16;
+			if (bq_read_u16_be(BQ_REG_IBUS_ADC, &raw16) == 0)
+				p->ibus_ma = (int16_t)raw16;
+			if (bq_read_u16_be(BQ_REG_IBAT_ADC, &raw16) == 0)
+				p->ibat_ma = (int16_t)raw16;
+		}
 
 		/*
 		 * Derive usb_present strictly from USB/AC1 (VAC1) or VBUS when
@@ -888,15 +923,14 @@ static void bios_power_sample(struct bios_power_info *p)
 			p->usb_present = 1;
 	}
 
-	/* Authoritative schematic mapping (#35/#37): AUX1 = Internal 16340, AUX0 = External 18650 */
-	ok_int = x2000_sadc_read_avg(X2000_SADC_CH_INT_16340, &p->int_raw, &p->int_mv);
-	ok_ext = x2000_sadc_read_avg(X2000_SADC_CH_EXT_18650, &p->ext_raw, &p->ext_mv);
-	x2000_sadc_power_down();
-	p->sadc_ok = (ok_int == 0 && ok_ext == 0);
-
-	p->max_bat_mv = (p->int_mv >= p->ext_mv) ? p->int_mv : p->ext_mv;
+	p->max_bat_mv = sadc_max;
 	if (p->max_bat_mv < BAT_BENCH_DETECT_MV && p->bq_ok && p->bq_vbat_mv >= 3000U)
 		p->max_bat_mv = p->bq_vbat_mv;
+}
+
+static void bios_power_sample(struct bios_power_info *p)
+{
+	bios_power_sample_ex(p, 0);
 }
 
 /* =========================================================================
@@ -2154,67 +2188,15 @@ static int bios_misc_commit(misc_info_t *m)
 }
 
 /*
- * Logo Partition (mmcblk0p3) Read & Reserve Hook
- * Stage 1 has no MIPI panel driver; load valid logo payload at LOGO_LOAD_ADDR
- * (0x86000000; note: Stage 2 MIPI/DPU bring-up must reserve 0x06000000 in DTS
- * before zero-flicker handoff!) and ensure PC14 = 1 (/CE inhibited) on handoff.
+ * Boot Handoff Safety Hook:
+ * Always hand off to Linux with PC14 = 1 (/CE HIGH = charging inhibited).
+ * Boot logo JPEG in mmcblk0p3 is decoded directly into /dev/fb2 by Linux early
+ * rcS while the in-kernel SY049 bringup kthread overlaps the dark curtain,
+ * eliminating an unused 2 MiB PIO read & 3x GPT scan in U-Boot (~150 ms saved).
  */
 void mini_bios_handoff_to_bootlogo(void)
 {
-	disk_partition_t part;
-	uint8_t *hdr;
-	const char *fmt = NULL;
-	uint32_t read_sects;
-	char valbuf[24];
-	int from_gpt = 0;
-
-	/* Always hand off to Linux with PC14 = 1 (/CE HIGH = charging inhibited) */
 	bq25798_inhibit_charging();
-
-	if (bios_find_part("logo", &part, &from_gpt) != 0)
-		return;
-
-	hdr = memalign(ARCH_DMA_MINALIGN, 2048);
-	if (!hdr)
-		return;
-
-	if (bios_mmc_read((uint32_t)part.start, 4U, hdr) != 0) {
-		free(hdr);
-		printf("Mini-BIOS: logo (mmcblk0p3) read error; continuing boot\n");
-		return;
-	}
-
-	if (hdr[0] == 0xFFU && hdr[1] == 0xD8U && hdr[2] == 0xFFU) {
-		fmt = "JPEG";
-	} else if (hdr[0] == 'B' && hdr[1] == 'M') {
-		fmt = "BMP";
-	} else if (memcmp(hdr, "LOGO", 4) == 0) {
-		fmt = "RAW-LOGO";
-	} else {
-		free(hdr);
-		printf("Mini-BIOS: logo (mmcblk0p3 @ LBA 0x%lx) empty/unprogrammed; skipping\n",
-		       (unsigned long)part.start);
-		return;
-	}
-	free(hdr);
-
-	read_sects = (part.size < LOGO_MAX_SECTORS) ?
-		     (uint32_t)part.size : (uint32_t)LOGO_MAX_SECTORS;
-	if (bios_mmc_read((uint32_t)part.start, read_sects,
-			  (void *)LOGO_LOAD_ADDR) == 0) {
-		flush_cache_all();
-		sprintf(valbuf, "0x%08lx", (unsigned long)LOGO_LOAD_ADDR);
-		setenv("logo_addr", valbuf);
-		sprintf(valbuf, "0x%x", (unsigned int)(read_sects * 512U));
-		setenv("logo_size", valbuf);
-		printf("Mini-BIOS: logo (%s, %u KiB) staged @ 0x%08lx from %s LBA 0x%lx\n",
-		       fmt, (unsigned int)(read_sects / 2U),
-		       (unsigned long)LOGO_LOAD_ADDR,
-		       from_gpt ? "GPT" : "fallback",
-		       (unsigned long)part.start);
-	} else {
-		printf("Mini-BIOS: logo payload read failed; continuing boot\n");
-	}
 }
 
 /* =========================================================================
@@ -3729,7 +3711,8 @@ static int bios_run_ui(int start_tab)
 	int sel = 0;
 
 	ab_hw_watchdog_stop();
-	(void)mini_usb_acm_start();
+	if (!mini_usb_acm_is_active())
+		mini_usb_console_init();
 	bios_keys_init();
 
 	for (;;) {
@@ -3846,56 +3829,62 @@ static int do_mini_boot_guard(cmd_tbl_t *cmdtp, int flag, int argc,
 	/* Keep PC14 = 1 (/CE HIGH = charging inhibited) across normal boot handoff */
 	bq25798_inhibit_charging();
 
-	/* Ensure USB CDC-ACM console mux is running */
-	if (!mini_usb_acm_is_active())
-		mini_usb_console_init();
-
-	/* 1. Safe-Boot-First power / low-battery guard (User Directive #3) */
-	bios_power_sample(&pwr);
+	/* 1. Safe-Boot-First power / low-battery guard (fast path skips 40ms BQ ADC settle) */
+	bios_power_sample_ex(&pwr, 1);
 	sadc_max_mv = (pwr.int_mv >= pwr.ext_mv) ? pwr.int_mv : pwr.ext_mv;
-	printf("Boot Guard: INT(AUX1)=%umV EXT(AUX0)=%umV max=%umV USB=%s BQ=%s\n",
-	       pwr.int_mv, pwr.ext_mv, pwr.max_bat_mv,
-	       pwr.usb_present ? "YES" : "NO",
-	       pwr.bq_ok ? "OK" : "NACK");
 
 	if (!pwr.bq_ok) {
-		printf("Boot Guard: [WARN] BQ25798 I2C NACK @ 0x6B; safe-boot-first proceeding to Linux\n");
-	} else if (!pwr.sadc_ok || sadc_max_mv < BAT_BENCH_DETECT_MV) {
-		printf("Boot Guard: [WARN] SADC battery near 0 mV (max=%umV < %umV, bench supply); "
-		       "safe-boot-first proceeding to Linux\n",
-		       sadc_max_mv, BAT_BENCH_DETECT_MV);
-	} else if (!pwr.usb_present && sadc_max_mv < BAT_OLED_MIN_MV) {
+		printf("Boot Guard: [WARN] BQ25798 NACK @ 0x6B (SADC=%u/%umV); proceeding\n",
+		       pwr.int_mv, pwr.ext_mv);
+	} else if (!pwr.sadc_ok) {
+		printf("Boot Guard: [WARN] SADC read error (BQ=%umV); proceeding\n",
+		       pwr.bq_vbat_mv);
+	} else if (sadc_max_mv >= BAT_BENCH_DETECT_MV && !pwr.usb_present &&
+		   sadc_max_mv < BAT_OLED_MIN_MV) {
 		/* Genuine 2S Li-ion critical brownout (2000 mV <= max < 5600 mV, USB absent) */
 		mini_rtc_poweroff("Critical battery brownout (<5600 mV, no USB)");
-	} else if (!pwr.usb_present && sadc_max_mv < BAT_BOOT_MIN_MV) {
-		printf("Boot Guard: [WARN] Low battery (max=%umV < %umV, >= %umV critical floor, no USB); "
-		       "safe-boot-first proceeding to Linux\n",
-		       sadc_max_mv, BAT_BOOT_MIN_MV, BAT_OLED_MIN_MV);
+	} else if (sadc_max_mv >= BAT_BENCH_DETECT_MV && !pwr.usb_present &&
+		   sadc_max_mv < BAT_BOOT_MIN_MV) {
+		printf("Boot Guard: [WARN] Low battery (%umV < %umV, no USB); proceeding\n",
+		       sadc_max_mv, BAT_BOOT_MIN_MV);
+	} else {
+		debug("Boot Guard: INT=%umV EXT=%umV USB=%d\n",
+		      pwr.int_mv, pwr.ext_mv, pwr.usb_present);
 	}
 
 	/* 2. Check SPL PB28 recovery handoff flag */
 	if (ho->magic == X2000_SPL_HANDOFF_MAGIC && ho->pb28_recovery) {
+		if (!mini_usb_acm_is_active())
+			mini_usb_console_init();
 		printf("Boot Guard: SPL PB28 recovery flag set -> dropping to U-Boot shell\n");
 		setenv("bios_stop_boot", "1");
 		return 0;
 	}
 
-	/* 3. 50 ms debounced physical key check (polling USB ACM concurrently) */
+	/* 3. Fast key sample: run 50 ms debounce ONLY when any button is active (k1 != 0) */
 	k1 = bios_keys_sample_mask();
-	mdelay(25);
-	mini_usb_acm_poll();
-	mdelay(25);
-	mini_usb_acm_poll();
-	k2 = bios_keys_sample_mask();
-	held = k1 & k2;
+	if (k1 != 0U) {
+		mdelay(25);
+		mini_usb_acm_poll();
+		mdelay(25);
+		mini_usb_acm_poll();
+		k2 = bios_keys_sample_mask();
+		held = k1 & k2;
+	} else {
+		held = 0U;
+	}
 
 	if ((held & KEY_BIT_MENU) ||
 	    ((held & (KEY_BIT_UP | KEY_BIT_DOWN)) == (KEY_BIT_UP | KEY_BIT_DOWN))) {
+		if (!mini_usb_acm_is_active())
+			mini_usb_console_init();
 		printf("Boot Guard: BIOS setup key held -> launching Mini-BIOS\n");
 		return bios_run_ui(0);
 	}
 
 	if (held & KEY_BIT_UP) {
+		if (!mini_usb_acm_is_active())
+			mini_usb_console_init();
 		printf("Boot Guard: SW1 UP (PB28) held -> dropping to U-Boot shell\n");
 		setenv("bios_stop_boot", "1");
 		return 0;

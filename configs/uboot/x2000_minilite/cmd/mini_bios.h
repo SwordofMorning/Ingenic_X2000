@@ -31,13 +31,14 @@ struct x2000_spl_handoff {
 /* =========================================================================
  * 2. SDRAM Staging & Reserved Addresses (Low 256 MiB KSEG0 0x80000000..0x8FFFFFFF)
  *    - 0x80000800 : SPL handoff (256 B)
- *    - 0x82000000 : Kernel uImage/xImage load buffer (8 MiB)
+ *    - 0x80EFFFC0 : Zero-copy XIP xImage load buffer (0x80f00000 - 64B uImage hdr,
+ *                   64-byte L2 cacheline aligned so payload lands @ ih_load)
+ *    - 0x82000000 : Fallback kernel staging buffer for non-XIP/compressed uImage
  *    - 0x84000000 : VPU reserved_mem (23.75 MiB, phys 0x04000000)
  *    - 0x857C0000 : ramoops crash blackbox (256 KiB, phys 0x057C0000, DO NOT CLOBBER!)
- *    - 0x86000000 : Logo staging buffer (2 MiB; Stage 1 headless only — Stage 2 MIPI
- *                   bring-up must add a reserved-memory node in DTS before handoff!)
  * ========================================================================= */
-#define KERNEL_LOAD_ADDR		0x82000000UL
+#define KERNEL_LOAD_ADDR		0x80EFFFC0UL
+#define KERNEL_STAGE_ADDR		0x82000000UL
 #define KERNEL_MAX_BYTES		(8U * 1024U * 1024U - 256U)
 
 #define RAMOOPS_KSEG0_BASE		0x857C0000UL
