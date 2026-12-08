@@ -13,12 +13,41 @@
 
 | 元数据项 | 权威取值（已核验） |
 | :--- | :--- |
-| **源参考工程（只读）** | `/hdd/System/Hi3556v200/dandelion-linux-x86_64-ubuntu18/_Workspace_/Hi3559V200_SDK_V2.0.1.0`<br>分支 **`master_mini`** @ **`05ebd065b4018d3a8c0ca2b243544ba6f8cce19f`**（PR `#24 Fix: Seeya 0.49`，Linux `4.19.90` + `u-boot-2020.01`） |
-| **目标工程（工作区）** | `/hdd/System/Hi3556v200/dandelion-linux-x86_64-ubuntu18/_Workspace_/ingenic`<br>分支 **`master`** @ **`c8eb41de7`**（Linux `5.10.186` + `uboot-x2000`，`vendor/20240407` + `5e7f32b2e` camera overlay） |
+| **源参考工程（只读）** | `/hdd/System/Hi3556v200/dandelion-linux-x86_64-ubuntu18/_Workspace_/Hi3559V200_SDK_V2.0.1.0`<br>• 主干基线 **`master_mini`** @ **`05ebd065b`**（PR `#24 Fix: Seeya 0.49`，Linux `4.19.90` + `u-boot-2020.01`）<br>• 最新稳定性修复分支 **`fix/mini-sdk-stability`** @ **`13b5cac73`**（2026-12-06，含 5 笔针对 `#5/#7/#13/#22/#23/#32/#46/#58/#59/#60/#62` 的原子修复，待同步回迁通用项至 X2000） |
+| **目标工程（工作区）** | `/hdd/System/Hi3556v200/dandelion-linux-x86_64-ubuntu18/_Workspace_/ingenic`<br>• 主干 **`master`** @ **`1590e769c`**（PR `#1 Feat: EMMC For Vot`）<br>• 当前开发分支 **`fix/stage12-wifi-builtin`** @ **`3224f23f4`**（2026-12-07，Stage 1 & Stage 2 主体已落地并上板实测，Linux `5.10.186` + `uboot-x2000`） |
 | **目标硬件堆栈** | 核心板 **`A-PCB-MB-TSIN01` V1.0**（原理图丝印 `X2000`，实际样品芯片 **`X2000H`** `512 MiB` SiP LPDDR3 + 64 GB eMMC `FEMDNN064G-C9A61`/`FEMDRW064G-88A19`）+ `A-PCB-JK-THG-CNT_VA` + `A-PCB-JK-THG02-OLED`（`SY049WDM01` + `TPS65132`）+ `A-PCB-JK-THG02-USB_VA`（`BQ25798` + Type-C + LRF `CON11`）+ `A-PCB-JK-THG02-WIFI`（`BL-M8800DS2` `AIC8800D80` + 4 按键 `SW1–SW4`） |
 | **交叉工具链** | • **Kernel 5.10.186 / `module_driver` / Buildroot / Qt5 / `module_test`**：`toolchains/mips-gcc930-glibc228`（`-EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa -D_FILE_OFFSET_BITS=64`）<br>• **U-Boot / SPL 专用**：`toolchains/mips-gcc720-glibc229` |
 | **目标命名规范** | Product：`x2000_minilite`（`products/x2000_minilite.conf`）；U-Boot：`x2000_mb_tsin01_xImage_mmc0`；Kernel defconfig：`x2000_mb_tsin01_emmc_defconfig`；DTS：`x2000_mb_tsin01.dts`；SDK defconfig：`x2000_minilite_emmc_defconfig`；Buildroot defconfig：`buildroot_x2000_minilite_defconfig` |
 | **权威参考文档** | 硬件以 `docs/board/A-PCB-*.pdf`（原理图）与芯片手册 `X2000_PM_20230711.pdf`、`X2000_DS_v1.40.pdf`、`SY-SPEC-045P_SEEYA_SY049WDM01_Specification_V1.3_20231128.pdf` 为准；系统与风险基线见 `docs/target/EMAIL_X2000_RISK_ASSESSMENT.md`。**严禁直接信任 `docs/board/*.xlsx` 表格坐标！** |
+
+### 0.1 进度快照与关键勘误（2026-12-08 交接基线 — Coding Agent / 接手同事必读）
+
+> **当前实际进度**：基于 `fix/stage12-wifi-builtin`（`3224f23f4`），**Stage 1（`TASK-01..04`）与 Stage 2（`TASK-05..06`）主体功能已落地并完成核心上板实测**（离线 8 包 `configs/dl_cache/`、`rmem_dev.c` SMP 缓存同步、`ddr_bandwidth_monitor.c` `timer_setup()`、`MSC1 46.875 MHz` Wi-Fi、锁定 `960p50` OLED 与 `~1.52s` 冷启出图）。以下 **6 项架构演进勘误** 与 **Hi3556 12/06 补丁回迁清单** 优先级高于后文原始任务卡中的旧写法，执行 `TASK-07..12` 前必须先对齐：
+
+1. **`CONFIG_MD_BUILTIN=y` 架构变更（影响 `TASK-07/08/09/10`）**：`utils`、`rmem_manager`、`soc_rotator`、`soc_fb_layer_mixer`、`soc_fb`、`lcd_sy049wdm01`（以及 `bq25798_charger`、`icm20948`）已改为**直接内建入 `xImage`**（由 `build.sh` 步骤 `4b)` 自动镜像 `configs/module_driver/x2000_minilite/` 源码至 `kernel/.../md_builtin/src/`，按 `fs_initcall_sync` 顺序初始化，不再通过 `insmod soc_fb.ko` / `insmod soc_fb_layer_mixer.ko` 加载）。
+   - 修改上述任一显示/核心驱动后，**必须重编内核 `./build.sh -p x2000_minilite kernel`**（仅编 `module_driver` 不会更新 `xImage` 里的内建驱动）。
+   - 图层默认开关与帧数已集中在 `configs/module_driver/x2000_minilite/soc/x2000_510/fb/jzfb.c:L145-151`（默认 `L0/L1: enable=1, frame_count=0`，`L2: enable=1, frame_count=2, alpha=255`，`L3/L4: enable=0`）。
+   - 运行态启停 `SRDMA_DISPLAY` 统一使用 **`/etc/init.d/S10ko switch-srdma on 3`** / `off` / `status`（免重启热切换）。
+2. **SRDMA Writeback 实际设备节点为 `/dev/fb3`，非 `/dev/fb4`（影响 `TASK-08/09`）**：因 `layer3_enable=0`，Linux `register_framebuffer()` 为内部 `jzfb.fbdev[4]` 分配的连续字符设备节点为 **`/dev/fb3`**（`S10ko` 内 `srdma_fb_dev()` 已动态计算，后文 `TASK-08`/`TASK-09` 中的 `/dev/fb4` 仅指代内部索引 `fbdev[4]`，命令行实参请使用 `/dev/fb3` 或动态查询结果）。
+3. **`jzfb.c` 与 `fb_layer_mixer.c` 当前行号与剩余未修缺陷清单（影响 `TASK-07/08/10`）**：
+   - `jzfb.c` **已修**：`>= 4` 边界检查（`L1314`, `L1506`）与 `L1508` `mutex_unlock`。
+   - `jzfb.c` **仍未修（`TASK-07` `FRAMES=0` 必修）**：`lcdc_pan_display()` **`L1123`** `assert(fb_index < fbdev->frame_count)`、`jzfb_blank()` **`L1486`** 调用 `lcdc_pan_display(fbdev, 0)`、`jzfb_pan_display()` **`L1521`** `if (next_frm >= user->frame_count)` 在 `L0/L1 frame_count=0` 时会断言崩溃或返回 `-EINVAL`。
+   - `jzfb.c` **仍未修（`TASK-08/10` 必修）**：`L448` `cfg->alpha.enable = 1;`（需改为 `(fbdev->alpha < 255) ? 1 : 0`）、`L456` 写回格式耦合 `pdata->fb_fmt`、`L946-957` `run_fb_mixer()` 缺 `dma_cache_inv()`、`L1321` (`CMD_set_cfg`) 与 `L1403` (`CMD_read_reg`) 缺 `copy_from_user()`、以及新增 `CMD_get_wb_index`。
+   - `fb_layer_mixer.c`（当前仅在 `3224f23f4` 中做了 `fs_initcall_sync` 包装）：**`L190`、`L207`** 仍为 `sizeof(frame->framedesc)`（4 字节指针 Bug！须改为 `sizeof(*frame->framedesc)`）；**`L440`** `CMD_SET_INPUT_LAYER` 仍缺 `copy_from_user()`。
+4. **OLED 主力模式已锁定 `960p50` 且 `rcS` 开机早启 Logo（影响 `TASK-06/10/11/12`）**：
+   - `960p50`（`960x720@50Hz` + 屏端 1.5× `SCACTRL=2`，`780 Mbps/L`）已设为默认锁定模式（`1440p50` 设为 `.experimental=true` 门控）；正常开机走 `VPG_EN=0` 真实 DPI 流，彻底消除 VPG 闪屏与 GBR 字节滑移。
+   - `fs_overlay/x2000_minilite/etc/init.d/rcS:L34-37` 在挂完 `/proc`/`/sys` 后即后台拉起 `dsi_test -m 960p50 --logo --keep --no-wait-softstart --no-telemetry`（`~1.52s` 冷启出图），因此系统启动后 `/dev/fb2` 已处于 unblank 点亮状态（可通过内核启动参数 `bootlogo=0` 临时关闭）。
+5. **USB 启动脚本与 `TASK-09` UVC 预置底座（影响 `TASK-04/09`）**：
+   - `S35USB` 已软链至 `S85USB` 提前异步拉起复合 USB（默认 `adb_mtp_rndis_acm`），DTS 已配 `g-use-dma;`，`dwc2/gadget.c` 已设置 `sg_supported=false`（规避 `f_uvc` DDMA 空指针），`S85USB` 已内置 `Func_SetupUvc()` 框架。
+   - **重要参考源**：`Hi3559V200_SDK_V2.0.1.0/open_source/linux/linux-4.19.y/drivers/usb/gadget/function/{f_uvc.c,uvc_configfs.c,uvc_v4l2.c,uvc_video.c,u_uvc.h,uvc.h}` **已完整实现 `UVCG_FRAME_FRAME_BASED` (`H.264`) 与 Bulk ZLP**，`TASK-09` 可直接对照迁移至 X2000 Linux 5.10。
+6. **已就绪前置件与 `TASK-11` Qt5 补丁精准说明**：
+   - `rmem_dev.c`、`ddr_bandwidth_monitor.c` 及 8 个 `configs/dl_cache/` 离线包均已完成；且已核验 `vendor/buildroot/buildroot/dl/` 中 Qt5 5.12.7 所需的 12 个离线包 100% 齐全。
+   - `vendor/buildroot/buildroot_patch/patchs/qt5base/qt-linuxfb-pandisplay.patch`（`L176-182`）**已实现双缓冲 `FBIOPAN_DISPLAY`**，但注释掉了脏矩形循环并改成了全屏 `drawImage(QPointF(0, 0), mScreenImage)`；`TASK-11` 覆写同名补丁的核心目标是**恢复 `touched | mPrevDirty[back]` 脏矩形增量拷贝**以节省 DDR 带宽。
+7. **待回迁的 Hi3556 12/06 通用稳定性修复（`Hi3559V200_SDK_V2.0.1.0` 分支 `fix/mini-sdk-stability`）**：
+   - **P0 (`3ee6e6ad3`)**：`BQ25798` 关闭 `AUTO_INDET_EN`、USB 500mA 枚举预限流与 UDC 识别（适配 `13500000.otg`）、`<6.1V/6.2V` 过放截断与 `SDRV_DLY=0` Shutdown Mode、无条件关机清零 `ADC_EN/EN_IBAT/PFM_FWD_DIS` 及 `gpio_keys.c` 紧急关机钩子。
+   - **P1 (`134de72dd`)**：`uMTP-Responder` 修复 `MTP_REQ_CANCEL` 漏读 6B EP0 卡死与多处内存泄漏 + 新增 `usb_mtp_watchdog` 自愈守护（适配 `13500000.otg` 与 `/dev/usb-ffs/mtp`）。
+   - **P1 (`13b5cac73`)**：`aic8800D80` 关闭 `CONFIG_COEX=n`、开启 `CONFIG_TX_NETIF_FLOWCTRL=y`、空指针/UAF 加固与 `S60WiFi` 50ms 轮询提速（注：X2000 Buildroot `hostapd 2.9` 已原生包含 `802.11n/ac`）。
+   - **P2 (`c0b895a68`)**：如产品要求冷启动 2s 电源键防误触，可按需从 Hi3556 `mini_bios.c` 回迁冷启门禁及关机 `prepare_poweroff` 寄存器清理。
 
 ---
 
@@ -346,7 +375,7 @@
     - `soc/x2000_510/camera/hal/camera_gpio.c`（`L206,L240` 对 `vic0_mclk_io=-1` 跳过申请）
     - `soc/x2000_510/camera/vic/vic_channel_mem.c`（`L645-669` 修复 `wait_event_interruptible_timeout` 期间持 `drv->lock` 阻塞并发与退出卡死，参照 `5e7f32b2e` `mscaler.c`）
     - `soc/x2000_510/camera/hal/vic.c`（`L418` `Yuv422_order=2` 在硬件实测 U/V 字节序，必要时按 `yuv_data_order` 校正）
-    - `soc/x2000_510/fb/jzfb.c`（允许 `LAYER0/1_FRAMES=0`、保护 `FB_BLANK_POWERDOWN`）及 `fb_layer_mixer/dpu_hal.c` / `fb/lcdc.c`（配置 Full-Range BT.601 `LAY0/1_CSC_*`）
+    - `soc/x2000_510/fb/jzfb.c`（**详见 §0.1 勘误**：修复 `LAYER0/1_FRAMES=0` 下 `L1123` `assert(fb_index < fbdev->frame_count)`、`L1486` `jzfb_blank` 误调 `lcdc_pan_display(fbdev, 0)` 及 `L1521` `next_frm >= user->frame_count` 拒绝问题；注意因 `CONFIG_MD_BUILTIN=y`，修改后须执行 `./build.sh -p x2000_minilite kernel`）及 `fb_layer_mixer/dpu_hal.c` / `fb/lcdc.c`（配置 Full-Range BT.601 `LAY0/1_CSC_*`）
   - 新增独立工具：`configs/module_test/vic_vo_test/{vic_vo_test.c,Makefile}`
   - 参考：`vendor/libhardware2/src/cmds/{camera_nv12_preview.c,fb_scale_main.c}`、`vendor/module_driver/devices/camera/x2000/gc0308_dvp/`
 - **具体执行步骤**：
@@ -355,7 +384,8 @@
   3. **提供 `--synthetic` 脱机调试模式**：内置软件生成动态 `NV12` 红外渐变条纹写入 `/dev/rmem_manager`（带 `rmem_cache_sync()`），在无物理机芯输入时亦可独立验证 DPU 双层裁剪缩放与 U/V 颜色顺序。
 - **构建/验证命令**：
   ```sh
-  ./build.sh -p x2000_minilite module_driver && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
+  # 注意：因 CONFIG_MD_BUILTIN=y，修改 jzfb.c/dpu_hal.c/lcdc.c 后必须编 kernel，修改 camera 驱动编 module_driver
+  ./build.sh -p x2000_minilite kernel && ./build.sh -p x2000_minilite module_driver && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
   # 板端运行:
   insmod sensor_planck640_dvp.ko cam_bus_num=0 width=640 height=512 dma_mode=6 yuv_order=3 isp_clk_rate=300000000
   vic_vo_test --dev /dev/vic0 --fb /dev/fb0 --out-w 960 --out-h 720 --pip 400x320 --frames 3000
@@ -373,15 +403,15 @@
 - **目标与范围**：修复已定位的所有 DPU Writeback（`SRDMA_DISPLAY` / `fb_layer_mixer`）、`msa_convert.c` 及 `Helix` VPU 阻塞缺陷，交付独立 `configs/module_test/vo_wb_venc_test/` 验证 `H.264 + 0.5fps MJPEG` 编码与 `ddr_bandwidth_monitor` 实测，并记录面板分辨率锁定与降带宽应急路径。
 - **涉及参考与修改路径**：
   - 修改（`configs/module_driver/x2000_minilite/`）：
-    - `soc/x2000_510/fb/jzfb.c`：
-      1. 修复 `L1092` 与 `L1264-1266` 越界与死锁（`> 4` 改为 **`>= 4`**，`L1266` 补 **`mutex_unlock(&fbdev->dev_lock)`** 后再 `return -1`）；
-      2. 修复 **`L1099`（`CMD_set_cfg`）与 `L1181`（`CMD_read_reg`）缺少 `copy_from_user()`** 直接解引用用户态 `arg` 指针的内核崩溃隐患；
-      3. 在 `L1092` 校验前处理新 ioctl **`CMD_get_wb_index`**（返回当前完成写回的 `wb_index` 槽位）；
-      4. 在 `run_fb_mixer()` 写回完成、交由用户态读取 `/dev/fb4` 前执行 **`dma_cache_inv()`** 消除 Cache 脏读；
-      5. 若启用 `/dev/fb4` `RGB565` 写回降带宽应急预案，须在 `jzfb.c`（`L311-336, L429, L724`）**将 `jzfb.mixer_cfg.format` 与 `srdma_cfg.fb_fmt` 从 `jzfb.pdata->fb_fmt` 解耦**，避免修改全局 `fb_fmt` 导致 `/dev/fb2` 丢失 `ARGB8888` 每像素 Alpha。
+    - `soc/x2000_510/fb/jzfb.c`（**注：`CONFIG_MD_BUILTIN=y` 内建于内核，修改后须编 `kernel`；行号已对齐 `3224f23f4`**）：
+      1. ~~越界与死锁~~（**已修复**：`L1314`/`L1506` `>= 4` 与 `L1508` `mutex_unlock(&fbdev->dev_lock)` 已在 `3224f23f4` 落地）；
+      2. 修复 **`L1321`（`CMD_set_cfg`）与 `L1403`（`CMD_read_reg`）缺少 `copy_from_user()`** 直接解引用用户态 `arg` 指针的内核崩溃隐患；
+      3. 在 `L1314` 校验前处理新 ioctl **`CMD_get_wb_index`**（返回当前完成写回的 `wb_index` 槽位）；
+      4. 在 `L946-957` `run_fb_mixer()` 写回完成、交由用户态读取写回缓冲（`/dev/fb3`，内部 `fbdev[4]`）前执行 **`dma_cache_inv()`** 消除 Cache 脏读；
+      5. 若启用写回 `RGB565` 降带宽应急预案，须在 `jzfb.c`（`L456` 等处）**将 `jzfb.mixer_cfg.format` 与 `srdma_cfg.fb_fmt` 从 `jzfb.pdata->fb_fmt` 解耦**，避免修改全局 `fb_fmt` 导致 `/dev/fb2` 丢失 `ARGB8888` 每像素 Alpha。
     - `soc/x2000_510/fb_layer_mixer/fb_layer_mixer.c`：
-      1. 修复 **`L439` `CMD_SET_INPUT_LAYER` 缺少 `copy_from_user()`** 直接解引用用户态指针的内核崩溃隐患；
-      2. 修复 **`L189, L206` `m_cache_sync_write(frame->framedesc, sizeof(*frame->framedesc))`**（原代码 `sizeof(frame->framedesc)` 仅刷 4 字节指针长度！）。
+      1. 修复 **`L440` `CMD_SET_INPUT_LAYER` 缺少 `copy_from_user()`** 直接解引用用户态指针的内核崩溃隐患；
+      2. 修复 **`L190, L207` `m_cache_sync_write(frame->framedesc, sizeof(*frame->framedesc))`**（原代码 `sizeof(frame->framedesc)` 仅刷 4 字节指针长度！）。
   - 修改（`configs/kernel/x2000_minilite/`）：
     - `module_drivers/drivers/media/v4l2-core/videobuf2-dma-contig-ingenic.c`（`L152` 改 `dma_sync_single_for_cpu`、`L636` 清 debug printk、`L656` 补 `+ offset`）
     - `module_drivers/drivers/media/platform/ingenic-vcodec/helix/helix_ops.c`（**`L814` 对 `VB2_MEMORY_USERPTR` 补全 `ALIGN(coded_height, 16)` 校验**、`L851` 修 `>` 为 `<` 比较符、`L1280` 按需放开 `4 Mbps` 硬顶或记录 `4 Mbps` 默认上限）
@@ -391,17 +421,18 @@
   - 参考：`vendor/libmedia/core/convert/msa_convert.c:L97-133`（**严禁直接复用**，存在 `p0` 宏硬编码、4B `BGRA` 步长及非 16 像素对齐尾部 Bug）、`vendor/libhardware2/src/cmds/{camera_h264_encode.c,camera_jpeg_encode.c}`
 - **具体执行步骤**：
   1. **加载参数与架构约束实配**：
-     - 启用 `SRDMA_DISPLAY` 时**必须同时传入全部 4 个模块参数**：`insmod soc_fb_layer_mixer.ko fb_is_srdma=1` + `insmod soc_fb.ko mixer_enable=1 srdma_enable=1 layer0_enable=1 srdma_frames=3`（缺 `mixer_enable=1` 不会进 `SRDMA_DISPLAY`，缺 `layer0_enable=1` 会关掉 `/dev/fb0`）。
-     - **关键架构事实告知**：`jzfb` 的 `fbdev[4]`（`/dev/fb4`）**强制锁定为当前面板输出分辨率**（如 `960x720`），且同一时刻只能输出**单一合成帧**（无法同时给 Ch1 吐带 UI 帧、给 Ch2 吐无 UI 帧）。若需编码 `1440x1080` 独立无 UI 流，可走 `VIC NV12 -> Helix`（若不需放大）或通过独立 `/dev/fb_layer_mixer`（需加跨驱动互斥锁）或采用 **DPU 直通显示 + 双核 CPU-MSA 旁路缩放/合成方案**。
+     - 因 `CONFIG_MD_BUILTIN=y` 已将显示栈内建于内核，启用 `SRDMA_DISPLAY` 请直接执行 **`/etc/init.d/S10ko switch-srdma on 3`**（其内部按序设置 `fb_is_srdma=1`、`mixer_enable=1`、`srdma_enable=1`、`srdma_frames=3` 并触发 `seeya049/mode` 重初始化；且因 `layer3_enable=0`，内核注册的写回节点为 **`/dev/fb3`** 而非 `/dev/fb4`，可通过 `/etc/init.d/S10ko switch-srdma status` 确认）。
+     - **关键架构事实告知**：`jzfb` 的 `fbdev[4]`（实际设备节点 **`/dev/fb3`**）**强制锁定为当前面板输出分辨率**（如 `960x720`），且同一时刻只能输出**单一合成帧**（无法同时给 Ch1 吐带 UI 帧、给 Ch2 吐无 UI 帧）。若需编码 `1440x1080` 独立无 UI 流，可走 `VIC NV12 -> Helix`（若不需放大）或通过独立 `/dev/fb_layer_mixer`（需加跨驱动互斥锁）或采用 **DPU 直通显示 + 双核 CPU-MSA 旁路缩放/合成方案**。
   2. **重构无 Bug 的 `-mmsa` `XRGB8888/RGB565 -> NV12` 转换与 SMP Cache 同步**：在 `configs/module_test/vo_wb_venc_test/msa_csc.c` 用 `mips-gcc930 -O3 -mmsa` 重写 `xrgb8888_to_nv12_msa()`（正确传递行指针 `p` 修复 `p0` 宏缺陷，并处理 `width % 16 != 0` 尾部）。每个工作线程写完目标 `NV12` 后，必须在本核调用 `rmem_cache_sync(rmem_fd, va, size, rmem_cache_mem_to_dev)` 再送入 `/dev/video1` `USERPTR`。
   3. **配置 `Helix` 编码（H.264 + 0.5fps MJPEG，无 H.265）**：`RC_IN_KERNEL=y`，以 `960x720@25fps`（或若测 `1440x1080` 单路则先应用 `h264e.c:L100,L1296` + `helix_ops.c:L814,L851` 修复，分配 `1440x1088` 对齐内存并清零 `1080..1087` 行）编码 `H.264` + `0.5fps MJPEG`（`V4L2_CID_JPEG_COMPRESSION_QUALITY=2`），注意单路码率上限及单有序工作队列吞吐（`<= 62.2 MPix/s @ 300 MHz`）。
   4. **实测 DDR 带宽与切换应急阶梯**：同步开启 `ddr_bandwidth_monitor` 记录 `960x720 32bpp` vs `RGB565` 带宽占耗与 `tft_underrun_count`（注意若切换 `RGB565` 写回，须先按上述 `jzfb.c` 解耦 `mixer_cfg.format` / `srdma_cfg.fb_fmt` 与 `pdata->fb_fmt` 以保住 `/dev/fb2` `ARGB8888`）。
 - **构建/验证命令**：
   ```sh
   ./build.sh -p x2000_minilite kernel && ./build.sh -p x2000_minilite module_driver && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
-  # 板端测试:
+  # 板端测试（先热切换开启 SRDMA 写回；节点通常为 /dev/fb3，可用 switch-srdma status 确认）:
+  /etc/init.d/S10ko switch-srdma on 3
   echo "0:1:3:6" > /sys/kernel/debug/ddr/monitors
-  vo_wb_venc_test --wb-dev /dev/fb4 --venc-dev /dev/video1 --fps 25 --h264 /userdata/wb_960p.h264 --jpg /userdata/wb_960p.jpg --seconds 30
+  vo_wb_venc_test --wb-dev /dev/fb3 --venc-dev /dev/video1 --fps 25 --h264 /userdata/wb_960p.h264 --jpg /userdata/wb_960p.jpg --seconds 30
   cat /sys/kernel/debug/ddr/monitors
   cat /sys/module/soc_fb/parameters/tft_underrun_count
   ```
@@ -420,18 +451,19 @@
     - `drivers/usb/gadget/function/{u_uvc.h,uvc.h,uvc_configfs.c,f_uvc.c,uvc_v4l2.c,uvc_video.c,uvc_queue.c}`（新增 `UVCG_FRAME_BASED` / `V4L2_PIX_FMT_H264` 支持、可选 `streaming_bulk` 零 alt 端点切换与 ZLP 修复）
   - 更新：`fs_overlay/x2000_minilite/etc/init.d/S85USB`（新增 `uvc` ConfigFS 配置分支与复合配对）
   - 新增独立工具：`configs/module_test/uvc_gadget_test/{uvc_gadget_test.c,Makefile}`（写回路径直接复用 `TASK-08` 重写的 `configs/module_test/vo_wb_venc_test/msa_csc.c`）
-  - 参考：`Hi3559V200_SDK_V2.0.1.0/mpp/sample/uvc_app/`、`ingenic/vendor/kernel/kernel/drivers/usb/dwc2/gadget.c`
+  - 参考：`Hi3559V200_SDK_V2.0.1.0/open_source/linux/linux-4.19.y/drivers/usb/gadget/function/{f_uvc.c,uvc_configfs.c,uvc_v4l2.c,uvc_video.c,u_uvc.h,uvc.h}`（**已完整实现 `UVCG_FRAME_FRAME_BASED` (`H.264`) 与 Bulk ZLP，可直接对照移植至 5.10**）、`Hi3559V200_SDK_V2.0.1.0/mpp/sample/uvc_app/`、`ingenic/configs/kernel/x2000_minilite/drivers/usb/dwc2/gadget.c`（已设置 `sg_supported=false` 规避 DDMA 崩溃）
 - **具体执行步骤**：
-  1. **补丁 `f_uvc` 驱动**：确认 DTS `device-using-dma=<1>`（避开 DDMA `use_sg=1` 空指针崩溃），在 `uvc_configfs.c`/`f_uvc.c`/`uvc_v4l2.c` 注册 `FRAMEBASED` `H.264` 格式描述及流控，完善 Bulk/ISOC 与 ZLP 发送；在 `S85USB` 配置 `MJPEG`（`960x720@25` / `1440x1080@25`）与 `H.264` 帧格式描述符（**严禁声明原始 `RGB24` 流，USB 2.0 HS 带宽不足**）。
-  2. **编写独立 `uvc_gadget_test`**：监听 `/dev/videoX` UVC gadget 事件，拉取 `Helix`（`/dev/video1`）编码产出的 `H.264` / `MJPEG` 码流通过 `QBUF` 推至宿主 PC（`VS_COMMIT_CONTROL` 时强制触发 `Helix` 立即出 IDR 帧）。**输入源明确分工**：使用 `--wb-fb /dev/fb4` 时，须先在后台启动 `vic_vo_test &`（且内核加载 `TASK-08` 指定的 `SRDMA_DISPLAY` 全套模块参数：`soc_fb_layer_mixer.ko fb_is_srdma=1` + `soc_fb.ko mixer_enable=1 srdma_enable=1 layer0_enable=1 srdma_frames=3`）以持续产出合成帧，再**直接复用 `TASK-08` 重写的 `msa_csc.c`（`XRGB8888 -> NV12`）**送入 `Helix`；若走无 UI 旁路，则直连 `/dev/vic0` 取 **`VIC NV12`** 裸帧送入 `Helix`（无需 `msa_csc`）。
+  1. **补丁 `f_uvc` 驱动**：DTS 已配 `g-use-dma;` 且 `dwc2/gadget.c` 已置 `sg_supported=false`（避开 DDMA `use_sg=1` 空指针崩溃），直接对照 Hi3556 4.19 `f_uvc` 在 `uvc_configfs.c`/`f_uvc.c`/`uvc_v4l2.c` 注册 `FRAMEBASED` `H.264` 格式描述及流控，完善 Bulk/ISOC 与 ZLP 发送；在 `S85USB`（已预置 `Func_SetupUvc()` 框架）补齐 `streaming_bulk` 与 `H.264` 帧格式描述符（**严禁声明原始 `RGB24` 流，USB 2.0 HS 带宽不足**）。
+  2. **编写独立 `uvc_gadget_test`**：监听 `/dev/videoX` UVC gadget 事件，拉取 `Helix`（`/dev/video1`）编码产出的 `H.264` / `MJPEG` 码流通过 `QBUF` 推至宿主 PC（`VS_COMMIT_CONTROL` 时强制触发 `Helix` 立即出 IDR 帧）。**输入源明确分工**：使用 `--wb-fb /dev/fb3`（内部 `fbdev[4]`）时，须先执行 `/etc/init.d/S10ko switch-srdma on 3` 并在后台启动 `vic_vo_test &` 以持续产出合成帧，再**直接复用 `TASK-08` 重写的 `msa_csc.c`（`XRGB8888 -> NV12`）**送入 `Helix`；若走无 UI 旁路，则直连 `/dev/vic0` 取 **`VIC NV12`** 裸帧送入 `Helix`（无需 `msa_csc`）。
   3. **独立存储与 WiFi 吞吐基线检查**：在板上独立实测 eMMC `/userdata` 顺序写速（验证远高于 `>= 4 Mbps` 码流）与 `AIC8800D80` `ap5g` 模式下 `iperf3` TCP/UDP 吞吐稳定性。
 - **构建/验证命令**：
   ```sh
   ./build.sh -p x2000_minilite kernel && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
-  # 板端运行（确保已按 TASK-08 参数加载 SRDMA_DISPLAY 驱动）:
+  # 板端运行（先通过 S10ko switch-srdma on 3 启用 SRDMA_DISPLAY 写回节点 /dev/fb3）:
+  /etc/init.d/S10ko switch-srdma on 3
   /etc/init.d/S85USB uvc
   vic_vo_test --dev /dev/vic0 --fb /dev/fb0 --out-w 960 --out-h 720 --frames 6000 &
-  uvc_gadget_test --uvc-dev /dev/video3 --venc-dev /dev/video1 --wb-fb /dev/fb4 --seconds 120
+  uvc_gadget_test --uvc-dev /dev/video3 --venc-dev /dev/video1 --wb-fb /dev/fb3 --seconds 120
   # 宿主机使用 ffplay / Windows 相机 / OBS 验证视频流；并单独测 eMMC 与 WiFi:
   dd if=/dev/zero of=/userdata/bench.bin bs=1M count=100 conv=fsync
   iperf3 -c <host_ip> -u -b 20M -t 30
@@ -448,9 +480,9 @@
 - **涉及参考与修改路径**：
   - 修改（`configs/module_driver/x2000_minilite/`）：
     - `devices/lcd/x2000/lcd_sy049wdm01/lcd_sy049wdm01_data.c`（确认 `.fb_fmt = fb_fmt_ARGB8888`）
-    - `soc/x2000_510/fb/jzfb.c:L421`（确认 `cfg->alpha.enable = (fbdev->alpha < 255) ? 1 : 0;`）
+    - `soc/x2000_510/fb/jzfb.c:L448`（确认将硬编码 `cfg->alpha.enable = 1;` 改为 `cfg->alpha.enable = (fbdev->alpha < 255) ? 1 : 0;`；注意内建于内核，修改后须编 `kernel`）
     - `soc/x2000_510/fb_layer_mixer/dpu_hal.c:L170`（**显式对齐 `l_PREMULT` 策略**：若全流程统一采用预乘 `ARGB` [兼容 Stage 4 Qt5 `QImage::Format_ARGB32_Premultiplied`] 则设为 `l_PREMULT=0` 并在测试绘制时做预乘；或通过 Kconfig/模块参数开关支持直通 `l_PREMULT=1` 与预乘 `l_PREMULT=0` 切换，**严禁与 Stage 4 各自硬编码打架**）
-  - 修改：`configs/build/x2000_minilite/configs/x2000_minilite_emmc_defconfig`（必须显式开启 **`MD_X2000_510_FB_LAYER0_ENABLE=y`**、**`MD_X2000_510_FB_LAYER1_ENABLE=y`** 与 **`MD_X2000_510_FB_LAYER2_ENABLE=y`** [受 `jzfb.c:L1536-1550` 连续层使能校验约束，若缺任一前置层 `probe` 直接 `-EINVAL`]，同时设 `MD_X2000_510_FB_LAYER0_FRAMES=0`, `LAYER1_FRAMES=0`, `LAYER2_FRAMES=2`, `LAYER2_ALPHA=255`）
+  - 核验：`configs/module_driver/x2000_minilite/soc/x2000_510/fb/jzfb.c:L145-151`（`CONFIG_MD_BUILTIN=y` 下已默认开启 `L0/L1/L2` 且 `LAYER0/1_FRAMES=0`, `LAYER2_FRAMES=2`, `LAYER2_ALPHA=255`，满足 `jzfb.c` 连续层使能校验）
   - 新增独立工具：`configs/module_test/fb_overlay_test/{fb_overlay_test.c,Makefile}`
   - 参考：`vendor/libhardware2/src/cmds/fb_main.c`
 - **具体执行步骤**：
@@ -459,7 +491,8 @@
   3. **实现独立 `fb_overlay_test`**：先用 `A=0x00` 清空双缓冲背景（DPU 无硬件 Colorkey，全靠每像素 Alpha 透传底层红外视频），绘制多色矩形、半透明 HUD 框（`A=0x80`）与 50 Hz 移动准星十字，与 `vic_vo_test` 并行运行。
 - **构建/验证命令**：
   ```sh
-  ./build.sh -p x2000_minilite module_driver && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
+  # 注意：因 CONFIG_MD_BUILTIN=y，修改 jzfb.c/dpu_hal.c/lcdc.c 后必须编 kernel，修改 camera 驱动编 module_driver
+  ./build.sh -p x2000_minilite kernel && ./build.sh -p x2000_minilite module_driver && ./build.sh -p x2000_minilite module_test && ./build.sh -p x2000_minilite fs
   # 板端并行启动 VI->VO 与 FB->VO:
   vic_vo_test --dev /dev/vic0 --fb /dev/fb0 --out-w 960 --out-h 720 --frames 3000 &
   fbset -fb /dev/fb2
@@ -486,7 +519,7 @@
      - **关键配置**：**显式关闭 `BR2_PACKAGE_QT5BASE_HARFBUZZ`（`# BR2_PACKAGE_QT5BASE_HARFBUZZ is not set`）**，改设 **`BR2_PACKAGE_QT5BASE_CUSTOM_CONF_OPTS="-qt-harfbuzz"`**（`qt5base.mk:L342` 将其置于编译选项末尾覆盖 `-no-harfbuzz`，直接编译源码自带 `src/3rdparty/harfbuzz-ng`，零依赖缺失的 `dl/harfbuzz`）。
      - 若确认 `mini-lite-ui` 源码实际使用了 `QSvgRenderer` 或 QML，须提前将 `qt5svg-5.12.7` / `qt5declarative-5.12.7` tarball 放入 `dl/` 后再勾选。
   2. **编写 `QLinuxFbScreen` 强制覆写补丁 (`qt-linuxfb-pandisplay.patch`)**：
-     - 原版 Qt 5.12.7 `QLinuxFbScreen` 永远只写 `yoffset=0` 且每帧全屏拷贝，会导致撕裂与 `278–1866 MB/s` 无效 DDR 带宽浪费。
+     - 注：原厂 `vendor/buildroot/buildroot_patch/patchs/qt5base/qt-linuxfb-pandisplay.patch`（`L176-182`）**已实现 `FBIOPAN_DISPLAY` 双缓冲切换**，但注释掉了脏矩形循环并改为每帧全屏 `blitter->drawImage(QPointF(0, 0), mScreenImage)`，会导致 `278–1866 MB/s` 无效 DDR 带宽浪费；因此必须用同名补丁覆写以恢复增量脏矩形拷贝。
      - 补丁逻辑：当 `vinfo.yres_virtual >= 2 * vinfo.yres` 时映射两块物理帧缓存 `mFbBuf[0]`/`mFbBuf[1]`；维护 `QRegion mPrevDirty[2]`；在 `doRedraw()` 中**仅将 `touched | mPrevDirty[back]` 脏矩形区域**从 `mScreenImage` 拷贝至 `mFbBuf[back]`，更新 `mPrevDirty[back] = touched`，调用 `ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo)` 切换 `yoffset = back * vinfo.yres`，随后 `back ^= 1`。
   3. **像素格式与字体打包**：`QLinuxFbScreen` 使用 `QImage::Format_ARGB32_Premultiplied` 对齐 `TASK-10` 确立的 `dpu_hal.c:L170` **`l_PREMULT=0`**；精简并安装中/多语字体至 `fs_overlay/x2000_minilite/usr/share/fonts/`（控制总大小合理以适配 rootfs）。
 - **构建/验证命令**：
