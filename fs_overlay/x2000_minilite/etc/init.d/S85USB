@@ -29,13 +29,16 @@
  #     - ncm     (ncm.usb0)                  : 1 Bulk IN (512B) + 1 INT IN (16B)  + 1 Bulk OUT
  #     - acm     (acm.GS0 -> /dev/ttyGS0)    : 1 Bulk IN (512B) + 1 INT IN (10B)  + 1 Bulk OUT
  #     - storage (mass_storage.0)            : 1 Bulk IN (512B) + 0 INT IN        + 1 Bulk OUT
- #     - uvc     (uvc.0, Stage 3 hook)       : 1 ISOC/Bulk IN   + 1 INT IN (16B)  + 0 OUT
+ #     - uvc     (uvc.0, 960x720)            : 1 ISOC/Bulk IN   + 1 INT IN (16B)  + 0 OUT
  #   Example composite budgets on X2000H:
- #     - adb + mtp + rndis + acm [default]   : 4 Bulk IN (<=5) + 3 INT IN (<=3) = 7 IN <= 8 (FITS!)
- #     - adb + mtp + rndis                   : 3 Bulk IN (<=5) + 2 INT IN (<=3) = 5 IN <= 8 (FITS!)
- #     - adb + mtp + ncm (+ acm)             : 3..4 Bulk IN + 2..3 INT IN       = 5..7 IN   (FITS!)
- #     - rndis + mtp + acm                   : 3 Bulk IN + 3 INT IN             = 6 IN <= 8 (FITS!)
- #     - uvc + ncm / uvc + rndis / uvc + adb : 2 Large IN + 1..2 INT IN         = 3..4 IN   (FITS!)
+ #     - rndis + uvc [boot default]          : 2 Large IN (<=5) + 2 INT IN (<=3) = 4 IN <= 8 (FITS!)
+ #     - rndis + acm + uvc                   : 3 Large IN (<=5) + 3 INT IN (<=3) = 6 IN <= 8 (FITS!)
+ #     - adb + mtp + rndis + uvc             : 4 Large IN (<=5) + 3 INT IN (<=3) = 7 IN <= 8 (FITS!)
+ #     - adb + mtp + rndis + acm             : 4 Bulk IN (<=5)  + 3 INT IN (<=3) = 7 IN <= 8 (FITS!)
+ #     - adb + mtp + rndis                   : 3 Bulk IN (<=5)  + 2 INT IN (<=3) = 5 IN <= 8 (FITS!)
+ #     - adb + mtp + ncm (+ acm)             : 3..4 Bulk IN     + 2..3 INT IN    = 5..7 IN   (FITS!)
+ #     - rndis + mtp + acm                   : 3 Bulk IN        + 3 INT IN       = 6 IN <= 8 (FITS!)
+ #     - uvc + ncm / uvc + rndis / uvc + adb : 2 Large IN       + 1..2 INT IN    = 3..4 IN   (FITS!)
  #
  # @note Non-blocking boot:
  #   `S85USB start` spawns the gadget setup, FunctionFS ep readiness wait, UDC bind, and
@@ -83,7 +86,7 @@ MTP_CONF_RUNTIME="/tmp/umtprd/umtprd.conf"
 MTP_STORAGE="${MTP_STORAGE:-/userdata}"
 
 USB_MODE_FILE="${USB_MODE_FILE:-/manufacturer/usb/mode}"
-USB_DEFAULT_MODE="${USB_DEFAULT_MODE:-adb_mtp_rndis_acm}"
+USB_DEFAULT_MODE="${USB_DEFAULT_MODE:-rndis_uvc}"
 USB_ACTIVE_MODE_FILE="/tmp/run/usb_mode"
 USB_ASYNC_PID_FILE="/tmp/run/usb_async.pid"
 USB_BOOT_STARTED_FILE="/tmp/run/usb_boot_started"
@@ -93,6 +96,11 @@ USB_MUTEX_PID_FILE="/tmp/run/usb_switch.lock/pid"
 USB_LOG_FILE="/tmp/usb_gadget.log"
 USB_SCRIPT_TAG=$(basename "$0")
 USB_CUR_PID="$$"
+
+UVC_SERVICE="/etc/init.d/S86uvc"
+UVC_DAEMON_BIN="${UVC_DAEMON_BIN:-/usr/bin/uvc_test}"
+UVC_SUP_PID_FILE="/tmp/run/uvc_sup.pid"
+UVC_APP_PID_FILE="/tmp/run/uvc_test.pid"
 
 # Network configuration (aligned with Hi3559V200 S85USB & /etc/net/udhcpdusb.conf)
 RNDIS_IP="${RNDIS_IP:-192.168.8.168}"
@@ -511,6 +519,73 @@ Func_StopUsbDhcpd()
     done
 }
 
+# Brief: Discover the V4L2 device node (/dev/videoN) belonging to g_uvc
+Func_FindUvcVideoNode()
+{
+    local d name base
+    for d in /sys/class/video4linux/video*; do
+        [ -d "$d" ] || continue
+        base=$(basename "$d")
+        [ -c "/dev/$base" ] || continue
+        if [ -f "$d/function_name" ]; then
+            printf '/dev/%s' "$base"
+            return 0
+        fi
+        name=$(cat "$d/name" 2>/dev/null || true)
+        case "$name" in
+            *uvc*|*UVC*|*13500000.otg*|*dwc2*)
+                printf '/dev/%s' "$base"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Brief: Stop S86uvc supervisor and uvc_test cleanly before UDC unbind
+Func_StopUvcService()
+{
+    if [ -x "$UVC_SERVICE" ]; then
+        "$UVC_SERVICE" stop >/dev/null 2>&1 || true
+    fi
+    Func_StopPidfile "$UVC_SUP_PID_FILE"
+    Func_StopPidfile "$UVC_APP_PID_FILE"
+    if pidof uvc_test >/dev/null 2>&1; then
+        killall -TERM uvc_test 2>/dev/null || true
+        usleep 100000 2>/dev/null || sleep 1
+        killall -KILL uvc_test 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Brief: Launch S86uvc post-bind so uvc_test opens g_uvc and activates D+ pull-up
+Func_StartUvcService()
+{
+    local w=0 uvc_dev=""
+    while [ "$w" -lt 20 ]; do
+        uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
+        [ -n "$uvc_dev" ] && break
+        usleep 50000 2>/dev/null || sleep 1
+        w=$((w + 1))
+    done
+    if [ -z "$uvc_dev" ]; then
+        Func_Log "ERROR: g_uvc /dev/videoN node did not appear after UDC bind"
+        return 1
+    fi
+    if [ -x "$UVC_SERVICE" ]; then
+        UVC_FROM_USB_SCRIPT=1 "$UVC_SERVICE" start || return 1
+    else
+        Func_Log "ERROR: $UVC_SERVICE missing or not executable"
+        return 1
+    fi
+    if ! Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test && ! pidof uvc_test >/dev/null 2>&1; then
+        Func_Log "ERROR: uvc_test failed to stay running on $uvc_dev"
+        return 1
+    fi
+    Func_Log "UVC daemon active on $uvc_dev"
+    return 0
+}
+
 # Brief: Recursively remove ConfigFS UVC function sub-items before rmdir functions/uvc.*
 Func_CleanupUvcDir()
 {
@@ -547,10 +622,13 @@ Func_GadgetCleanup()
     fi
     cd / 2>/dev/null || true
 
+    # 0) Stop UVC userspace daemon before UDC unbind to release /dev/videoN cleanly
+    Func_StopUvcService
+
     # 1) Unbind all UDCs first so FunctionFS daemons receive UNBIND cleanly
     for g in "$USB_GADGET"/*; do
         [ -d "$g" ] || continue
-        if [ -f "$g/UDC" ] && [ -s "$g/UDC" ]; then
+        if [ -f "$g/UDC" ] && [ -n "$(cat "$g/UDC" 2>/dev/null | tr -d '\n\r ')" ]; then
             echo "" > "$g/UDC" 2>/dev/null || true
             usleep 50000 2>/dev/null || sleep 1
         fi
@@ -770,8 +848,10 @@ Func_SetupMassStorage()
     return 0
 }
 
-# Brief: Stage 3 ready hook - configure UVC ConfigFS (MJPEG + optional H.264 framebased; NO RGB24)
-# Note: Matches Linux 5.10 uvc_configfs.c and TASK-09 (960x720@25 & 1440x1080@25).
+# Brief: Configure UVC ConfigFS strictly for 960x720 (MJPEG #1 + conditional H.264 framebased #2)
+# Note: Matches Linux 5.10 uvc_configfs.c overlay and Win11 Camera app plug-and-play rules:
+#       - 960x720 ONLY @ 25/30fps (400000/333333) so Win11 Camera never auto-picks 1080p/50fps.
+#       - MJPEG linked FIRST (bFormatIndex=1); H.264 FRAMEBASED linked SECOND (bFormatIndex=2).
 Func_SetupUvc()
 {
     local u="functions/uvc.0"
@@ -789,39 +869,38 @@ Func_SetupUvc()
     echo "0"       > "$u/streaming_maxburst"  2>/dev/null || true
 
     mkdir -p "$u/control/header/h" || return 1
-    ln -s "$u/control/header/h" "$u/control/class/fs/h" 2>/dev/null || true
+    ln -s "$u/control/header/h" "$u/control/class/fs/h" || return 1
     ln -s "$u/control/header/h" "$u/control/class/ss/h" 2>/dev/null || true
 
-    # MJPEG stream formats: 960x720@25fps (primary) + 1440x1080@25fps (HD)
-    mkdir -p "$mjpeg_dir/960x720" "$mjpeg_dir/1440x1080" || return 1
-    echo 960     > "$mjpeg_dir/960x720/wWidth"
-    echo 720     > "$mjpeg_dir/960x720/wHeight"
-    echo 1382400 > "$mjpeg_dir/960x720/dwMaxVideoFrameBufferSize"
-    echo 400000  > "$mjpeg_dir/960x720/dwDefaultFrameInterval"
-    printf '400000\n333333\n200000\n' > "$mjpeg_dir/960x720/dwFrameInterval"
-
-    echo 1440    > "$mjpeg_dir/1440x1080/wWidth"
-    echo 1080    > "$mjpeg_dir/1440x1080/wHeight"
-    echo 3110400 > "$mjpeg_dir/1440x1080/dwMaxVideoFrameBufferSize"
-    echo 400000  > "$mjpeg_dir/1440x1080/dwDefaultFrameInterval"
-    printf '400000\n333333\n' > "$mjpeg_dir/1440x1080/dwFrameInterval"
+    # Format 1 (bFormatIndex=1): MJPEG 960x720 ONLY @ 25/30fps (Win11 Camera primary)
+    mkdir -p "$mjpeg_dir/960x720" || return 1
+    echo 960      > "$mjpeg_dir/960x720/wWidth"
+    echo 720      > "$mjpeg_dir/960x720/wHeight"
+    echo 8000000  > "$mjpeg_dir/960x720/dwMinBitRate"
+    echo 48000000 > "$mjpeg_dir/960x720/dwMaxBitRate"
+    echo 1382400  > "$mjpeg_dir/960x720/dwMaxVideoFrameBufferSize"
+    echo 400000   > "$mjpeg_dir/960x720/dwDefaultFrameInterval"
+    printf '400000\n333333\n' > "$mjpeg_dir/960x720/dwFrameInterval"
 
     mkdir -p "$u/streaming/header/h" || return 1
     ln -s "$mjpeg_dir" "$u/streaming/header/h/m" || return 1
 
-    # Stage 3 H.264 FRAMEBASED hook (activated automatically once TASK-09 f_uvc patch is applied)
+    # Format 2 (bFormatIndex=2): H.264 FRAMEBASED 960x720 ONLY @ 25/30fps (OBS/PotPlayer/VLC/ffplay)
     if [ -d "$u/streaming/framebased" ]; then
         if mkdir -p "$fb_dir/960x720" 2>/dev/null; then
             echo 960     > "$fb_dir/960x720/wWidth" 2>/dev/null || true
             echo 720     > "$fb_dir/960x720/wHeight" 2>/dev/null || true
+            echo 1000000 > "$fb_dir/960x720/dwMinBitRate" 2>/dev/null || true
+            echo 8000000 > "$fb_dir/960x720/dwMaxBitRate" 2>/dev/null || true
             echo 400000  > "$fb_dir/960x720/dwDefaultFrameInterval" 2>/dev/null || true
+            echo 0       > "$fb_dir/960x720/dwBytesPerLine" 2>/dev/null || true
             printf '400000\n333333\n' > "$fb_dir/960x720/dwFrameInterval" 2>/dev/null || true
             ln -s "$fb_dir" "$u/streaming/header/h/fb" 2>/dev/null || true
         fi
     fi
 
-    ln -s "$u/streaming/header/h" "$u/streaming/class/fs/h" 2>/dev/null || true
-    ln -s "$u/streaming/header/h" "$u/streaming/class/hs/h" 2>/dev/null || true
+    ln -s "$u/streaming/header/h" "$u/streaming/class/fs/h" || return 1
+    ln -s "$u/streaming/header/h" "$u/streaming/class/hs/h" || return 1
     ln -s "$u/streaming/header/h" "$u/streaming/class/ss/h" 2>/dev/null || true
 
     ln -s "$u" configs/c.1/uvc.0 || return 1
@@ -1008,7 +1087,8 @@ Func_GadgetBind()
         Func_Log "ERROR: UDC mismatch after bind (expected '$udc', got '$bound')"
         return 2
     fi
-    rm -f "$USB_SWITCH_LOCK" 2>/dev/null
+    # Keep $USB_SWITCH_LOCK held until post-bind setup (Func_BringUpNet /
+    # Func_StartUvcService) finishes; Func_ReleaseSwitchLock cleans it up.
     Func_Log "bound to UDC $udc"
     return 0
 }
@@ -1213,6 +1293,10 @@ API_ApplyFunctions()
     if [ "$has_ums" -eq 1 ]; then
         Func_PrepareMassStorage || return 3
     fi
+    if [ "$has_uvc" -eq 1 ] && [ ! -x "$UVC_DAEMON_BIN" ]; then
+        Func_Log "ERROR: $UVC_DAEMON_BIN binary not found in rootfs (required to release f_uvc D+ pull-up)"
+        return 3
+    fi
 
     # Build canonical mode label
     [ "$has_adb" -eq 1 ]   && canon="${canon:+${canon}_}adb"
@@ -1301,6 +1385,13 @@ API_ApplyFunctions()
     fi
     if [ "$has_acm" -eq 1 ]; then
         Func_VerifyAcmNode || true
+    fi
+    if [ "$has_uvc" -eq 1 ]; then
+        if ! Func_StartUvcService; then
+            Func_Log "ERROR: UVC daemon start failed; tearing down gadget to avoid D+ wedge"
+            Func_GadgetCleanup >/dev/null 2>&1
+            return 5
+        fi
     fi
 
     mkdir -p /tmp/run 2>/dev/null
@@ -1526,8 +1617,21 @@ API_Status()
         echo "[S85USB] serial      : $ACM_TTY_DEV absent"
     fi
 
+    local uvc_dev
+    uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
+    if [ -n "$uvc_dev" ]; then
+        echo "[S85USB] uvc node    : $uvc_dev PRESENT"
+    else
+        echo "[S85USB] uvc node    : absent"
+    fi
+
     pidof adbd   >/dev/null 2>&1 && echo "[S85USB] adbd        : RUNNING ($FFS_ADB_DIR)" || echo "[S85USB] adbd        : stopped"
     pidof umtprd >/dev/null 2>&1 && echo "[S85USB] umtprd      : RUNNING ($FFS_MTP_DIR -> $MTP_STORAGE)" || echo "[S85USB] umtprd      : stopped"
+    if Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test || pidof uvc_test >/dev/null 2>&1; then
+        echo "[S85USB] uvc_test    : RUNNING (${uvc_dev:-/dev/video?})"
+    else
+        echo "[S85USB] uvc_test    : stopped"
+    fi
     if Func_IsPidfileAlive /tmp/udhcpd_usb.pid udhcpd || Func_IsPidfileAlive /tmp/udhcpd_ncm.pid udhcpd; then
         echo "[S85USB] usb udhcpd  : RUNNING"
     else
@@ -1556,7 +1660,10 @@ Standalone modes:
   adb | mtp | rndis | ncm | acm | serial | storage | uvc
 
 Composite modes ('_' or '+' separator, X2000H DWC2 max 8 IN / 5 large IN EPs):
-  adb_mtp_rndis_acm        ADB + MTP + RNDIS + ACM (7 IN EPs) [boot default]
+  rndis_uvc                RNDIS + UVC 960p (4 IN EPs) [boot default]
+  rndis_acm_uvc            RNDIS + ACM + UVC 960p (6 IN EPs)
+  adb_mtp_rndis_uvc        ADB + MTP + RNDIS + UVC 960p (7 IN EPs)
+  adb_mtp_rndis_acm        ADB + MTP + RNDIS + ACM (7 IN EPs)
   adb_mtp_rndis            ADB + MTP + RNDIS (5 IN EPs)
   adb_mtp_ncm              ADB + MTP + NCM (5 IN EPs)
   adb_mtp_ncm_acm          ADB + MTP + NCM + ACM (7 IN EPs)
@@ -1565,7 +1672,7 @@ Composite modes ('_' or '+' separator, X2000H DWC2 max 8 IN / 5 large IN EPs):
   ncm_mtp_acm              NCM + MTP + ACM (6 IN EPs)
   adb_acm | adb_mtp | adb_rndis | adb_ncm
   rndis_acm | ncm_acm | mtp_acm | rndis_storage | ncm_storage | storage_acm
-  uvc_ncm | uvc_rndis | uvc_adb | uvc_acm  (Stage 3 UVC composite hooks)
+  uvc_ncm | uvc_rndis | uvc_adb | uvc_acm
   composite <f1> <f2> [f3] [f4]
 EOF
 }

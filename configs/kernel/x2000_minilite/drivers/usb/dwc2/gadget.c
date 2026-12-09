@@ -3416,6 +3416,9 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 	if (!is_usb_reset) {
 		if (dwc2_core_reset(hsotg, true))
 			return;
+		if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
+			dwc2_set_bit(hsotg, GUSBCFG, GUSBCFG_FORCEDEVMODE);
+		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
 	} else {
 		bool stuck_ep = false;
 
@@ -4643,7 +4646,7 @@ static int dwc2_hsotg_udc_start(struct usb_gadget *gadget,
 		otg_set_peripheral(hsotg->uphy->otg, &hsotg->gadget);
 
 	spin_lock_irqsave(&hsotg->lock, flags);
-	if (dwc2_hw_is_device(hsotg)) {
+	if (dwc2_is_device_mode(hsotg)) {
 		dwc2_hsotg_init(hsotg);
 		dwc2_hsotg_core_init_disconnected(hsotg, false);
 	}
@@ -4690,8 +4693,11 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
 
 	spin_lock_irqsave(&hsotg->lock, flags);
 
+	if (hsotg->ll_hw_enabled && dwc2_is_device_mode(hsotg))
+		dwc2_hsotg_core_disconnect(hsotg);
 	hsotg->driver = NULL;
 	hsotg->gadget.speed = USB_SPEED_UNKNOWN;
+	hsotg->gadget.deactivated = false;
 	hsotg->enabled = 0;
 
 	spin_unlock_irqrestore(&hsotg->lock, flags);
@@ -5179,6 +5185,14 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 		hsotg->gadget.is_otg = 1;
 	else if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
 		hsotg->op_state = OTG_STATE_B_PERIPHERAL;
+
+	/*
+	 * Assert DCTL_SFTDISCON before the first udc_start / phy_init so
+	 * functions that bind deactivated (e.g. f_uvc) do not pull D+ high
+	 * with an uninitialized EP0 before userspace opens the device.
+	 */
+	if (dwc2_is_device_mode(hsotg))
+		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
 
 	ret = dwc2_hsotg_hw_cfg(hsotg);
 	if (ret) {
