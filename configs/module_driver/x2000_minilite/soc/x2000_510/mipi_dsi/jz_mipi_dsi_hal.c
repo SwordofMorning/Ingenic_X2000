@@ -421,6 +421,8 @@ static void jz_dsi_gen_init(struct dsi_config *dsi_config)
     dsi_set_dphy_hs2lp_time(dsi_config->max_hs_to_lp_cycles);
     dsi_set_dphy_lp2hs_time(dsi_config->max_lp_to_hs_cycles);
     dsi_set_dphy_bta_time(dsi_config->max_bta_cycles);
+    dsi_set_bit(R_DSI_HOST_PHY_TMR_LPCLK_CFG, PHY_CLKLP2HS_TIME, dsi_config->max_lp_to_hs_cycles);
+    dsi_set_bit(R_DSI_HOST_PHY_TMR_LPCLK_CFG, PHY_CLKHS2PLP_TIME, dsi_config->max_hs_to_lp_cycles);
 
     dsi_set_bit(R_DSI_HOST_GEN_VCID, GEN_VICD_RX, 0);
 
@@ -582,7 +584,7 @@ static void jz_dsi_dpi_config(struct video_config *video_config)
 }
 
 
-int jz_dsi_video_init(struct video_config *video_config)
+int jz_dsi_video_init(struct video_config *video_config, bool vpg_en)
 {
     //high speed
     dsi_set_transfer_mode(0);
@@ -600,7 +602,7 @@ int jz_dsi_video_init(struct video_config *video_config)
     set_bit_field(&vid_mode_cfg, LP_HBP_EN, 1);
     set_bit_field(&vid_mode_cfg, LP_HFP_EN, 1);
 
-    set_bit_field(&vid_mode_cfg, VPG_EN, 1);
+    set_bit_field(&vid_mode_cfg, VPG_EN, vpg_en ? 1 : 0);
     set_bit_field(&vid_mode_cfg, VPG_MODE, 0);
     set_bit_field(&vid_mode_cfg, VPG_ORIENTATION, 0);
 

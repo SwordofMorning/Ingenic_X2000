@@ -1,5 +1,6 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/init.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/clk.h>
@@ -107,6 +108,7 @@ static struct {
     spinlock_t spinlock;
 
     struct lcdc_frame frames[3];
+    struct lcdc_frame *active_hw_frame;
     struct lcdc_data *pdata;
     enum display_mode display_mode;
     int is_inited;
@@ -133,10 +135,21 @@ static struct {
     int use_default_order;
     int vpg_active;
     int vpg_keep;
+    int dsi_standby;
+    int registering;
     int unregistering;
 
     struct device *dev;
-} jzfb;
+} jzfb = {
+    .pan_display_sync = 1,
+    .fbdev = {
+        [0] = { .is_enable = 1, .frame_count = 0, .alpha = 255 },
+        [1] = { .is_enable = 1, .frame_count = 0, .alpha = 255 },
+        [2] = { .is_enable = 1, .frame_count = 2, .alpha = 255 },
+        [3] = { .is_enable = 0, .frame_count = 0, .alpha = 255 },
+        [4] = { .is_enable = 0, .frame_count = 0, .alpha = 0 },
+    },
+};
 
 int lcd_is_inited = 0;
 module_param(lcd_is_inited, int, 0644);
@@ -485,7 +498,7 @@ static int free_mem(void)
 
     for (i = 0; i < 5; i++) {
         struct fbdev_data *fbdev = &jzfb.fbdev[i];
-        if (fbdev->frame_count && fbdev->fb_mem) {
+        if (fbdev->fb_mem) {
             m_dma_free_coherent(fbdev->fb_mem, fbdev->fb_mem_size);
             fbdev->fb_mem = NULL;
             fbdev->fb_mem_size = 0;
@@ -688,7 +701,11 @@ static void calculate_spi_mode_delay_time(void)
     spi_send_delay = cycle * 1000000 / pixclock + ((cycle * 1000000 % pixclock) != 0);
 }
 
-static void enable_fb(void)
+static void jzfb_stop_dpu_locked(void);
+static void jzfb_start_dpu_locked(struct lcdc_frame *frame);
+static void jzfb_prepare_initial_frames_locked(struct fbdev_data *preferred_fbdev);
+
+static void enable_fb_locked(struct fbdev_data *preferred_fbdev, bool run_post_dsi)
 {
     int i;
     unsigned int actual_pclk;
@@ -712,6 +729,31 @@ static void enable_fb(void)
     init_lcdc(jzfb.pdata, jzfb.frames[0].framedesc);
 
     jzfb.display_state = State_clear;
+    jzfb.dsi_standby = 0;
+    jzfb.active_hw_frame = &jzfb.frames[0];
+
+    dpu_config_composer_ch();
+    jzfb.display_mode = COMPOSER_DISPLAY;
+
+    if (jzfb.mixer_enable) {
+        jzfb.mixer_cfg.xres = jzfb.layer_xres;
+        jzfb.mixer_cfg.yres = jzfb.layer_yres;
+        jzfb.mixer_cfg.format = jzfb.pdata->fb_fmt;
+        jzfb.mixer_cfg.dst_mem = jzfb.fbdev[4].fb_mem;
+
+        jzfb.mixer = fb_layer_mixer_create(jzfb.dev);
+        fb_layer_mixer_set_output_frame(jzfb.mixer, &jzfb.mixer_cfg);
+
+        for (i = 0; i < 4; i++) {
+            if (jzfb.fbdev[i].is_enable)
+                fb_layer_mixer_set_input_layer(jzfb.mixer, i, &jzfb.fbdev[i].layer_cfg);
+        }
+
+        jzfb.display_mode = SRDMA_DISPLAY;
+        dpu_config_srdma_ch();
+    }
+
+    jzfb_prepare_initial_frames_locked(preferred_fbdev);
 
     if (lcd_is_inited)
         return;
@@ -742,52 +784,46 @@ static void enable_fb(void)
         actual_pclk = jzfb.pdata->pixclock;
 
     if (is_tft_mipi(jzfb.pdata)) {
-        jz_dsi_video_cfg(actual_pclk);
-        jzfb.vpg_active = 1;
+        bool vpg = READ_ONCE(jzfb.vpg_keep) != 0;
+
+        jz_dsi_video_cfg(actual_pclk, vpg);
+        jzfb.vpg_active = vpg ? 1 : 0;
+        if (!vpg)
+            jzfb_start_dpu_locked(jzfb.active_hw_frame);
     }
 
     if (is_slcd_mipi(jzfb.pdata))
         jz_dsi_command_cfg();
 
-    dpu_config_composer_ch();
-    jzfb.display_mode = COMPOSER_DISPLAY;
-
-    if (jzfb.mixer_enable) {
-        jzfb.mixer_cfg.xres = jzfb.layer_xres;
-        jzfb.mixer_cfg.yres = jzfb.layer_yres;
-        jzfb.mixer_cfg.format = jzfb.pdata->fb_fmt;
-        jzfb.mixer_cfg.dst_mem = jzfb.fbdev[4].fb_mem;
-
-        jzfb.mixer = fb_layer_mixer_create(jzfb.dev);
-        fb_layer_mixer_set_output_frame(jzfb.mixer, &jzfb.mixer_cfg);
-
-        for(i = 0; i < 4; i++) {
-            if (jzfb.fbdev[i].is_enable)
-                fb_layer_mixer_set_input_layer(jzfb.mixer, i, &jzfb.fbdev[i].layer_cfg);
-        }
-
-        jzfb.display_mode = SRDMA_DISPLAY;
-        dpu_config_srdma_ch();
-    }
-
-    if (jzfb.pdata->post_dsi_enable)
+    if (run_post_dsi && jzfb.pdata->post_dsi_enable)
         jzfb.pdata->post_dsi_enable();
 }
 
 static void disable_fb(void)
 {
+    unsigned long flags;
+
     if (--jzfb.is_enabled != 0)
         return;
 
-    if (jzfb.display_state == State_display_start)
-        wait_event(jzfb.wait_queue, jzfb.display_state == State_display_end);
+    if (jzfb.display_state == State_display_start) {
+        wait_event_timeout(jzfb.wait_queue,
+                           jzfb.display_state != State_display_start,
+                           msecs_to_jiffies(100));
+    }
 
     if (jzfb.display_mode == SRDMA_DISPLAY)
         dpu_quick_stop_srdma();
     else
         dpu_quick_stop_display();
 
-    usleep_range(1000, 1000);
+    usleep_range(1000, 1100);
+
+    spin_lock_irqsave(&jzfb.spinlock, flags);
+    jzfb.display_state = State_clear;
+    spin_unlock_irqrestore(&jzfb.spinlock, flags);
+    jzfb.active_hw_frame = NULL;
+    jzfb.dsi_standby = 0;
 
     jzfb.vpg_active = 0;
     if (is_tft_mipi(jzfb.pdata) || is_slcd_mipi(jzfb.pdata))
@@ -798,8 +834,10 @@ static void disable_fb(void)
     clk_disable_unprepare(jzfb.clk);
     clk_disable_unprepare(jzfb.pclk);
 
-    if (jzfb.display_mode == SRDMA_DISPLAY)
+    if (jzfb.display_mode == SRDMA_DISPLAY) {
         fb_layer_mixer_delete(jzfb.mixer);
+        jzfb.mixer = NULL;
+    }
 
     if (lcd_is_inited)
         lcd_is_inited = 0;
@@ -966,12 +1004,125 @@ static void copy_lcdc_frame(struct lcdc_frame *dst, const struct lcdc_frame *src
     m_cache_sync(dst->framedesc, sizeof(*dst->framedesc));
 }
 
+static void jzfb_stop_dpu_locked(void)
+{
+    unsigned long flags;
+
+    if (jzfb.display_mode == SRDMA_DISPLAY)
+        dpu_quick_stop_srdma();
+    else
+        dpu_quick_stop_display();
+
+    usleep_range(1000, 1100);
+
+    spin_lock_irqsave(&jzfb.spinlock, flags);
+    jzfb.display_state = State_clear;
+    spin_unlock_irqrestore(&jzfb.spinlock, flags);
+    wake_up_all(&jzfb.wait_queue);
+}
+
+static void jzfb_start_dpu_locked(struct lcdc_frame *frame)
+{
+    unsigned long flags;
+
+    if (!frame)
+        frame = &jzfb.frames[0];
+    jzfb.active_hw_frame = frame;
+
+    spin_lock_irqsave(&jzfb.spinlock, flags);
+    jzfb.display_state = State_display_start;
+    if (jzfb.display_mode != COMPOSER_DISPLAY) {
+        dpu_write(SRD_CHAIN_ADDR, virt_to_phys(frame->srdmadesc));
+        dpu_start_simple_dma();
+    } else {
+        dpu_write(FRM_CFG_ADDR, virt_to_phys(frame->framedesc));
+        dpu_start_composer();
+    }
+    spin_unlock_irqrestore(&jzfb.spinlock, flags);
+}
+
+static void jzfb_prepare_initial_frames_locked(struct fbdev_data *preferred_fbdev)
+{
+    struct lcdc_frame *ready_frame = &jzfb.frames[2];
+    int i, has_active = 0;
+
+    for (i = 0; i < 4; i++) {
+        if (jzfb.fbdev[i].is_enable && jzfb.fbdev[i].user.frame_count > 0 &&
+            jzfb.fbdev[i].is_power_on)
+            has_active = 1;
+    }
+
+    mutex_lock(&jzfb.frames_lock);
+    if (has_active) {
+        for (i = 0; i < 4; i++) {
+            struct fbdev_data *fb = &jzfb.fbdev[i];
+            unsigned int frm_idx = 0;
+
+            if (!fb->is_enable || fb->user.frame_count == 0 || !fb->is_power_on)
+                continue;
+            if (fb->fb && fb->fb->var.yres > 0) {
+                frm_idx = fb->fb->var.yoffset / fb->fb->var.yres;
+                if (frm_idx >= fb->user.frame_count)
+                    frm_idx = 0;
+            }
+            if (jzfb.display_mode == COMPOSER_DISPLAY)
+                lcdc_config_composer_layer(fb, ready_frame, frm_idx);
+            else
+                lcdc_config_mixer_layer(fb, jzfb.mixer, frm_idx);
+        }
+    } else {
+        /* Fallback when a 0-frame layer was unblanked first: scan zeroed frame 0 */
+        int pick = -1;
+
+        if (preferred_fbdev && (preferred_fbdev - jzfb.fbdev < 4) &&
+            preferred_fbdev->is_enable && preferred_fbdev->user.frame_count > 0) {
+            pick = (int)(preferred_fbdev - jzfb.fbdev);
+        } else if (jzfb.fbdev[2].is_enable && jzfb.fbdev[2].user.frame_count > 0) {
+            pick = 2;
+        } else {
+            for (i = 0; i < 4; i++) {
+                if (jzfb.fbdev[i].is_enable && jzfb.fbdev[i].user.frame_count > 0) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+        if (pick >= 0) {
+            struct lcdc_layer tmp_cfg = jzfb.fbdev[pick].layer_cfg;
+
+            tmp_cfg.layer_enable = 1;
+            tmp_cfg.rgb.mem = jzfb.fbdev[pick].user.fb_mem;
+            if (jzfb.display_mode == COMPOSER_DISPLAY)
+                lcdc_config_layer(ready_frame, pick, &tmp_cfg);
+            else
+                fb_layer_mixer_set_input_layer(jzfb.mixer, pick, &tmp_cfg);
+        }
+    }
+    copy_lcdc_frame(&jzfb.frames[0], ready_frame);
+    copy_lcdc_frame(&jzfb.frames[1], ready_frame);
+    mutex_unlock(&jzfb.frames_lock);
+
+    if (jzfb.display_mode == SRDMA_DISPLAY && jzfb.fbdev[4].is_enable &&
+        jzfb.fbdev[4].user.frame_count > 0) {
+        run_fb_mixer(0);
+        if (is_rotated) {
+            jzfb.rotator.dst_buf = (void *)virt_to_phys(jzfb.fbdev[4].user.fb_mem);
+            rotator_complete_conversion(&jzfb.rotator);
+        }
+        lcdc_config_srdma(&jzfb.fbdev[4], &jzfb.frames[0], 0);
+        lcdc_config_srdma(&jzfb.fbdev[4], &jzfb.frames[1], 0);
+    }
+
+    jzfb.active_hw_frame = &jzfb.frames[0];
+}
+
 void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
 {
     assert(fbdev);
     assert(fbdev->is_enable);
     assert(fb_index < fbdev->frame_count);
-    int ret;
+    int ret = 0;
+    void (*post_fn)(void) = NULL;
 
     unsigned int wb_index;
 
@@ -1007,7 +1158,6 @@ void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
 
     mutex_unlock(&jzfb.frames_lock);
 
-
     if (jzfb.display_mode == SRDMA_DISPLAY) {
         wb_index = get_wb_index();
 
@@ -1022,31 +1172,33 @@ void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
         lcdc_config_srdma(&jzfb.fbdev[4], display_frame, wb_index);
     }
 
-    if (jzfb.vpg_active && !READ_ONCE(jzfb.vpg_keep)) {
-        jz_dsi_set_vpg(false, false);
-        jzfb.vpg_active = 0;
+    jzfb.active_hw_frame = display_frame;
+    bool skip_hw_pan = (jzfb.vpg_active != 0) || (jzfb.dsi_standby != 0);
+
+    if (!skip_hw_pan) {
+        if (!is_video_mode(jzfb.pdata))
+            ret = lcdc_slcd_pan_display(display_frame, fbdev);
+        else
+            ret = lcdc_tft_pan_display(display_frame, fbdev);
+
+        if (ret == 0 && !READ_ONCE(jzfb.vpg_keep) && jzfb.pdata)
+            post_fn = jzfb.pdata->post_first_frame;
     }
-
-    if (!is_video_mode(jzfb.pdata))
-        ret = lcdc_slcd_pan_display(display_frame, fbdev);
-    else
-        ret = lcdc_tft_pan_display(display_frame, fbdev);
-
-    if (ret == 0 && !READ_ONCE(jzfb.vpg_keep) && jzfb.pdata && jzfb.pdata->post_first_frame)
-        jzfb.pdata->post_first_frame();
 
     mutex_unlock(&jzfb.lock);
 
     if (ret < 0)
         return;
 
-    if (jzfb.pan_display_sync) {
+    if (!skip_hw_pan && jzfb.pan_display_sync) {
         wait_event_timeout(jzfb.wait_queue,
             jzfb.display_state == State_display_end, msecs_to_jiffies(300));
         if (jzfb.display_state != State_display_end)
             printk(KERN_EMERG "jzfb: sync lcd pan display wait timeout\n");
     }
 
+    if (post_fn)
+        post_fn();
 }
 
 
@@ -1144,8 +1296,8 @@ static int jzfb_set_par(struct fb_info *info)
 
 static void lock_frame_and_dev(struct fbdev_data *fbdev)
 {
-    mutex_lock(&jzfb.frames_lock);
     mutex_lock(&fbdev->dev_lock);
+    mutex_lock(&jzfb.frames_lock);
 }
 
 static void unlock_frame_and_dev(struct fbdev_data *fbdev)
@@ -1314,10 +1466,10 @@ static int jzfb_blank(int blank_mode, struct fb_info *info)
 
     if (blank_mode == FB_BLANK_UNBLANK) {
         if (!fbdev->is_power_on) {
-            enable_fb();
             fbdev->is_power_on = 1;
             fbdev->layer_cfg.layer_enable = 1;
             fbdev->user_cfg.layer_enable = 1;
+            enable_fb_locked(fbdev, true);
         }
     } else {
         if (fbdev->is_power_on) {
@@ -1414,14 +1566,13 @@ static struct fb_ops jzfb_ops = {
 };
 
 
-static void init_one_fb(struct fbdev_data *fbdev)
+static struct fb_info *alloc_one_fb_locked(struct fbdev_data *fbdev)
 {
     struct fb_info *fb;
     struct fb_mem_info *info;
-    int ret;
 
     if (!fbdev->is_enable)
-        return;
+        return NULL;
 
     fb = framebuffer_alloc(0, jzfb.dev);
     assert(fb);
@@ -1437,38 +1588,7 @@ static void init_one_fb(struct fbdev_data *fbdev)
     fb->flags = FBINFO_DEFAULT;
     fb->screen_base = info->fb_mem;
     fb->screen_size = info->frame_count ? info->bytes_per_frame : 0;
-    ret = register_framebuffer(fb);
-    assert(!ret);
-}
-
-static void release_one_fb(struct fbdev_data *fbdev)
-{
-    struct fb_info *fb;
-
-    if (!fbdev->is_enable || !fbdev->fb)
-        return;
-
-    fb = fbdev->fb;
-    fbdev->fb = NULL;
-    unregister_framebuffer(fb);
-}
-
-static void init_fb(void)
-{
-    init_one_fb(&jzfb.fbdev[0]);
-    init_one_fb(&jzfb.fbdev[1]);
-    init_one_fb(&jzfb.fbdev[2]);
-    init_one_fb(&jzfb.fbdev[3]);
-    init_one_fb(&jzfb.fbdev[4]);
-}
-
-static void release_fb(void)
-{
-    release_one_fb(&jzfb.fbdev[0]);
-    release_one_fb(&jzfb.fbdev[1]);
-    release_one_fb(&jzfb.fbdev[2]);
-    release_one_fb(&jzfb.fbdev[3]);
-    release_one_fb(&jzfb.fbdev[4]);
+    return fb;
 }
 
 static int check_scld_fmt(struct lcdc_data *pdata)
@@ -1533,12 +1653,13 @@ static int check_fbdev_user_cfg(struct fbdev_data *fbdev)
 
 int jzfb_register_lcd(struct lcdc_data *pdata)
 {
-    int ret;
+    struct fb_info *fbs[5] = { NULL };
+    int ret = 0;
     int i;
 
     mutex_lock(&jzfb.lock);
 
-    error_if(jzfb.unregistering);
+    error_if(jzfb.unregistering || jzfb.registering);
     error_if(jzfb.pdata != NULL);
     error_if(pdata == NULL);
     error_if(pdata->name == NULL);
@@ -1563,6 +1684,7 @@ int jzfb_register_lcd(struct lcdc_data *pdata)
     if (ret)
         goto unlock;
 
+    jzfb.registering = 1;
     jzfb.pdata = pdata;
 
     jzfb.layer_xres = rotator_angle % 2 ? jzfb.pdata->yres : jzfb.pdata->xres;
@@ -1570,8 +1692,12 @@ int jzfb_register_lcd(struct lcdc_data *pdata)
 
     for (i = 0; i < 4; i++) {
         ret = check_fbdev_user_cfg(&jzfb.fbdev[i]);
-        if (ret < 0)
+        if (ret < 0) {
+            jzfb_release_pins();
+            jzfb.pdata = NULL;
+            jzfb.registering = 0;
             goto unlock;
+        }
     }
 
     lcdc_alloc_desc();
@@ -1581,7 +1707,19 @@ int jzfb_register_lcd(struct lcdc_data *pdata)
     if (is_rotated)
         init_rotator_cfg();
 
-    init_fb();
+    for (i = 0; i < 5; i++)
+        fbs[i] = alloc_one_fb_locked(&jzfb.fbdev[i]);
+
+    /* Register framebuffers outside jzfb.lock to respect console_lock -> fb_info->lock -> jzfb.lock */
+    mutex_unlock(&jzfb.lock);
+    for (i = 0; i < 5; i++) {
+        if (fbs[i]) {
+            int r = register_framebuffer(fbs[i]);
+            assert(!r);
+        }
+    }
+    mutex_lock(&jzfb.lock);
+    jzfb.registering = 0;
 
 unlock:
     mutex_unlock(&jzfb.lock);
@@ -1591,6 +1729,7 @@ unlock:
 
 int jzfb_try_unregister_lcd(struct lcdc_data *pdata)
 {
+    struct fb_info *fbs[5] = { NULL };
     int i;
 
     mutex_lock(&jzfb.lock);
@@ -1600,7 +1739,7 @@ int jzfb_try_unregister_lcd(struct lcdc_data *pdata)
         return -EINVAL;
     }
 
-    if (jzfb.is_open > 0 || jzfb.unregistering) {
+    if (jzfb.is_open > 0 || jzfb.unregistering || jzfb.registering) {
         mutex_unlock(&jzfb.lock);
         return -EBUSY;
     }
@@ -1617,11 +1756,21 @@ int jzfb_try_unregister_lcd(struct lcdc_data *pdata)
         jzfb.fbdev[i].is_user_setting = 0;
         jzfb.fbdev[i].layer_cfg.layer_enable = 0;
         jzfb.fbdev[i].user_cfg.layer_enable = 0;
+        fbs[i] = jzfb.fbdev[i].fb;
+        jzfb.fbdev[i].fb = NULL;
     }
     jzfb.display_count = 0;
     jzfb.vpg_active = 0;
+    jzfb.dsi_standby = 0;
+    jzfb.active_hw_frame = NULL;
 
-    release_fb();
+    /* Unregister framebuffers outside jzfb.lock to prevent AB-BA with fb_open / console_lock */
+    mutex_unlock(&jzfb.lock);
+    for (i = 0; i < 5; i++) {
+        if (fbs[i])
+            unregister_framebuffer(fbs[i]);
+    }
+    mutex_lock(&jzfb.lock);
 
     free_mem();
 
@@ -1652,20 +1801,88 @@ int jzfb_get_open_count(void)
 
 void jzfb_set_vpg_keep(bool keep)
 {
-    unsigned long flags;
-
-    spin_lock_irqsave(&jzfb.spinlock, flags);
+    mutex_lock(&jzfb.lock);
     WRITE_ONCE(jzfb.vpg_keep, keep ? 1 : 0);
-    if (jzfb.is_enabled && jzfb.pdata && is_tft_mipi(jzfb.pdata)) {
-        if (keep) {
-            jz_dsi_set_vpg(true, false);
-            jzfb.vpg_active = 1;
-        } else if (jzfb.display_state != State_clear) {
-            jz_dsi_set_vpg(false, false);
-            jzfb.vpg_active = 0;
+    if (jzfb.is_enabled && !jzfb.dsi_standby &&
+        jzfb.pdata && is_tft_mipi(jzfb.pdata)) {
+        bool want = keep ? true : false;
+
+        if ((jzfb.vpg_active != 0) != want) {
+            jzfb_stop_dpu_locked();
+            jz_dsi_set_vpg(want, false);
+            jzfb.vpg_active = want ? 1 : 0;
+            if (!want)
+                jzfb_start_dpu_locked(jzfb.active_hw_frame);
         }
     }
-    spin_unlock_irqrestore(&jzfb.spinlock, flags);
+    mutex_unlock(&jzfb.lock);
+}
+
+int jzfb_boot_enable_fb(struct lcdc_data *pdata, int preferred_layer)
+{
+    struct fbdev_data *fbdev;
+    int idx = preferred_layer;
+    int i, ret = 0;
+
+    if (idx < 0 || idx >= 4 || !jzfb.fbdev[idx].is_enable ||
+        jzfb.fbdev[idx].user.frame_count <= 0) {
+        idx = -1;
+        for (i = 0; i < 4; i++) {
+            if (jzfb.fbdev[i].is_enable && jzfb.fbdev[i].user.frame_count > 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0)
+            return -ENODEV;
+    }
+
+    fbdev = &jzfb.fbdev[idx];
+    mutex_lock(&fbdev->dev_lock);
+    mutex_lock(&jzfb.lock);
+
+    if (!jzfb.pdata || jzfb.pdata != pdata || jzfb.unregistering ||
+        !fbdev->is_enable || fbdev->user.frame_count <= 0) {
+        ret = -ENODEV;
+    } else if (jzfb.is_enabled || fbdev->is_power_on) {
+        ret = -EBUSY;
+    } else {
+        fbdev->is_power_on = 1;
+        fbdev->layer_cfg.layer_enable = 1;
+        fbdev->user_cfg.layer_enable = 1;
+        enable_fb_locked(fbdev, false);
+    }
+
+    mutex_unlock(&jzfb.lock);
+    mutex_unlock(&fbdev->dev_lock);
+    return ret;
+}
+
+void jzfb_dsi_standby_enter(void)
+{
+    mutex_lock(&jzfb.lock);
+    if (jzfb.is_enabled && jzfb.pdata && is_tft_mipi(jzfb.pdata)) {
+        jzfb_stop_dpu_locked();
+        jz_dsi_set_lp11(true, false);
+        jzfb.vpg_active = 0;
+        jzfb.dsi_standby = 1;
+    }
+    mutex_unlock(&jzfb.lock);
+}
+
+void jzfb_dsi_standby_resume(bool vpg_en)
+{
+    mutex_lock(&jzfb.lock);
+    WRITE_ONCE(jzfb.vpg_keep, vpg_en ? 1 : 0);
+    if (jzfb.is_enabled && jzfb.pdata && is_tft_mipi(jzfb.pdata)) {
+        jzfb_stop_dpu_locked();
+        jz_dsi_set_lp11(false, vpg_en);
+        jzfb.vpg_active = vpg_en ? 1 : 0;
+        jzfb.dsi_standby = 0;
+        if (!vpg_en)
+            jzfb_start_dpu_locked(jzfb.active_hw_frame);
+    }
+    mutex_unlock(&jzfb.lock);
 }
 
 static int ingenic_fb_probe(struct platform_device *pdev)
@@ -1777,7 +1994,11 @@ static int __init jzfb_module_init(void)
 
     return platform_driver_register(&ingenic_fb_driver);
 }
+#ifdef MODULE
 module_init(jzfb_module_init);
+#else
+fs_initcall_sync(jzfb_module_init);
+#endif
 
 static void __exit jzfb_module_exit(void)
 {
@@ -1792,6 +2013,9 @@ EXPORT_SYMBOL(jzfb_unregister_lcd);
 EXPORT_SYMBOL(jzfb_try_unregister_lcd);
 EXPORT_SYMBOL(jzfb_get_open_count);
 EXPORT_SYMBOL(jzfb_set_vpg_keep);
+EXPORT_SYMBOL(jzfb_boot_enable_fb);
+EXPORT_SYMBOL(jzfb_dsi_standby_enter);
+EXPORT_SYMBOL(jzfb_dsi_standby_resume);
 EXPORT_SYMBOL(slcd_read_data_only);
 
 MODULE_DESCRIPTION("Ingenic Soc FB driver");

@@ -6,15 +6,14 @@
 # Key differences for x2000_minilite:
 #   * Trap 7 (rw,noatime ext4 rootfs): BR2_TARGET_ROOTFS_EXT2=y + EXT2_4=y
 #     (size 128M matching rootfs_a/b), SQUASHFS / UBIFS / UBI disabled.
-#   * Offline-cached packages enabled (vendor/dl + dl_cache):
+#   * Offline-cached packages enabled (vendor/dl + configs/dl_cache):
 #       OPENSSH, ANDROID_TOOLS_ADBD, WPA_SUPPLICANT (+NL80211/AP/CLI/PASSPHRASE),
 #       HOSTAPD, IW, I2C_TOOLS, IPERF3, E2FSPROGS (+FSCK/RESIZE2FS),
-#       UTIL_LINUX_BINARIES (+PARTX/RFKILL -> blkid TYPE=, fdisk/sfdisk GPT).
+#       UTIL_LINUX_BINARIES (+PARTX/RFKILL -> blkid TYPE=, fdisk/sfdisk GPT),
+#       DOSFSTOOLS (+FATLABEL/FSCK_FAT/MKFS_FAT), GPTFDISK (+GDISK/SGDISK + POPT),
+#       MMC_UTILS, HAVEGED.
 #   * BR2_PACKAGE_EVTEST disabled: custom module_test/evtest (--btn) owns
 #     /usr/bin/evtest with zero overwrite ambiguity.
-#   * Trap 6 offline safety: DOSFSTOOLS, HAVEGED, GPTFDISK, MMC_UTILS kept OFF
-#     (BusyBox provides mkfs.vfat/fsck/watchdog/udhcpd/udhcpc; S90haveged
-#     handles entropy seeding without haveged).
 #   * Unused SPI-NAND MTD and NFS packages disabled on pure eMMC target.
 #   * BR2_GLOBAL_PATCH_DIR preserved: "$(TOPDIR)/../buildroot_patch/patchs".
 # ---------------------------------------------------------------------------
@@ -656,7 +655,10 @@ BR2_PACKAGE_TREE=y
 # BR2_PACKAGE_CRAMFS is not set
 # BR2_PACKAGE_CURLFTPFS is not set
 # BR2_PACKAGE_DAVFS2 is not set
-# BR2_PACKAGE_DOSFSTOOLS is not set
+BR2_PACKAGE_DOSFSTOOLS=y
+BR2_PACKAGE_DOSFSTOOLS_FATLABEL=y
+BR2_PACKAGE_DOSFSTOOLS_FSCK_FAT=y
+BR2_PACKAGE_DOSFSTOOLS_MKFS_FAT=y
 BR2_PACKAGE_E2FSPROGS=y
 # BR2_PACKAGE_E2FSPROGS_DEBUGFS is not set
 # BR2_PACKAGE_E2FSPROGS_E2IMAGE is not set
@@ -676,7 +678,7 @@ BR2_PACKAGE_E2FSPROGS_RESIZE2FS=y
 # BR2_PACKAGE_GENPART is not set
 # BR2_PACKAGE_GENROMFS is not set
 # BR2_PACKAGE_IMX_USB_LOADER is not set
-# BR2_PACKAGE_MMC_UTILS is not set
+BR2_PACKAGE_MMC_UTILS=y
 # BR2_PACKAGE_MTD is not set
 # BR2_PACKAGE_MTOOLS is not set
 # BR2_PACKAGE_NFS_UTILS is not set
@@ -903,7 +905,10 @@ BR2_PACKAGE_FLASHROM_ARCH_SUPPORTS=y
 # BR2_PACKAGE_FXLOAD is not set
 # BR2_PACKAGE_GPM is not set
 # BR2_PACKAGE_GPSD is not set
-# BR2_PACKAGE_GPTFDISK is not set
+BR2_PACKAGE_GPTFDISK=y
+BR2_PACKAGE_GPTFDISK_GDISK=y
+BR2_PACKAGE_GPTFDISK_SGDISK=y
+# BR2_PACKAGE_GPTFDISK_CGDISK is not set
 # BR2_PACKAGE_GVFS is not set
 # BR2_PACKAGE_HDPARM is not set
 # BR2_PACKAGE_HWDATA is not set
@@ -1843,7 +1848,7 @@ BR2_PACKAGE_PCRE=y
 BR2_PACKAGE_PCRE_UTF=y
 BR2_PACKAGE_PCRE_UCP=y
 # BR2_PACKAGE_PCRE2 is not set
-# BR2_PACKAGE_POPT is not set
+BR2_PACKAGE_POPT=y
 BR2_PACKAGE_READLINE=y
 # BR2_PACKAGE_SLANG is not set
 # BR2_PACKAGE_TCLAP is not set
@@ -1886,7 +1891,7 @@ BR2_PACKAGE_BITCOIN_ARCH_SUPPORTS=y
 # gqrx needs qt5
 #
 # BR2_PACKAGE_GSETTINGS_DESKTOP_SCHEMAS is not set
-# BR2_PACKAGE_HAVEGED is not set
+BR2_PACKAGE_HAVEGED=y
 # BR2_PACKAGE_LINUX_SYSCALL_SUPPORT is not set
 # BR2_PACKAGE_MCRYPT is not set
 # BR2_PACKAGE_MOBILE_BROADBAND_PROVIDER_INFO is not set

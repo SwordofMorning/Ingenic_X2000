@@ -55,6 +55,7 @@
 #define LOGO_PART_BY_LABEL    "/dev/disk/by-partlabel/logo"
 #define LOGO_PART_DEV         "/dev/mmcblk0p3"
 #define LOGO_SCAN_MAX_BYTES   (2U * 1024U * 1024U)
+#define LOGO_READ_CHUNK_BYTES (256U * 1024U)
 #define LOGO_FILE_MAX_BYTES   (16U * 1024U * 1024U)
 
 #define EXIT_OK               0
@@ -408,12 +409,14 @@ struct fb_ctx {
 	struct fb_fix_screeninfo fix;
 	struct fb_var_screeninfo var;
 	uint8_t *map;
+	uint8_t *draw_base;
 	size_t map_len;
 	size_t frame_bytes;
 	uint32_t width;
 	uint32_t height;
 	uint32_t stride;
 	uint32_t bpp;
+	uint32_t target_yoffset;
 };
 
 static int open_and_select_fb(const char *explicit_dev, struct fb_ctx *ctx)
@@ -484,9 +487,28 @@ static int open_and_select_fb(const char *explicit_dev, struct fb_ctx *ctx)
 			return -1;
 		}
 
-		printf("[dsi_test] selected %s: %ux%u (virtual %ux%u), %ubpp, stride=%u, smem_len=%u (%zu frames)\n",
+		/*
+		 * Select inactive back-buffer when double-buffered (e.g. /dev/fb2
+		 * yres_virtual = 2 * yres): during early boot the kernel kthread
+		 * scans frame 0 (yoffset = 0, black) throughout the dark curtain,
+		 * so rendering into frame 1 (yoffset = yres) and flipping with
+		 * FBIOPAN_DISPLAY guarantees atomic, tear-free presentation.
+		 */
+		if (ctx->var.yres_virtual >= 2U * ctx->height &&
+		    ctx->fix.ypanstep > 0U &&
+		    (ctx->height % ctx->fix.ypanstep) == 0U &&
+		    ctx->map_len >= 2U * ctx->frame_bytes) {
+			ctx->target_yoffset = (ctx->var.yoffset < ctx->height) ?
+					      ctx->height : 0U;
+		} else {
+			ctx->target_yoffset = 0U;
+		}
+		ctx->draw_base = ctx->map + (size_t)ctx->target_yoffset * (size_t)ctx->stride;
+
+		printf("[dsi_test] selected %s: %ux%u (virtual %ux%u, cur_yoff=%u -> draw_yoff=%u), %ubpp, stride=%u, smem_len=%u (%zu frames)\n",
 		       ctx->dev_path, ctx->width, ctx->height,
 		       ctx->var.xres_virtual, ctx->var.yres_virtual,
+		       ctx->var.yoffset, ctx->target_yoffset,
 		       ctx->bpp, ctx->stride, ctx->fix.smem_len,
 		       ctx->frame_bytes ? (ctx->map_len / ctx->frame_bytes) : 0);
 		return 0;
@@ -502,10 +524,13 @@ static void close_fb(struct fb_ctx *ctx, bool keep_display, bool had_colorbar)
 		return;
 
 	if (!keep_display) {
+		uint8_t *base = ctx->draw_base ? ctx->draw_base : ctx->map;
+
 		if (had_colorbar)
 			(void)write_sysfs_str(SEEYA_COLORBAR_PATH, "0");
-		if (ctx->map && ctx->frame_bytes > 0 && ctx->frame_bytes <= ctx->map_len)
-			memset(ctx->map, 0, ctx->frame_bytes);
+		if (ctx->map && base && ctx->frame_bytes > 0 &&
+		    (size_t)(base - ctx->map) + ctx->frame_bytes <= ctx->map_len)
+			memset(base, 0, ctx->frame_bytes);
 		if (ctx->fd >= 0)
 			(void)ioctl(ctx->fd, FBIOBLANK, FB_BLANK_POWERDOWN);
 	}
@@ -513,6 +538,7 @@ static void close_fb(struct fb_ctx *ctx, bool keep_display, bool had_colorbar)
 	if (ctx->map && ctx->map != MAP_FAILED) {
 		munmap(ctx->map, ctx->map_len);
 		ctx->map = NULL;
+		ctx->draw_base = NULL;
 	}
 	if (ctx->fd >= 0) {
 		close(ctx->fd);
@@ -550,7 +576,7 @@ static inline void put_px(struct fb_ctx *ctx, uint32_t x, uint32_t y,
 {
 	if (x >= ctx->width || y >= ctx->height)
 		return;
-	uint8_t *row = ctx->map + (size_t)y * ctx->stride;
+	uint8_t *row = ctx->draw_base + (size_t)y * ctx->stride;
 
 	if (ctx->bpp == 32) {
 		((uint32_t *)row)[x] = pack_pixel32(&ctx->var, r, g, b);
@@ -572,7 +598,7 @@ static void fill_rect(struct fb_ctx *ctx, uint32_t x0, uint32_t y0,
 		uint32_t px = pack_pixel32(&ctx->var, r, g, b);
 
 		for (uint32_t y = y0; y < y1; y++) {
-			uint32_t *row = (uint32_t *)(ctx->map + (size_t)y * ctx->stride);
+			uint32_t *row = (uint32_t *)(ctx->draw_base + (size_t)y * ctx->stride);
 
 			for (uint32_t x = x0; x < x1; x++)
 				row[x] = px;
@@ -876,12 +902,16 @@ static void jpeg_err_exit_cb(j_common_ptr cinfo)
 /*
  * Locate a complete [0xFF 0xD8 .. outer 0xFF 0xD9] JPEG stream inside raw
  * partition or file bytes (immune to EXIF thumbnails and trailing 0x00/0xFF
- * padding in /dev/mmcblk0p3).
+ * padding in /dev/mmcblk0p3). During incremental 256 KiB chunk reads, pass
+ * allow_tail_fallback=false so embedded EXIF thumbnails cannot prematurely
+ * match the backwards tail scan before the outer SOS scan finishes.
  */
 static bool find_jpeg_span(const uint8_t *buf, size_t len,
-			   size_t *soi_out, size_t *jlen_out)
+			   size_t *soi_out, size_t *jlen_out,
+			   bool allow_tail_fallback)
 {
 	size_t soi = (size_t)-1;
+	size_t min_tail_pos;
 
 	if (!buf || len < 4)
 		return false;
@@ -896,6 +926,7 @@ static bool find_jpeg_span(const uint8_t *buf, size_t len,
 		return false;
 
 	size_t p = soi + 2;
+	min_tail_pos = soi + 4;
 	while (p < len) {
 		if (buf[p] != 0xFF) {
 			p++;
@@ -923,6 +954,8 @@ static bool find_jpeg_span(const uint8_t *buf, size_t len,
 		if (seg_len < 2 || p + seg_len > len)
 			break;
 		p += seg_len;
+		if (p + 2 > min_tail_pos)
+			min_tail_pos = p + 2;
 
 		if (marker == 0xDA) { /* SOS: scan entropy-coded data */
 			while (p < len) {
@@ -950,8 +983,11 @@ static bool find_jpeg_span(const uint8_t *buf, size_t len,
 		}
 	}
 
-	/* Fallback: scan backwards for last 0xFF 0xD9 if segment walk hit padding edge */
-	for (size_t i = len; i >= soi + 4; i--) {
+	if (!allow_tail_fallback)
+		return false;
+
+	/* Fallback at EOF/max_bytes: scan backwards past header segments for last 0xFF 0xD9 */
+	for (size_t i = len; i >= min_tail_pos; i--) {
 		if (buf[i - 2] == 0xFF && buf[i - 1] == 0xD9) {
 			*soi_out = soi;
 			*jlen_out = i - soi;
@@ -969,6 +1005,9 @@ static uint8_t *load_jpeg_from_source(const char *path, size_t max_bytes,
 	size_t cap = max_bytes;
 	uint8_t *raw = NULL;
 	size_t total = 0;
+	size_t soi = 0, jlen = 0;
+	bool found = false;
+	bool hit_eof = false;
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
@@ -990,22 +1029,42 @@ static uint8_t *load_jpeg_from_source(const char *path, size_t max_bytes,
 		return NULL;
 	}
 
-	while (total < cap) {
-		ssize_t n = read(fd, raw + total, cap - total);
+	/*
+	 * Read in 256 KiB chunks and check for outer JPEG EOI (0xFF 0xD9) after
+	 * each chunk so a ~183 KiB logo in /dev/mmcblk0p3 reads only 256 KiB
+	 * instead of scanning the full 2 MiB partition (while still supporting
+	 * up to 2 MiB JPEGs).
+	 */
+	while (total < cap && !hit_eof) {
+		size_t chunk_goal = total + LOGO_READ_CHUNK_BYTES;
 
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
+		if (chunk_goal > cap)
+			chunk_goal = cap;
+
+		while (total < chunk_goal) {
+			ssize_t n = read(fd, raw + total, chunk_goal - total);
+
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				hit_eof = true;
+				break;
+			}
+			if (n == 0) {
+				hit_eof = true;
+				break;
+			}
+			total += (size_t)n;
+		}
+
+		if (find_jpeg_span(raw, total, &soi, &jlen, false)) {
+			found = true;
 			break;
 		}
-		if (n == 0)
-			break;
-		total += (size_t)n;
 	}
 	close(fd);
 
-	size_t soi = 0, jlen = 0;
-	if (!find_jpeg_span(raw, total, &soi, &jlen)) {
+	if (!found && !find_jpeg_span(raw, total, &soi, &jlen, true)) {
 		free(raw);
 		return NULL;
 	}
@@ -1018,6 +1077,51 @@ static uint8_t *load_jpeg_from_source(const char *path, size_t max_bytes,
 	return raw;
 }
 
+static void clear_letterbox_bars(struct fb_ctx *ctx,
+				 uint32_t dst_x0, uint32_t dst_y0,
+				 uint32_t dst_w, uint32_t dst_h)
+{
+	if (dst_y0 > 0)
+		fill_rect(ctx, 0, 0, ctx->width, dst_y0, 0, 0, 0);
+	if (dst_y0 + dst_h < ctx->height)
+		fill_rect(ctx, 0, dst_y0 + dst_h,
+			  ctx->width, ctx->height - (dst_y0 + dst_h), 0, 0, 0);
+	if (dst_x0 > 0)
+		fill_rect(ctx, 0, dst_y0, dst_x0, dst_h, 0, 0, 0);
+	if (dst_x0 + dst_w < ctx->width)
+		fill_rect(ctx, dst_x0 + dst_w, dst_y0,
+			  ctx->width - (dst_x0 + dst_w), dst_h, 0, 0, 0);
+}
+
+static void compute_centered_rect(uint32_t src_w, uint32_t src_h,
+				  uint32_t fb_w, uint32_t fb_h,
+				  uint32_t *dst_w_out, uint32_t *dst_h_out,
+				  uint32_t *dst_x0_out, uint32_t *dst_y0_out)
+{
+	uint32_t dst_w, dst_h;
+
+	if ((uint64_t)src_w * (uint64_t)fb_h >= (uint64_t)src_h * (uint64_t)fb_w) {
+		dst_w = fb_w;
+		dst_h = (uint32_t)(((uint64_t)src_h * (uint64_t)fb_w + src_w / 2U) / src_w);
+	} else {
+		dst_h = fb_h;
+		dst_w = (uint32_t)(((uint64_t)src_w * (uint64_t)fb_h + src_h / 2U) / src_h);
+	}
+	if (dst_w == 0)
+		dst_w = 1;
+	if (dst_w > fb_w)
+		dst_w = fb_w;
+	if (dst_h == 0)
+		dst_h = 1;
+	if (dst_h > fb_h)
+		dst_h = fb_h;
+
+	*dst_w_out = dst_w;
+	*dst_h_out = dst_h;
+	*dst_x0_out = (fb_w - dst_w) / 2U;
+	*dst_y0_out = (fb_h - dst_h) / 2U;
+}
+
 static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 				       const char *src_desc, struct fb_ctx *ctx)
 {
@@ -1025,6 +1129,8 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 	struct jpeg_jmp_err jerr;
 	uint8_t * volatile rgb_img = NULL;
 	uint32_t src_w, src_h, dst_w, dst_h, dst_x0, dst_y0;
+	bool is_cmyk, is_1to1;
+	bool volatile direct_fb32 = false;
 
 	memset(&cinfo, 0, sizeof(cinfo));
 	memset(&jerr, 0, sizeof(jerr));
@@ -1046,10 +1152,40 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 		return -1;
 	}
 
-	if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK)
-		cinfo.out_color_space = JCS_CMYK;
-	else
-		cinfo.out_color_space = JCS_RGB;
+	if (cinfo.image_width == 0 || cinfo.image_height == 0 ||
+	    cinfo.image_width > 8192 || cinfo.image_height > 8192) {
+		jpeg_destroy_decompress(&cinfo);
+		return -1;
+	}
+
+	compute_centered_rect(cinfo.image_width, cinfo.image_height,
+			      ctx->width, ctx->height,
+			      &dst_w, &dst_h, &dst_x0, &dst_y0);
+
+	is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK ||
+		   cinfo.jpeg_color_space == JCS_YCCK);
+	is_1to1 = (dst_w == cinfo.image_width && dst_h == cinfo.image_height);
+
+#ifdef JCS_EXTENSIONS
+	if (is_1to1 && !is_cmyk && ctx->bpp == 32 &&
+	    ctx->var.red.length == 8 &&
+	    ctx->var.green.length == 8 &&
+	    ctx->var.blue.length == 8) {
+		if (ctx->var.blue.offset == 0 &&
+		    ctx->var.green.offset == 8 &&
+		    ctx->var.red.offset == 16) {
+			cinfo.out_color_space = JCS_EXT_BGRA;
+			direct_fb32 = true;
+		} else if (ctx->var.red.offset == 0 &&
+			   ctx->var.green.offset == 8 &&
+			   ctx->var.blue.offset == 16) {
+			cinfo.out_color_space = JCS_EXT_RGBA;
+			direct_fb32 = true;
+		}
+	}
+#endif
+	if (!direct_fb32)
+		cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
 
 	jpeg_start_decompress(&cinfo);
 	src_w = cinfo.output_width;
@@ -1058,6 +1194,39 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 		jpeg_destroy_decompress(&cinfo);
 		return -1;
 	}
+
+	if (direct_fb32) {
+		if (cinfo.output_components != 4 || src_w != dst_w || src_h != dst_h) {
+			jpeg_destroy_decompress(&cinfo);
+			return -1;
+		}
+
+		/* Clear only letterbox/pillarbox borders (0 memset for 960x720->960x720) */
+		clear_letterbox_bars(ctx, dst_x0, dst_y0, dst_w, dst_h);
+
+		while (cinfo.output_scanline < cinfo.output_height) {
+			JSAMPROW rows[16];
+			uint32_t rem = cinfo.output_height - cinfo.output_scanline;
+			uint32_t batch = (rem > 16U) ? 16U : rem;
+
+			for (uint32_t r = 0; r < batch; r++) {
+				size_t fb_y = (size_t)(dst_y0 + cinfo.output_scanline + r);
+
+				rows[r] = (JSAMPROW)(ctx->draw_base +
+						     fb_y * (size_t)ctx->stride +
+						     (size_t)dst_x0 * 4U);
+			}
+			jpeg_read_scanlines(&cinfo, rows, (JDIMENSION)batch);
+		}
+
+		jpeg_finish_decompress(&cinfo);
+		jpeg_destroy_decompress(&cinfo);
+
+		printf("[dsi_test] logo decoded direct->fb (%s, %zu bytes, %ux%u @ yoff=%u)\n",
+		       src_desc, jpeg_len, src_w, src_h, ctx->target_yoffset);
+		return 0;
+	}
+
 	if ((cinfo.out_color_space == JCS_CMYK && cinfo.output_components != 4) ||
 	    (cinfo.out_color_space != JCS_CMYK && cinfo.output_components != 3)) {
 		fprintf(stderr, "[dsi_test] WARN: unexpected JPEG output_components=%d on %s\n",
@@ -1066,15 +1235,54 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 		return -1;
 	}
 
+	int row_stride = (int)(cinfo.output_width * (unsigned int)cinfo.output_components);
+	JSAMPARRAY scan_buf = (*cinfo.mem->alloc_sarray)((j_common_ptr)&cinfo,
+							 JPOOL_IMAGE, (JDIMENSION)row_stride, 1);
+
+	/* 1:1 non-BGRA32 fast path (e.g. RGB565 or CMYK): single-scanline direct pack, 0 heap alloc */
+	if (src_w == dst_w && src_h == dst_h) {
+		clear_letterbox_bars(ctx, dst_x0, dst_y0, dst_w, dst_h);
+
+		while (cinfo.output_scanline < cinfo.output_height) {
+			uint32_t y = cinfo.output_scanline;
+			const uint8_t *s;
+
+			jpeg_read_scanlines(&cinfo, scan_buf, 1);
+			s = scan_buf[0];
+			if (cinfo.out_color_space == JCS_CMYK && cinfo.output_components == 4) {
+				for (uint32_t x = 0; x < dst_w; x++) {
+					uint32_t c = s[x * 4 + 0];
+					uint32_t m = s[x * 4 + 1];
+					uint32_t yk = s[x * 4 + 2];
+					uint32_t k = s[x * 4 + 3];
+
+					put_px(ctx, dst_x0 + x, dst_y0 + y,
+					       (uint8_t)((c * k) / 255U),
+					       (uint8_t)((m * k) / 255U),
+					       (uint8_t)((yk * k) / 255U));
+				}
+			} else {
+				for (uint32_t x = 0; x < dst_w; x++) {
+					put_px(ctx, dst_x0 + x, dst_y0 + y,
+					       s[x * 3 + 0], s[x * 3 + 1], s[x * 3 + 2]);
+				}
+			}
+		}
+
+		jpeg_finish_decompress(&cinfo);
+		jpeg_destroy_decompress(&cinfo);
+
+		printf("[dsi_test] logo decoded from %s (%zu bytes, %ux%u -> %ux%u @ (%u,%u) yoff=%u)\n",
+		       src_desc, jpeg_len, src_w, src_h, dst_w, dst_h, dst_x0, dst_y0,
+		       ctx->target_yoffset);
+		return 0;
+	}
+
 	rgb_img = malloc((size_t)src_w * (size_t)src_h * 3U);
 	if (!rgb_img) {
 		jpeg_destroy_decompress(&cinfo);
 		return -1;
 	}
-
-	int row_stride = (int)(cinfo.output_width * (unsigned int)cinfo.output_components);
-	JSAMPARRAY scan_buf = (*cinfo.mem->alloc_sarray)((j_common_ptr)&cinfo,
-							 JPOOL_IMAGE, (JDIMENSION)row_stride, 1);
 
 	while (cinfo.output_scanline < cinfo.output_height) {
 		uint32_t y = cinfo.output_scanline;
@@ -1102,40 +1310,12 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 	jpeg_finish_decompress(&cinfo);
 	jpeg_destroy_decompress(&cinfo);
 
-	/* Clear full framebuffer to opaque black (clean letterbox/pillarbox bars) */
-	fill_rect(ctx, 0, 0, ctx->width, ctx->height, 0, 0, 0);
+	compute_centered_rect(src_w, src_h, ctx->width, ctx->height,
+			      &dst_w, &dst_h, &dst_x0, &dst_y0);
+	clear_letterbox_bars(ctx, dst_x0, dst_y0, dst_w, dst_h);
 
-	/* Compute aspect-preserving target rectangle centered in ctx->width x ctx->height */
-	if ((uint64_t)src_w * (uint64_t)ctx->height >= (uint64_t)src_h * (uint64_t)ctx->width) {
-		dst_w = ctx->width;
-		dst_h = (uint32_t)(((uint64_t)src_h * (uint64_t)ctx->width + src_w / 2U) / src_w);
-	} else {
-		dst_h = ctx->height;
-		dst_w = (uint32_t)(((uint64_t)src_w * (uint64_t)ctx->height + src_h / 2U) / src_h);
-	}
-	if (dst_w == 0)
-		dst_w = 1;
-	if (dst_w > ctx->width)
-		dst_w = ctx->width;
-	if (dst_h == 0)
-		dst_h = 1;
-	if (dst_h > ctx->height)
-		dst_h = ctx->height;
-
-	dst_x0 = (ctx->width - dst_w) / 2U;
-	dst_y0 = (ctx->height - dst_h) / 2U;
-
-	if (dst_w == src_w && dst_h == src_h) {
-		for (uint32_t y = 0; y < dst_h; y++) {
-			const uint8_t *s = rgb_img + (size_t)y * (size_t)src_w * 3U;
-
-			for (uint32_t x = 0; x < dst_w; x++) {
-				put_px(ctx, dst_x0 + x, dst_y0 + y,
-				       s[x * 3 + 0], s[x * 3 + 1], s[x * 3 + 2]);
-			}
-		}
-	} else {
-		/* 16.16 fixed-point bilinear interpolation */
+	/* 16.16 fixed-point bilinear interpolation */
+	{
 		uint32_t max_sx_fp = (src_w - 1U) << 16;
 		uint32_t max_sy_fp = (src_h - 1U) << 16;
 
@@ -1179,8 +1359,9 @@ static int decode_and_scale_jpeg_to_fb(const uint8_t *jpeg_buf, size_t jpeg_len,
 		}
 	}
 
-	printf("[dsi_test] logo decoded from %s (%zu bytes, %ux%u -> %ux%u @ (%u,%u))\n",
-	       src_desc, jpeg_len, src_w, src_h, dst_w, dst_h, dst_x0, dst_y0);
+	printf("[dsi_test] logo decoded from %s (%zu bytes, %ux%u -> %ux%u @ (%u,%u) yoff=%u)\n",
+	       src_desc, jpeg_len, src_w, src_h, dst_w, dst_h, dst_x0, dst_y0,
+	       ctx->target_yoffset);
 
 	free(rgb_img);
 	return 0;
@@ -1472,7 +1653,13 @@ static int evaluate_health_gates(const struct seeya_telemetry *st)
 			st->has_0500 ? "" : "MISSING/", st->r0500);
 		ok = false;
 	}
-	if (!st->has_6600 || st->r6600 != 0x0000U) {
+	bool r6600_softstart_exempt = (st->has_softstart && st->softstart_active != 0 &&
+				       st->has_6600 && st->r6600 == 0x0001U &&
+				       st->has_6800 && st->r6800 == 0x0000U);
+
+	if (r6600_softstart_exempt) {
+		printf("[dsi_test] INFO: 6600=0x0001 transient during <1600ms post-SLPOUT softstart (PASS)\n");
+	} else if (!st->has_6600 || st->r6600 != 0x0000U) {
 		fprintf(stderr, "[dsi_test] FAIL gate: 6600 = %s0x%04X (expected 0x0000)\n",
 			st->has_6600 ? "" : "MISSING/", st->r6600);
 		ok = false;
@@ -1504,10 +1691,66 @@ static int evaluate_health_gates(const struct seeya_telemetry *st)
 	if (!ok)
 		return EXIT_LINK_OR_FB_ERR;
 
-	printf("[dsi_test] PASS: sy049_ack=1 0A00=0x%04X 0500=0x%04X 6600=0x%04X 6800=0x%04X B608=%s underrun=%ld\n",
-	       st->r0a00, st->r0500, st->r6600, st->r6800,
+	printf("[dsi_test] PASS: sy049_ack=1 0A00=0x%04X 0500=0x%04X 6600=0x%04X%s 6800=0x%04X B608=%s underrun=%ld\n",
+	       st->r0a00, st->r0500, st->r6600,
+	       r6600_softstart_exempt ? "(SOFTSTART_EXEMPT)" : "",
+	       st->r6800,
 	       st->has_b608 ? "OK" : "SOFTSTART_GUARDED", st->underrun_count);
 	return EXIT_OK;
+}
+
+static bool read_seeya_softstart_active(int *active_out)
+{
+	char status_buf[2048];
+	char *p;
+
+	if (read_text_file(SEEYA_STATUS_PATH, status_buf, sizeof(status_buf)) != 0)
+		return false;
+
+	p = strstr(status_buf, "softstart_active=");
+	if (!p)
+		return false;
+	*active_out = atoi(p + strlen("softstart_active="));
+	return true;
+}
+
+static int latch_exit_rc(int cur_rc, int sample_rc)
+{
+	if (cur_rc == EXIT_HW_I2C_NACK || sample_rc == EXIT_HW_I2C_NACK)
+		return EXIT_HW_I2C_NACK;
+	if (cur_rc != EXIT_OK)
+		return cur_rc;
+	return sample_rc;
+}
+
+struct health_tracker {
+	bool steady_checked;
+	bool any_steady_fail;
+	int  steady_fail_rc;
+	int  softstart_rc;
+};
+
+static void record_health_sample(struct health_tracker *ht,
+				 const struct seeya_telemetry *st, int rc)
+{
+	bool in_softstart = (st->has_softstart && st->softstart_active != 0);
+
+	if (in_softstart) {
+		ht->softstart_rc = latch_exit_rc(ht->softstart_rc, rc);
+	} else {
+		ht->steady_checked = true;
+		if (rc != EXIT_OK) {
+			ht->any_steady_fail = true;
+			ht->steady_fail_rc = latch_exit_rc(ht->steady_fail_rc, rc);
+		}
+	}
+}
+
+static int finalize_health_rc(const struct health_tracker *ht)
+{
+	if (ht->steady_checked && ht->any_steady_fail)
+		return latch_exit_rc(ht->softstart_rc, ht->steady_fail_rc);
+	return ht->softstart_rc;
 }
 
 static void print_fb_inventory(void)
@@ -1618,13 +1861,15 @@ static void print_usage(const char *prog)
 	printf("  -t, --time <sec>         Duration in seconds (default: 15 interactive, 0 with --keep/--oneshot)\n");
 	printf("  -k, --keep               Keep rendered image/logo lit on exit instead of blanking /dev/fb*\n");
 	printf("  -1, --oneshot            Render, verify telemetry once, and exit immediately\n");
+	printf("      --no-wait-softstart  Skip post-SLPOUT softstart wait when time=0 (--keep/--oneshot)\n");
+	printf("      --no-telemetry       Skip seeya049/status I2C readback (for early boot logo during softstart)\n");
 	printf("  -b, --brightness <0..1023> Set panel brightness via seeya049/brightness\n");
 	printf("  -r, --rotate <0..3>      Set hardware scan mirror/flip via seeya049/mirror_flip (3=180 deg)\n");
 	printf("  -d, --dev </dev/fbN>     Explicit framebuffer device (default: auto-select /dev/fb2)\n");
 	printf("  -S, --status             Auto-load modules + dump seeya049 status, clocks, & underrun count\n");
 	printf("  -h, --help               Show this help message and exit 0\n\n");
 	printf("Exit codes:\n");
-	printf("  0 : All panel & DPU health gates passed (0A00=0x009C, 0500/6600/6800=0, B608>=0x0050, underrun=0)\n");
+	printf("  0 : All panel & DPU health gates passed (0A00=0x009C, 0500/6600/6800=0 [6600=0x0001 ok in softstart], B608>=0x0050, underrun=0)\n");
 	printf("  1 : DSI link error, DPU underrun, framebuffer error, or invalid arguments\n");
 	printf("  2 : SY049WDM01 I2C1 0x4E hardware NACK (check J3 B2B, 1.8V C204, PE22 RESX FPC / MB R148)\n");
 }
@@ -1632,6 +1877,8 @@ static void print_usage(const char *prog)
 enum {
 	OPT_LOGO = 1000,
 	OPT_ONESHOT,
+	OPT_NO_WAIT_SOFTSTART,
+	OPT_NO_TELEMETRY,
 };
 
 int main(int argc, char **argv)
@@ -1647,23 +1894,27 @@ int main(int argc, char **argv)
 	bool time_set = false;
 	bool opt_keep = false;
 	bool opt_oneshot = false;
+	bool opt_no_wait_softstart = false;
+	bool opt_no_telemetry = false;
 	bool opt_status_only = false;
 
 	static const struct option long_opts[] = {
-		{ "mode",       required_argument, NULL, 'm' },
-		{ "pattern",    required_argument, NULL, 'p' },
-		{ "logo",       optional_argument, NULL, OPT_LOGO },
-		{ "time",       required_argument, NULL, 't' },
-		{ "keep",       no_argument,       NULL, 'k' },
-		{ "hold",       no_argument,       NULL, 'k' },
-		{ "oneshot",    no_argument,       NULL, OPT_ONESHOT },
-		{ "brightness", required_argument, NULL, 'b' },
-		{ "rotate",     required_argument, NULL, 'r' },
-		{ "dev",        required_argument, NULL, 'd' },
-		{ "status",     no_argument,       NULL, 'S' },
-		{ "color",      required_argument, NULL, 'c' },
-		{ "help",       no_argument,       NULL, 'h' },
-		{ NULL,         0,                 NULL, 0 }
+		{ "mode",              required_argument, NULL, 'm' },
+		{ "pattern",           required_argument, NULL, 'p' },
+		{ "logo",              optional_argument, NULL, OPT_LOGO },
+		{ "time",              required_argument, NULL, 't' },
+		{ "keep",              no_argument,       NULL, 'k' },
+		{ "hold",              no_argument,       NULL, 'k' },
+		{ "oneshot",           no_argument,       NULL, OPT_ONESHOT },
+		{ "no-wait-softstart", no_argument,       NULL, OPT_NO_WAIT_SOFTSTART },
+		{ "no-telemetry",      no_argument,       NULL, OPT_NO_TELEMETRY },
+		{ "brightness",        required_argument, NULL, 'b' },
+		{ "rotate",            required_argument, NULL, 'r' },
+		{ "dev",               required_argument, NULL, 'd' },
+		{ "status",            no_argument,       NULL, 'S' },
+		{ "color",             required_argument, NULL, 'c' },
+		{ "help",              no_argument,       NULL, 'h' },
+		{ NULL,                0,                 NULL, 0 }
 	};
 
 	int opt;
@@ -1708,6 +1959,12 @@ int main(int argc, char **argv)
 		case '1':
 		case OPT_ONESHOT:
 			opt_oneshot = true;
+			break;
+		case OPT_NO_WAIT_SOFTSTART:
+			opt_no_wait_softstart = true;
+			break;
+		case OPT_NO_TELEMETRY:
+			opt_no_telemetry = true;
 			break;
 		case 'b': {
 			char *end = NULL;
@@ -1801,15 +2058,24 @@ int main(int argc, char **argv)
 	}
 
 	bool want_colorbar = (pat == PAT_COLORBAR);
-	if (access(SEEYA_COLORBAR_PATH, W_OK) == 0)
-		(void)write_sysfs_str(SEEYA_COLORBAR_PATH, want_colorbar ? "1" : "0");
+	if (access(SEEYA_COLORBAR_PATH, W_OK) == 0) {
+		if (want_colorbar) {
+			(void)write_sysfs_str(SEEYA_COLORBAR_PATH, "1");
+		} else if (!opt_no_telemetry) {
+			char cb_cur[16];
+
+			if (read_text_file(SEEYA_COLORBAR_PATH, cb_cur, sizeof(cb_cur)) != 0 ||
+			    atoi(cb_cur) != 0)
+				(void)write_sysfs_str(SEEYA_COLORBAR_PATH, "0");
+		}
+	}
 
 	/* 5. Auto-discover /dev/fb2 (first fb with fix.smem_len >= xres * yres * bpp/8) */
 	struct fb_ctx fb;
 	if (open_and_select_fb(explicit_dev, &fb) != 0)
 		return EXIT_LINK_OR_FB_ERR;
 
-	/* 6. Render frame into buffer 0 BEFORE unblank/pan so zero stale pixels ever appear */
+	/* 6. Render frame into inactive back-buffer BEFORE unblank/pan so zero tearing occurs */
 	int render_rc = 0;
 	switch (pat) {
 	case PAT_STRIPE:
@@ -1861,7 +2127,7 @@ int main(int argc, char **argv)
 	}
 
 	fb.var.xoffset = 0;
-	fb.var.yoffset = 0;
+	fb.var.yoffset = fb.target_yoffset;
 	fb.var.activate = FB_ACTIVATE_NOW;
 	if (!want_colorbar) {
 		if (ioctl(fb.fd, FBIOPAN_DISPLAY, &fb.var) < 0) {
@@ -1880,42 +2146,106 @@ int main(int argc, char **argv)
 		(void)write_sysfs_str(SEEYA_BRIGHTNESS_PATH, buf);
 	}
 
-	/* 8. Poll telemetry at +0s, every +5s, and at completion */
-	struct seeya_telemetry last_st;
-	int exit_rc;
+	/* 8. Poll telemetry at +0s, post-softstart (when time=0), every +5s, and at completion
+	 *    (skipped completely when --no-telemetry is set so 0 userspace I2C1 transactions
+	 *    touch 0x4E during <1600ms post-SLPOUT softstart). */
+	int exit_rc = EXIT_OK;
 
-	collect_and_print_telemetry(0, &last_st);
-	exit_rc = evaluate_health_gates(&last_st);
+	if (opt_no_telemetry) {
+		if (run_sec > 0 && !g_stop) {
+			long long start_ms = monotonic_ms();
 
-	if (run_sec > 0 && !g_stop && exit_rc != EXIT_HW_I2C_NACK) {
-		long long start_ms = monotonic_ms();
-		int next_mark_sec = 5;
-		int last_printed_sec = 0;
+			while (!g_stop &&
+			       (monotonic_ms() - start_ms) < (long long)run_sec * 1000LL)
+				usleep(100 * 1000);
+		}
+	} else {
+		struct seeya_telemetry last_st;
+		struct health_tracker ht;
+		long long t0_ms = monotonic_ms();
+		int rc0;
 
-		while (!g_stop) {
-			long long elapsed_ms = monotonic_ms() - start_ms;
+		memset(&ht, 0, sizeof(ht));
+		ht.steady_fail_rc = EXIT_OK;
+		ht.softstart_rc = EXIT_OK;
 
-			if (elapsed_ms >= (long long)run_sec * 1000LL)
-				break;
+		collect_and_print_telemetry(0, &last_st);
+		rc0 = evaluate_health_gates(&last_st);
+		record_health_sample(&ht, &last_st, rc0);
 
-			if (elapsed_ms >= (long long)next_mark_sec * 1000LL) {
-				collect_and_print_telemetry(next_mark_sec, &last_st);
+		if (run_sec == 0 && !opt_no_wait_softstart && !g_stop &&
+		    rc0 != EXIT_HW_I2C_NACK &&
+		    last_st.has_softstart && last_st.softstart_active != 0) {
+			long long wait_start_ms = monotonic_ms();
+			int ss_active = 1;
+
+			printf("[dsi_test] waiting passively for <1600ms post-SLPOUT softstart window to clear...\n");
+			fflush(stdout);
+
+			/*
+			 * Do NOT poll seeya049/status over I2C1 during the <1600ms
+			 * post-SLPOUT charge-pump softstart ramp (sy049_post_dsi_enable
+			 * already waited ~500ms after SLPOUT, so ~1100ms remains).
+			 */
+			while (!g_stop && (monotonic_ms() - wait_start_ms) < 1250LL)
+				usleep(50 * 1000);
+
+			if (!g_stop && read_seeya_softstart_active(&ss_active) && ss_active != 0) {
+				long long extra_start_ms = monotonic_ms();
+
+				while (!g_stop && (monotonic_ms() - extra_start_ms) < 500LL)
+					usleep(50 * 1000);
+			}
+
+			if (!g_stop) {
+				long long total_ms = monotonic_ms() - t0_ms;
+				int elapsed_s = (int)((total_ms + 500LL) / 1000LL);
+
+				if (elapsed_s < 1)
+					elapsed_s = 1;
+				collect_and_print_telemetry(elapsed_s, &last_st);
 				int rc = evaluate_health_gates(&last_st);
 
-				if (rc != EXIT_OK)
-					exit_rc = rc;
-				last_printed_sec = next_mark_sec;
-				next_mark_sec += 5;
+				record_health_sample(&ht, &last_st, rc);
 			}
-			usleep(100 * 1000);
+		} else if (run_sec > 0 && !g_stop && rc0 != EXIT_HW_I2C_NACK) {
+			long long start_ms = monotonic_ms();
+			int next_mark_sec = 5;
+			int last_printed_sec = 0;
+
+			while (!g_stop) {
+				long long elapsed_ms = monotonic_ms() - start_ms;
+
+				if (elapsed_ms >= (long long)run_sec * 1000LL)
+					break;
+
+				if (next_mark_sec < run_sec &&
+				    elapsed_ms >= (long long)next_mark_sec * 1000LL) {
+					collect_and_print_telemetry(next_mark_sec, &last_st);
+					int rc = evaluate_health_gates(&last_st);
+
+					record_health_sample(&ht, &last_st, rc);
+					last_printed_sec = next_mark_sec;
+					next_mark_sec += 5;
+					if (rc == EXIT_HW_I2C_NACK)
+						break;
+				}
+				usleep(100 * 1000);
+			}
+
+			if (finalize_health_rc(&ht) != EXIT_HW_I2C_NACK) {
+				int final_mark = g_stop ? (int)((monotonic_ms() - start_ms) / 1000LL) : run_sec;
+
+				if (!g_stop || final_mark > last_printed_sec) {
+					collect_and_print_telemetry(final_mark, &last_st);
+					int rc = evaluate_health_gates(&last_st);
+
+					record_health_sample(&ht, &last_st, rc);
+				}
+			}
 		}
 
-		if (last_printed_sec < run_sec) {
-			int final_mark = g_stop ? (int)((monotonic_ms() - start_ms) / 1000LL) : run_sec;
-
-			collect_and_print_telemetry(final_mark, &last_st);
-			exit_rc = evaluate_health_gates(&last_st);
-		}
+		exit_rc = finalize_health_rc(&ht);
 	}
 
 	/* 9. Clean teardown (or keep image/DSI stream active when --keep is set,

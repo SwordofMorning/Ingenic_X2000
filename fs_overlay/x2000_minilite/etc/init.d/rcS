@@ -11,18 +11,34 @@
 PATH="/sbin:/bin:/usr/sbin:/usr/bin"
 export PATH
 
-# Ensure core virtual filesystem mountpoints exist before mount -a
-/bin/mkdir -p /proc /sys /dev /dev/pts /dev/shm /tmp /run
+# Mount /proc and /sys first (<1 ms virtual FS) while kernel CONFIG_DEVTMPFS_MOUNT=y
+# already provides /dev/fb2 and /dev/mmcblk0p3, so boot logo launches ~705 ms earlier
+# (before mount -a, S00devs, and S01udev mdev -s) in parallel with SY049 dark curtain.
+[ -d /proc ] && [ -d /sys ] && [ -d /dev ] || /bin/mkdir -p /proc /sys /dev
+/bin/mount -t proc proc /proc 2>/dev/null || true
+/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
 
 # Mount devtmpfs on /dev only if not already mounted by the kernel
 if ! /bin/grep -q " /dev devtmpfs " /proc/mounts 2>/dev/null; then
     /bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-    /bin/mkdir -p /dev/pts /dev/shm
 fi
 
-/bin/mount -t proc proc /proc 2>/dev/null || true
-/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
-/bin/mkdir -p /sys/kernel/config /sys/fs/pstore 2>/dev/null || true
+_bootlogo_off=0
+if [ -r /proc/cmdline ] && IFS= read -r _cmdline < /proc/cmdline; then
+    for _tok in $_cmdline; do
+        case "$_tok" in
+            bootlogo=0) _bootlogo_off=1 ;;
+        esac
+    done
+fi
+if [ "$_bootlogo_off" -eq 0 ] && [ -c /dev/fb2 ] && [ -b /dev/mmcblk0p3 ] && [ -x /usr/bin/dsi_test ]; then
+    : > /dev/.bootlogo_launched 2>/dev/null || true
+    /usr/bin/dsi_test -m 960p50 --logo --keep --no-wait-softstart --no-telemetry </dev/null >/dev/null 2>&1 &
+fi
+unset _bootlogo_off _cmdline _tok
+
+# Ensure core virtual filesystem mountpoints exist before mount -a
+/bin/mkdir -p /dev/pts /dev/shm /tmp /run /sys/kernel/config /sys/fs/pstore 2>/dev/null || true
 /bin/mount -a 2>/dev/null || true
 
 [ -r /etc/profile ] && . /etc/profile

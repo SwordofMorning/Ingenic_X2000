@@ -19,6 +19,9 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/kthread.h>
+#include <linux/wait.h>
+#include <linux/completion.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/ctype.h>
@@ -50,6 +53,19 @@ static int scaler_r8106 = 0;
 module_param(scaler_r8106, int, 0644);
 MODULE_PARM_DESC(scaler_r8106, "Set 0x8106=1 when internal scaler SCACTRL!=0 (0=default, 1=enable)");
 
+static int allow_experimental_modes = 0;
+module_param(allow_experimental_modes, int, 0644);
+MODULE_PARM_DESC(allow_experimental_modes, "Allow out-of-spec experimental modes such as 1440p50 (>1.0 Gbps/lane 2-lane cap)");
+
+static int early_boot = 1;
+module_param(early_boot, int, 0644);
+MODULE_PARM_DESC(early_boot, "Enable async early-boot OLED bringup kthread when built-in (0=disable, 1=default)");
+
+/* Settle delay (2 VSyncs @ 50Hz) after FBIOPAN_DISPLAY before unmuting P11:0xC000 */
+#define SY049_PAN_SETTLE_MS         40U
+/* Fallback unmute timeout post-curtain if userspace boot logo never pans */
+#define SY049_BOOT_FALLBACK_WAIT_MS 1500U
+
 enum sy049_panel_state {
     PANEL_STATE_OFF = 0,
     PANEL_STATE_ACTIVE,
@@ -77,6 +93,7 @@ struct sy049_mode_cfg {
     u8  reg_80[6];
     u8  reg_81[7];
     u8  p12_c2[7];
+    bool experimental;
 };
 
 static const struct sy049_mode_cfg g_sy049_modes[] = {
@@ -129,7 +146,7 @@ static const struct sy049_mode_cfg g_sy049_modes[] = {
         .p12_c2 = { 0xC1, 0x03, 0xFF, 0x00, 0x1B, 0x01, 0xC2 },
     },
     {
-        /* 1440x1080@50Hz Stage 1 2-lane cap diagnostic (HTOT=1568, VTOT=1498, 1000 Mbps cap) */
+        /* 1440x1080@50Hz Stage 1 2-lane cap diagnostic (HTOT=1568, VTOT=1498, >1.0 Gbps/L physical cap) */
         .name = "1440p50",
         .alias = "1440p50_fix",
         .width = 1440, .height = 1080, .fps = 50,
@@ -143,20 +160,21 @@ static const struct sy049_mode_cfg g_sy049_modes[] = {
         .reg_80 = { 0x00, 0x68, 0x68, 0x0E, 0x00, 0x31 },
         .reg_81 = { 0x03, 0x04, 0x00, 0x29, 0x01, 0x79, 0x00 },
         .p12_c2 = { 0xC1, 0x03, 0x92, 0x00, 0x0D, 0x00, 0xE4 },
+        .experimental = true,
     },
     {
-        /* 1280x720@50Hz (SCACTRL=1, CASET=0x0050, HTOT=1391, VTOT=998) */
+        /* 1280x720@50Hz -> 1920x1080 (1.5x SCACTRL=2, CASET=0x0000, F22F=0, HTOT=1392, VTOT=998) */
         .name = "1280p50",
         .alias = "720p50",
         .width = 1280, .height = 720, .fps = 50,
-        .hsa = 32, .hbp = 32, .hfp = 47,
+        .hsa = 32, .hbp = 32, .hfp = 48,
         .vsa = 2,  .vbp = 14, .vfp = 262,
         .pclk_hz = 70222222U,
         .byte_clock_khz = 118750U,
-        .scactrl = 0x0001,
-        .col_offset_2a = 0x0050,
-        .f22f = 0x0001,
-        .reg_80 = { 0x01, 0x40, 0x68, 0x0E, 0x00, 0x31 },
+        .scactrl = 0x0002,
+        .col_offset_2a = 0x0000,
+        .f22f = 0x0000,
+        .reg_80 = { 0x01, 0x40, 0xE0, 0x0E, 0x00, 0x31 },
         .reg_81 = { 0x03, 0x04, 0x00, 0x10, 0x01, 0x06, 0x00 },
         .p12_c2 = { 0xC1, 0x03, 0x92, 0x00, 0x0D, 0x00, 0xE4 },
     },
@@ -200,6 +218,17 @@ struct sy049_dev {
     bool panel_online;
     bool emission_unmuted;
     bool frame_presented;
+    bool curtain_done;
+    bool first_pan_done;
+    unsigned long first_pan_jiffies;
+    unsigned int bringup_seq;
+
+    wait_queue_head_t boot_wq;
+    struct completion boot_done;
+    bool boot_thread_started;
+    bool boot_abort;
+    bool boot_rendezvous;
+
     bool tps65132_ack;
     u8   tps65132_regs[4];
     bool sy049_ack;
@@ -494,7 +523,7 @@ static int sy049_write_panel_table(struct sy049_dev *sdev,
     u16 em_hi = (em_wd >> 8) & 0x03U;
     u16 em_lo = em_wd & 0xFFU;
     u16 r8106_val = (scaler_r8106 && mc->scactrl != 0) ? 0x0001 : mc->reg_81[6];
-    u16 f22f_val = (mc->width <= 1440U) ? 0x0001 : 0x0000;
+    u16 f22f_val = mc->f22f;
     int i;
 
     /* Page 0: DBV Brightness & Scaler geometry */
@@ -575,6 +604,41 @@ static int sy049_write_panel_table(struct sy049_dev *sdev,
     return 0;
 }
 
+static void sy049_unmute_locked(struct sy049_dev *sdev)
+{
+    if (!sdev->panel_online || sdev->emission_unmuted)
+        return;
+    if (!sy049_in_softstart_window(sdev))
+        sy049_select_page11(sdev);
+    sy049_write16(sdev, 0xC000, 0x00FF);
+    WRITE_ONCE(sdev->emission_unmuted, true);
+    if (!sdev->colorbar)
+        sdev->boot_rendezvous = false;
+    pr_info("sy049: emission unmuted (P11:0xC000=0x00FF, mode=%s, pan=%d)\n",
+            sdev->mode->name, sdev->first_pan_done ? 1 : 0);
+}
+
+static void sy049_cancel_boot_bringup(struct sy049_dev *sdev)
+{
+    bool wait_kthread = false;
+
+    if (!sdev)
+        return;
+
+    mutex_lock(&sdev->lock);
+    if (sdev->boot_thread_started) {
+        WRITE_ONCE(sdev->boot_abort, true);
+        sdev->boot_rendezvous = false;
+        sdev->bringup_seq++;
+        wake_up_all(&sdev->boot_wq);
+        wait_kthread = true;
+    }
+    mutex_unlock(&sdev->lock);
+
+    if (wait_kthread)
+        wait_for_completion(&sdev->boot_done);
+}
+
 static int sy049_power_on(struct lcdc *lcdc)
 {
     struct sy049_dev *sdev = g_sy049;
@@ -585,6 +649,14 @@ static int sy049_power_on(struct lcdc *lcdc)
         return 0;
 
     mutex_lock(&sdev->lock);
+
+    sdev->bringup_seq++;
+    sdev->last_slpout_jiffies = 0;
+    sdev->curtain_done = false;
+    sdev->first_pan_jiffies = 0;
+    WRITE_ONCE(sdev->first_pan_done, false);
+    WRITE_ONCE(sdev->emission_unmuted, false);
+    WRITE_ONCE(sdev->frame_presented, false);
 
     r0 = tps65132_write8(sdev, 0x00, 0x0E); /* VPOS = +5.4V */
     r1 = tps65132_write8(sdev, 0x01, 0x0E); /* VNEG = -5.4V */
@@ -602,10 +674,6 @@ static int sy049_power_on(struct lcdc *lcdc)
     msleep(20);
     gpio_set_value_cansleep(SY049_RST_GPIO, 1);
     msleep(60);
-
-    sdev->last_slpout_jiffies = 0;
-    WRITE_ONCE(sdev->emission_unmuted, false);
-    WRITE_ONCE(sdev->frame_presented, false);
 
     mutex_unlock(&sdev->lock);
     return 0;
@@ -629,7 +697,7 @@ static void sy049_lcd_init(void)
         WRITE_ONCE(sdev->panel_online, false);
         sdev->last_i2c_err = ret;
         sdev->state = PANEL_STATE_OFFLINE;
-        pr_warn("sy049: 0x4E NACK on I2C1 during lcd_init (err=%d, tps65132_ack=%d [%02x %02x %02x %02x]); skipping curtain delays and keeping MIPI-DSI VPG active\n",
+        pr_warn("sy049: 0x4E NACK on I2C1 during lcd_init (err=%d, tps65132_ack=%d [%02x %02x %02x %02x]); skipping curtain delays\n",
                 ret, sdev->tps65132_ack ? 1 : 0,
                 sdev->tps65132_regs[0], sdev->tps65132_regs[1],
                 sdev->tps65132_regs[2], sdev->tps65132_regs[3]);
@@ -657,7 +725,7 @@ static void sy049_lcd_init(void)
     }
 
     sdev->last_slpout_jiffies = jiffies ? jiffies : 1UL;
-    pr_info("sy049: SLPOUT issued for mode '%s' (%ux%u@%uHz, byte_clock=%u kHz); starting HS VPG < 1 ms\n",
+    pr_info("sy049: SLPOUT issued for mode '%s' (%ux%u@%uHz, byte_clock=%u kHz); starting HS DPI video < 1 ms\n",
             mc->name, mc->width, mc->height, mc->fps, mc->byte_clock_khz);
 
     mutex_unlock(&sdev->lock);
@@ -666,6 +734,7 @@ static void sy049_lcd_init(void)
 static void sy049_post_dsi_enable(void)
 {
     struct sy049_dev *sdev = g_sy049;
+    unsigned int seq;
 
     if (!sdev)
         return;
@@ -675,26 +744,39 @@ static void sy049_post_dsi_enable(void)
         mutex_unlock(&sdev->lock);
         return;
     }
+    seq = sdev->bringup_seq;
+    sdev->boot_rendezvous = false;
+    mutex_unlock(&sdev->lock);
 
-    /* Continuous HS VPG is already running < 1 ms after SLPOUT */
+    /* Continuous HS DPI video (VPG_EN=0) is already running < 1 ms after SLPOUT */
     msleep(120);
+
+    mutex_lock(&sdev->lock);
+    if (!sdev->panel_online || sdev->bringup_seq != seq) {
+        mutex_unlock(&sdev->lock);
+        return;
+    }
     sy049_write16(sdev, 0x2900, 0x0000); /* DISPON (Page 0, preserves P11 selection) */
+    mutex_unlock(&sdev->lock);
+
     msleep(380); /* 19 VSyncs dark curtain for DFLL lock, zero 0xF001 page switches */
 
-    if (sdev->colorbar) {
-        sy049_write16(sdev, 0xC000, 0x00FF);
-        WRITE_ONCE(sdev->emission_unmuted, true);
-    } else {
-        WRITE_ONCE(sdev->emission_unmuted, false);
+    mutex_lock(&sdev->lock);
+    if (!sdev->panel_online || sdev->bringup_seq != seq) {
+        mutex_unlock(&sdev->lock);
+        return;
     }
-
+    sdev->curtain_done = true;
     sdev->state = PANEL_STATE_ACTIVE;
+    sy049_unmute_locked(sdev);
     mutex_unlock(&sdev->lock);
 }
 
 static void sy049_post_first_frame(void)
 {
     struct sy049_dev *sdev = g_sy049;
+    unsigned int seq;
+    bool do_unmute_here = false;
 
     if (!sdev)
         return;
@@ -705,12 +787,30 @@ static void sy049_post_first_frame(void)
 
     mutex_lock(&sdev->lock);
     sdev->frame_presented = true;
-    if (sdev->panel_online && sdev->state == PANEL_STATE_ACTIVE &&
+    if (!sdev->first_pan_done) {
+        sdev->first_pan_jiffies = jiffies ? jiffies : 1UL;
+        WRITE_ONCE(sdev->first_pan_done, true);
+        wake_up_all(&sdev->boot_wq);
+    }
+    seq = sdev->bringup_seq;
+    if (sdev->panel_online && sdev->curtain_done &&
+        sdev->state == PANEL_STATE_ACTIVE && !sdev->emission_unmuted) {
+        do_unmute_here = true;
+    }
+    mutex_unlock(&sdev->lock);
+
+    if (!do_unmute_here)
+        return;
+
+    /* Wait 2 VSyncs (40 ms @ 50Hz) so SY049 scaler & row scan latch the panned frame */
+    msleep(SY049_PAN_SETTLE_MS);
+
+    mutex_lock(&sdev->lock);
+    if (sdev->panel_online && sdev->bringup_seq == seq &&
+        sdev->curtain_done && sdev->state == PANEL_STATE_ACTIVE &&
         !sdev->emission_unmuted) {
-        if (!sy049_in_softstart_window(sdev))
-            sy049_select_page11(sdev);
-        sy049_write16(sdev, 0xC000, 0x00FF);
-        WRITE_ONCE(sdev->emission_unmuted, true);
+        sy049_unmute_locked(sdev);
+        wake_up_all(&sdev->boot_wq);
     }
     mutex_unlock(&sdev->lock);
 }
@@ -724,7 +824,13 @@ static int sy049_power_off(struct lcdc *lcdc)
         return 0;
 
     mutex_lock(&sdev->lock);
-    if (sdev->panel_online && sdev->state == PANEL_STATE_ACTIVE) {
+    WRITE_ONCE(sdev->boot_abort, true);
+    sdev->boot_rendezvous = false;
+    sdev->bringup_seq++;
+    wake_up_all(&sdev->boot_wq);
+
+    if (sdev->panel_online &&
+        (sdev->state == PANEL_STATE_ACTIVE || sdev->last_slpout_jiffies != 0)) {
         if (!sy049_in_softstart_window(sdev))
             sy049_select_page11(sdev);
         sy049_write16(sdev, 0xC000, 0x0000);
@@ -737,6 +843,9 @@ static int sy049_power_off(struct lcdc *lcdc)
 
     gpio_set_value_cansleep(SY049_RST_GPIO, 0);
     sdev->last_slpout_jiffies = 0;
+    sdev->curtain_done = false;
+    sdev->first_pan_jiffies = 0;
+    WRITE_ONCE(sdev->first_pan_done, false);
     WRITE_ONCE(sdev->emission_unmuted, false);
     WRITE_ONCE(sdev->frame_presented, false);
     sdev->state = PANEL_STATE_OFF;
@@ -879,8 +988,21 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
     if (!mc)
         return -EINVAL;
 
+    if (mc->experimental && !allow_experimental_modes) {
+        pr_warn("sy049: rejecting mode '%s' (%ux%u@%uHz requires >1.0 Gbps/lane on 2-lane MIPI-DSI; set lcd_sy049wdm01.allow_experimental_modes=1 to override)\n",
+                mc->name, mc->width, mc->height, mc->fps);
+        return -ERANGE;
+    }
+
     if (mutex_lock_interruptible(&sdev->api_lock))
         return -ERESTARTSYS;
+
+    if (jzfb_get_open_count() != 0) {
+        mutex_unlock(&sdev->api_lock);
+        return -EBUSY;
+    }
+
+    sy049_cancel_boot_bringup(sdev);
 
     if (jzfb_get_open_count() != 0) {
         mutex_unlock(&sdev->api_lock);
@@ -953,11 +1075,17 @@ static ssize_t standby_store(struct device *dev, struct device_attribute *attr,
     if (kstrtoul(buf, 0, &val) || val > 1UL)
         return -EINVAL;
 
-    if (mutex_lock_interruptible(&sdev->lock))
+    if (mutex_lock_interruptible(&sdev->api_lock))
         return -ERESTARTSYS;
 
     if (val == 1UL) {
-        if (sdev->state == PANEL_STATE_ACTIVE) {
+        bool do_lp11 = false;
+
+        sy049_cancel_boot_bringup(sdev);
+
+        mutex_lock(&sdev->lock);
+        if (sdev->state == PANEL_STATE_ACTIVE || sdev->last_slpout_jiffies != 0) {
+            sdev->bringup_seq++;
             if (sdev->panel_online) {
                 if (!sy049_in_softstart_window(sdev))
                     sy049_select_page11(sdev);
@@ -968,15 +1096,36 @@ static ssize_t standby_store(struct device *dev, struct device_attribute *attr,
                 sy049_write16(sdev, 0x1000, 0x0000); /* SLPIN */
                 msleep(60);
             }
-            jz_dsi_set_lp11(true);
             sdev->last_slpout_jiffies = 0;
+            sdev->curtain_done = false;
             WRITE_ONCE(sdev->emission_unmuted, false);
             sdev->state = PANEL_STATE_STANDBY;
+            do_lp11 = true;
         }
+        mutex_unlock(&sdev->lock);
+
+        if (do_lp11)
+            jzfb_dsi_standby_enter();
     } else {
+        bool was_standby = false;
+        bool online = false;
+        bool cb = false;
+        unsigned int seq = 0;
+
+        mutex_lock(&sdev->lock);
         if (sdev->state == PANEL_STATE_STANDBY) {
-            if (sdev->panel_online) {
-                jz_dsi_set_lp11(true);
+            was_standby = true;
+            online = sdev->panel_online;
+            cb = sdev->colorbar;
+            seq = ++sdev->bringup_seq;
+        }
+        mutex_unlock(&sdev->lock);
+
+        if (was_standby) {
+            if (online) {
+                jzfb_dsi_standby_enter();
+
+                mutex_lock(&sdev->lock);
                 sy049_write16(sdev, 0x8206, 0x0000);
                 sy049_write_mirror_flip_regs(sdev, sdev->mirror_flip);
                 sy049_write_colortemp_regs(sdev, sdev->colortemp);
@@ -985,31 +1134,41 @@ static ssize_t standby_store(struct device *dev, struct device_attribute *attr,
                 sy049_write16(sdev, 0xC000, 0x0000);
                 msleep(20);
                 ret = sy049_write16(sdev, 0x1100, 0x0000); /* SLPOUT */
-                if (ret == 0) {
+                if (ret == 0)
                     sdev->last_slpout_jiffies = jiffies ? jiffies : 1UL;
-                    /* Resume HS video < 1 ms after SLPOUT */
-                    jz_dsi_set_lp11(false);
-                    jzfb_set_vpg_keep(sdev->colorbar);
+                cb = sdev->colorbar;
+                mutex_unlock(&sdev->lock);
+
+                if (ret == 0) {
+                    /* Resume HS video (VPG_EN=cb) + clean DPU restart < 1 ms after SLPOUT */
+                    jzfb_dsi_standby_resume(cb);
                     msleep(120);
-                    sy049_write16(sdev, 0x2900, 0x0000); /* DISPON */
+
+                    mutex_lock(&sdev->lock);
+                    if (sdev->panel_online && sdev->bringup_seq == seq)
+                        sy049_write16(sdev, 0x2900, 0x0000); /* DISPON */
+                    mutex_unlock(&sdev->lock);
+
                     msleep(380);
-                    if (sdev->colorbar || sdev->frame_presented) {
-                        sy049_write16(sdev, 0xC000, 0x00FF);
-                        WRITE_ONCE(sdev->emission_unmuted, true);
-                    } else {
-                        WRITE_ONCE(sdev->emission_unmuted, false);
+
+                    mutex_lock(&sdev->lock);
+                    if (sdev->panel_online && sdev->bringup_seq == seq) {
+                        sdev->curtain_done = true;
+                        sdev->state = PANEL_STATE_ACTIVE;
+                        sy049_unmute_locked(sdev);
                     }
-                    sdev->state = PANEL_STATE_ACTIVE;
+                    mutex_unlock(&sdev->lock);
                 }
             } else {
-                jz_dsi_set_lp11(false);
-                jzfb_set_vpg_keep(sdev->colorbar);
+                jzfb_dsi_standby_resume(cb);
+                mutex_lock(&sdev->lock);
                 sdev->state = PANEL_STATE_OFFLINE;
+                mutex_unlock(&sdev->lock);
             }
         }
     }
 
-    mutex_unlock(&sdev->lock);
+    mutex_unlock(&sdev->api_lock);
     return (ret < 0) ? ret : (ssize_t)count;
 }
 
@@ -1107,33 +1266,37 @@ static ssize_t colorbar_store(struct device *dev, struct device_attribute *attr,
 {
     struct sy049_dev *sdev = g_sy049;
     unsigned long val;
+    bool cb;
 
     (void)dev;
     (void)attr;
     if (kstrtoul(buf, 0, &val) || val > 1UL)
         return -EINVAL;
 
-    if (mutex_lock_interruptible(&sdev->lock))
+    cb = (val == 1UL);
+
+    if (mutex_lock_interruptible(&sdev->api_lock))
         return -ERESTARTSYS;
 
-    sdev->colorbar = (val == 1UL);
-    jzfb_set_vpg_keep(sdev->colorbar);
+    /* Update DSI VPG outside sdev->lock to preserve jzfb.lock -> sdev->lock order */
+    jzfb_set_vpg_keep(cb);
 
+    mutex_lock(&sdev->lock);
+    sdev->colorbar = cb;
     if (sdev->panel_online && sdev->state == PANEL_STATE_ACTIVE) {
         if (sdev->colorbar && !sdev->emission_unmuted) {
-            if (!sy049_in_softstart_window(sdev))
-                sy049_select_page11(sdev);
-            sy049_write16(sdev, 0xC000, 0x00FF);
-            WRITE_ONCE(sdev->emission_unmuted, true);
-        } else if (!sdev->colorbar && !sdev->frame_presented && sdev->emission_unmuted) {
+            sy049_unmute_locked(sdev);
+        } else if (!sdev->colorbar && sdev->boot_rendezvous &&
+                   !sdev->first_pan_done && sdev->emission_unmuted) {
             if (!sy049_in_softstart_window(sdev))
                 sy049_select_page11(sdev);
             sy049_write16(sdev, 0xC000, 0x0000);
             WRITE_ONCE(sdev->emission_unmuted, false);
         }
     }
-
     mutex_unlock(&sdev->lock);
+
+    mutex_unlock(&sdev->api_lock);
     return (ssize_t)count;
 }
 
@@ -1269,6 +1432,131 @@ static const struct attribute_group sy049_attr_group = {
     .attrs = sy049_attrs,
 };
 
+#ifndef MODULE
+static bool sy049_cmdline_bootlogo_disabled(void)
+{
+    const char *p = saved_command_line;
+
+    if (!p)
+        return false;
+
+    while ((p = strstr(p, "bootlogo=0")) != NULL) {
+        bool start_ok = (p == saved_command_line) || isspace((unsigned char)p[-1]);
+        char end_c = p[10];
+        bool end_ok = (end_c == '\0') || isspace((unsigned char)end_c);
+
+        if (start_ok && end_ok)
+            return true;
+        p += 10;
+    }
+    return false;
+}
+
+static int sy049_boot_bringup_fn(void *data)
+{
+    struct sy049_dev *sdev = data;
+    unsigned int seq;
+    int ret;
+
+    ret = jzfb_boot_enable_fb(&sy049_pdata, 2);
+    if (ret < 0)
+        goto out_done;
+
+    mutex_lock(&sdev->lock);
+    if (sdev->boot_abort || !sdev->panel_online) {
+        mutex_unlock(&sdev->lock);
+        goto out_done;
+    }
+    seq = sdev->bringup_seq;
+    mutex_unlock(&sdev->lock);
+
+    /* 120 ms post-SLPOUT T6 delay (HS video with VPG_EN=0 & zeroed black frame 0 active) */
+    wait_event_timeout(sdev->boot_wq, READ_ONCE(sdev->boot_abort),
+                       msecs_to_jiffies(120));
+
+    mutex_lock(&sdev->lock);
+    if (sdev->boot_abort || !sdev->panel_online || sdev->bringup_seq != seq) {
+        mutex_unlock(&sdev->lock);
+        goto out_done;
+    }
+    sy049_write16(sdev, 0x2900, 0x0000); /* DISPON (Page 0, preserves P11 selection) */
+    mutex_unlock(&sdev->lock);
+
+    /* 380 ms (19 VSyncs) dark curtain overlapping mmc0 + rootfs mount + dsi_test */
+    wait_event_timeout(sdev->boot_wq, READ_ONCE(sdev->boot_abort),
+                       msecs_to_jiffies(380));
+
+    mutex_lock(&sdev->lock);
+    if (sdev->boot_abort || !sdev->panel_online || sdev->bringup_seq != seq) {
+        mutex_unlock(&sdev->lock);
+        goto out_done;
+    }
+    sdev->curtain_done = true;
+    sdev->state = PANEL_STATE_ACTIVE;
+    if (sdev->colorbar) {
+        sy049_unmute_locked(sdev);
+        mutex_unlock(&sdev->lock);
+        goto out_done;
+    }
+    mutex_unlock(&sdev->lock);
+
+    /*
+     * Two-condition unmute rendezvous:
+     * Wait until first_pan_done (set by FBIOPAN_DISPLAY -> sy049_post_first_frame)
+     * or 1500 ms post-curtain fallback if userspace boot logo never pans.
+     */
+    wait_event_timeout(sdev->boot_wq,
+                       READ_ONCE(sdev->boot_abort) ||
+                       READ_ONCE(sdev->first_pan_done) ||
+                       READ_ONCE(sdev->emission_unmuted),
+                       msecs_to_jiffies(SY049_BOOT_FALLBACK_WAIT_MS));
+
+    mutex_lock(&sdev->lock);
+    if (sdev->boot_abort || !sdev->panel_online || sdev->bringup_seq != seq ||
+        sdev->state != PANEL_STATE_ACTIVE || sdev->emission_unmuted) {
+        mutex_unlock(&sdev->lock);
+        goto out_done;
+    }
+
+    if (sdev->first_pan_done) {
+        unsigned long target = sdev->first_pan_jiffies +
+                               msecs_to_jiffies(SY049_PAN_SETTLE_MS);
+        if (time_before(jiffies, target)) {
+            unsigned long wait_j = target - jiffies;
+
+            mutex_unlock(&sdev->lock);
+            wait_event_timeout(sdev->boot_wq,
+                               READ_ONCE(sdev->boot_abort) ||
+                               READ_ONCE(sdev->emission_unmuted),
+                               wait_j);
+            mutex_lock(&sdev->lock);
+            if (sdev->boot_abort || !sdev->panel_online ||
+                sdev->bringup_seq != seq ||
+                sdev->state != PANEL_STATE_ACTIVE ||
+                sdev->emission_unmuted) {
+                mutex_unlock(&sdev->lock);
+                goto out_done;
+            }
+        }
+    } else {
+        pr_info("sy049: boot logo pan timeout (%u ms post-curtain), fallback unmuting\n",
+                SY049_BOOT_FALLBACK_WAIT_MS);
+    }
+
+    sdev->boot_rendezvous = false;
+    sy049_unmute_locked(sdev);
+    mutex_unlock(&sdev->lock);
+
+out_done:
+    mutex_lock(&sdev->lock);
+    sdev->boot_thread_started = false;
+    sdev->boot_rendezvous = false;
+    mutex_unlock(&sdev->lock);
+    complete_all(&sdev->boot_done);
+    return 0;
+}
+#endif
+
 static int __init lcd_sy049wdm01_init(void)
 {
     struct sy049_dev *sdev;
@@ -1281,11 +1569,18 @@ static int __init lcd_sy049wdm01_init(void)
 
     mutex_init(&sdev->api_lock);
     mutex_init(&sdev->lock);
+    init_waitqueue_head(&sdev->boot_wq);
+    init_completion(&sdev->boot_done);
+    complete_all(&sdev->boot_done);
 
     mc = sy049_find_mode(default_mode);
     if (!mc) {
         pr_warn("sy049: unknown default_mode='%s', falling back to '960p50'\n",
                 default_mode ? default_mode : "");
+        mc = &g_sy049_modes[0];
+    } else if (mc->experimental && !allow_experimental_modes) {
+        pr_warn("sy049: default_mode='%s' exceeds 2-lane 1.0 Gbps/lane cap and allow_experimental_modes=0; falling back to '960p50'\n",
+                mc->name);
         mc = &g_sy049_modes[0];
     }
 
@@ -1341,6 +1636,30 @@ static int __init lcd_sy049wdm01_init(void)
 
     pr_info("sy049: SeeYA 0.49\" OLED driver ready (mode=%s %ux%u@%uHz, tps65132_ack=%d)\n",
             mc->name, mc->width, mc->height, mc->fps, sdev->tps65132_ack ? 1 : 0);
+
+#ifndef MODULE
+    if (early_boot && sdev->adap && sdev->tps65132_ack &&
+        !sy049_cmdline_bootlogo_disabled()) {
+        struct task_struct *tsk;
+
+        reinit_completion(&sdev->boot_done);
+        sdev->boot_abort = false;
+        sdev->boot_rendezvous = true;
+        sdev->boot_thread_started = true;
+
+        tsk = kthread_run(sy049_boot_bringup_fn, sdev, "sy049_boot");
+        if (IS_ERR(tsk)) {
+            pr_warn("sy049: failed to start async boot bringup kthread (%ld)\n",
+                    PTR_ERR(tsk));
+            mutex_lock(&sdev->lock);
+            sdev->boot_thread_started = false;
+            sdev->boot_rendezvous = false;
+            mutex_unlock(&sdev->lock);
+            complete_all(&sdev->boot_done);
+        }
+    }
+#endif
+
     return 0;
 
 err_pdev:
@@ -1367,6 +1686,8 @@ static void __exit lcd_sy049wdm01_exit(void)
     if (!sdev)
         return;
 
+    sy049_cancel_boot_bringup(sdev);
+
     if (sdev->pdev) {
         sysfs_remove_group(&sdev->pdev->dev.kobj, &sy049_attr_group);
         platform_device_unregister(sdev->pdev);
@@ -1392,7 +1713,11 @@ static void __exit lcd_sy049wdm01_exit(void)
     kfree(sdev);
 }
 
+#ifdef MODULE
 module_init(lcd_sy049wdm01_init);
+#else
+fs_initcall_sync(lcd_sy049wdm01_init);
+#endif
 module_exit(lcd_sy049wdm01_exit);
 
 MODULE_DESCRIPTION("SeeYA 0.49-inch MIPI-DSI Micro-OLED (SY049WDM01) + TPS65132 Driver for X2000H");

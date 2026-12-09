@@ -238,8 +238,11 @@
 &i2c1 {
 	status = "okay";
 	clock-frequency = <400000>;
-	pinctrl-names = "default";
+	pinctrl-names = "default", "gpio";
 	pinctrl-0 = <&i2c1_pc>;
+	pinctrl-1 = <&i2c1_pc_gpio>;
+	scl-gpios = <&gpc 23 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
+	sda-gpios = <&gpc 24 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
 };
 
 &i2c2 {
@@ -257,8 +260,11 @@
 &i2c5 {
 	status = "okay";
 	clock-frequency = <400000>;
-	pinctrl-names = "default";
+	pinctrl-names = "default", "gpio";
 	pinctrl-0 = <&i2c5_pc>;
+	pinctrl-1 = <&i2c5_pc_gpio>;
+	scl-gpios = <&gpc 27 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
+	sda-gpios = <&gpc 28 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN) INGENIC_GPIO_NOBIAS>;
 
 	/*
 	 * TDK InvenSense ICM-20948 9-axis IMU on THG-CNT_VA p.5 (AD0 -> GND via R27 1K => 0x68):
@@ -315,6 +321,8 @@
 	ingenic,sdr-gpios = <0>;
 	ingenic,rst-gpios = <0>;
 	ingenic,removal-manual;
+	ingenic,cpm-rx-phase = <4>;	/* 180 deg: center of 45..315 deg passing eye at 46.875 MHz */
+	ingenic,cpm-tx-phase = <1>;	/* 135 deg: 8.0 ns hold / 13.3 ns setup at 46.875 MHz */
 };
 
 /* MSC2 pins (PE00..PE05) are used as GPIOs (PE02=WL_REG_ON, PE05=ICM-20948 INT1); keep disabled */

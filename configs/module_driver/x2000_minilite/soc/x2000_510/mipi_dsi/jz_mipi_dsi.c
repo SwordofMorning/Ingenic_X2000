@@ -226,15 +226,22 @@ void jz_dsi_set_vpg(bool enable, bool ber_pattern)
     if (!READ_ONCE(jz_dsi.dsi_en))
         return;
 
+    /*
+     * VID_MODE_CFG (0x038) is a Static Register in Synopsys DWC MIPI-DSI
+     * (X2000_PM §11.2.54): never mutate VPG_EN while PWR_UP == 1.
+     */
+    dsi_set_power(0);
     vid_mode_cfg = dsi_read(R_DSI_HOST_VID_MODE_CFG);
     set_bit_field(&vid_mode_cfg, VPG_MODE, ber_pattern ? 1 : 0);
     set_bit_field(&vid_mode_cfg, VPG_ORIENTATION, 0);
     set_bit_field(&vid_mode_cfg, VPG_EN, enable ? 1 : 0);
     dsi_write(R_DSI_HOST_VID_MODE_CFG, vid_mode_cfg);
+    udelay(50);
+    dsi_set_power(1);
 }
 EXPORT_SYMBOL(jz_dsi_set_vpg);
 
-void jz_dsi_set_lp11(bool lp11)
+void jz_dsi_set_lp11(bool lp11, bool vpg_en)
 {
     int timeout_us = 20000;
     unsigned int phy_st = 0;
@@ -259,7 +266,8 @@ void jz_dsi_set_lp11(bool lp11)
         }
     } else {
         dsi_set_power(0);
-        jz_dsi_video_init(&jz_dsi.video_config);
+        jz_dsi_video_init(&jz_dsi.video_config, vpg_en);
+        udelay(50);
         dsi_set_power(1);
     }
 }
@@ -267,6 +275,7 @@ EXPORT_SYMBOL(jz_dsi_set_lp11);
 
 static void jz_dsi_command_cfg(void)
 {
+    dsi_set_power(0);
     dsi_set_edpi_cmd_size(1024);
     dsi_set_bit(R_DSI_HOST_LPCLK_CTRL, PHY_TXREQUESTCLKHS, 1);
     dsi_set_bit(R_DSI_HOST_LPCLK_CTRL, AUTO_CLKLANE_CTRL, 1);
@@ -283,16 +292,19 @@ static void jz_dsi_command_cfg(void)
         dsi_set_bit(R_DSI_HOST_CMD_MODE_CFG, TEAR_FX_EN, 0);
 
     dsi_set_cmd_mode();
+    udelay(50);
+    dsi_set_power(1);
 }
 
-static void jz_dsi_video_cfg(unsigned int actual_pclk_hz)
+static void jz_dsi_video_cfg(unsigned int actual_pclk_hz, bool vpg_en)
 {
     if (actual_pclk_hz) {
         jz_dsi.video_config.pixel_clock_hz = actual_pclk_hz;
         jz_dsi.video_config.pixel_clock = actual_pclk_hz / 1000U;
     }
     dsi_set_power(0);
-    jz_dsi_video_init(&jz_dsi.video_config);
+    jz_dsi_video_init(&jz_dsi.video_config, vpg_en);
+    udelay(50);
     dsi_set_power(1);
 }
 

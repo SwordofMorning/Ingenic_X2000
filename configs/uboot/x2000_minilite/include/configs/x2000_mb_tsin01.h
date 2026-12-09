@@ -43,10 +43,10 @@
 
 /*
  * Monitor & Environment placement:
- * - U-Boot proper fits comfortably inside p1 xboot [17 KiB, 8 MiB)
+ * - U-Boot proper (~252 KiB) fits inside 320 KiB SPL load window in p1 xboot
  * - Environment lives in p2 env @ 8 MiB (0x800000), never touching xboot/0x4480
  */
-#define CONFIG_SYS_MONITOR_LEN		(512 * 1024)
+#define CONFIG_SYS_MONITOR_LEN		(320 * 1024)
 #define CONFIG_SYS_MMC_ENV_PART		0
 #define CONFIG_ENV_OFFSET		(8 * 1024 * 1024)
 #define CONFIG_ENV_SIZE			(64 * 1024)
@@ -56,6 +56,8 @@
 #define CONFIG_ROOTFS2_EXT4
 #define CONFIG_ROOTFS_DEV		"root=/dev/mmcblk0p7 rootwait"
 #define CONFIG_ROOTFS2_DEV		"root=/dev/mmcblk0p8 rootwait"
+#define CONFIG_ARGS_EXTRA		"loglevel=4"
+#define CONFIG_BOOTARGS			"console=ttyS3,115200n8 loglevel=4 mem=192M@0x0 rmem=64M@0xc000000 mem=256M@0x30000000 root=/dev/mmcblk0p7 rootfstype=ext4 rw rootwait panic=3 slot_suffix=_a"
 #define CONFIG_SPL_OS_NAME		"kernel_a"
 #define CONFIG_SPL_HANDOFF_ADDR		0x80000800
 

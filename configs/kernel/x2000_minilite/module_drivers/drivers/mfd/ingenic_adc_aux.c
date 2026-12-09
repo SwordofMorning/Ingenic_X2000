@@ -518,7 +518,11 @@ static void __exit ingenic_adc_aux_exit(void)
 	platform_driver_unregister(&ingenic_adc_aux_driver);
 }
 
+#ifdef MODULE
 module_init(ingenic_adc_aux_init);
+#else
+fs_initcall(ingenic_adc_aux_init);
+#endif
 module_exit(ingenic_adc_aux_exit);
 
 MODULE_ALIAS("platform:ingenic-aux");

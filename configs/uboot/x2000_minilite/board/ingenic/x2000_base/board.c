@@ -304,10 +304,13 @@ void __weak mini_usb_console_init(void)
 }
 
 #ifdef CONFIG_USB_GADGET
-extern int jz_udc_probe(void);
 void board_usb_init(void)
 {
-	jz_udc_probe();
+	/*
+	 * Defer DWC2 UDC probe (mdelay(8) + PHY reset) until interactive
+	 * Mini-BIOS UI, recovery, or PB28 rescue CLI lazily calls
+	 * mini_usb_console_init() -> mini_usb_acm_start().
+	 */
 }
 #endif
 
@@ -331,10 +334,9 @@ int misc_init_r(void)
 	struct x2000_spl_handoff *ho =
 		(struct x2000_spl_handoff *)CONFIG_SPL_HANDOFF_ADDR;
 
-	mini_usb_console_init();
-
 	if (x2000_pb28_is_pressed() ||
 	    (ho->magic == X2000_SPL_HANDOFF_MAGIC && ho->pb28_recovery)) {
+		mini_usb_console_init();
 		puts("Recovery: SW1 UP (PB28) detected -> entering U-Boot CLI\n");
 		setenv("bootdelay", "-1");
 		setenv("bootcmd", "");
@@ -367,7 +369,7 @@ int board_eth_init(bd_t *bis)
 /* U-Boot common routines */
 int checkboard(void)
 {
-	puts("Board: A-PCB-MB-TSIN01 (Ingenic XBurst2 X2000H 512MB LPDDR3)\n");
+	puts("Board: MB-TSIN01 (X2000H 512MB)\n");
 	return 0;
 }
 
@@ -410,7 +412,7 @@ void spl_board_init(void)
 	flush_cache((ulong)ho, 256);
 
 	/* Note: SPL spl_printf only supports %d/%x/%s (not %u) */
-	printf("SPL: X2000H DDR %dM (%s)\n", (int)ddr_mb, ho->mem_args);
+	printf("SPL: %dM\n", (int)ddr_mb);
 	if (ho->pb28_recovery)
 		puts("SPL: PB28 recovery\n");
 }

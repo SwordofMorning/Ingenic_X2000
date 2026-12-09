@@ -48,6 +48,6 @@ struct dsi_config {
 int dsi_write_cmd(struct dsi_cmd_packet *cmd_data);
 int dsi_read_cmd(struct dsi_cmd_packet *cmd_data, int bytes, unsigned char *rd_buf);
 void jz_dsi_set_vpg(bool enable, bool ber_pattern);
-void jz_dsi_set_lp11(bool lp11);
+void jz_dsi_set_lp11(bool lp11, bool vpg_en);
 
 #endif

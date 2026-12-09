@@ -397,7 +397,12 @@ sync_offline_dl() {
         "e2fsprogs:e2fsprogs-1.45.5.tar.xz" \
         "e2fsprogs:e2fsprogs-1.45.5.tar.gz" \
         "hostapd:hostapd-2.9.tar.gz" \
-        "iw:iw-5.3.tar.xz"; do
+        "iw:iw-5.3.tar.xz" \
+        "dosfstools:dosfstools-4.1.tar.xz" \
+        "gptfdisk:gptfdisk-1.0.4.tar.gz" \
+        "popt:popt-1.16.tar.gz" \
+        "mmc-utils:mmc-utils-d40ec535b9d4e4c974e8c2fbfb422cd0348cc5e8.tar.gz" \
+        "haveged:haveged-1.9.8.tar.gz"; do
         pkg="${spec%%:*}"
         arch="${spec#*:}"
         if [ ! -f "$br_dl/$pkg/$arch" ] && [ -f "$br_dl/$arch" ]; then
@@ -510,6 +515,12 @@ purge_overlay_build_artifacts() {
             rm -f "$BUILD_DIR/${base}.o" \
                   "$BUILD_DIR/$(dirname "$base")/.$(basename "$base").o.cmd"
             case "$rel" in
+                module_driver/*)
+                    local md_sub="${base#module_driver/}"
+                    local md_bdir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")/module_drivers/drivers/md_builtin/src"
+                    rm -f "$md_bdir/${md_sub}.o" \
+                          "$md_bdir/$(dirname "$md_sub")/.$(basename "$md_sub").o.cmd"
+                    ;;
                 third_party/usb_mtp/src/*)
                     rm -f "$BUILD_DIR/third_party/usb_mtp/obj/$(basename "$base").o" \
                           "$BUILD_DIR/third_party/usb_mtp/umtprd"
@@ -671,6 +682,51 @@ sync_sources() {
 
     # 4) configs/module_driver/ -> $BUILD_DIR/module_driver/ (full recursive subtree)
     overlay_tree "$CONFIGS_DIR/module_driver" "$BUILD_DIR/module_driver"
+
+    # 4b) Mirror migrated display/core module_driver subtrees into kernel md_builtin/src/
+    #     (keeps configs/module_driver/ as the single source of truth; preserves .o/.cmd)
+    local md_builtin_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")/module_drivers/drivers/md_builtin"
+    if [ -f "$md_builtin_dir/Makefile" ]; then
+        info "syncing module_driver display/core subtrees -> kernel/module_drivers/drivers/md_builtin/src"
+        local md_sub
+        for md_sub in \
+            "include" \
+            "drivers/utils" \
+            "drivers/rmem_manager" \
+            "soc/x2000_510/rotator" \
+            "soc/x2000_510/fb_layer_mixer" \
+            "soc/x2000_510/fb" \
+            "soc/x2000_510/mipi_dsi" \
+            "devices/lcd/x2000/lcd_sy049wdm01"; do
+            if [ -d "$BUILD_DIR/module_driver/$md_sub" ]; then
+                mkdir -p "$md_builtin_dir/src/$md_sub"
+                rsync -a --delete \
+                    --exclude='*.o' \
+                    --exclude='.*.cmd' \
+                    --exclude='*.ko' \
+                    --exclude='*.mod' \
+                    --exclude='*.mod.c' \
+                    --exclude='*.mod.o' \
+                    --exclude='.tmp_versions' \
+                    --exclude='*.symvers' \
+                    --exclude='modules.order' \
+                    --exclude='*.d' \
+                    --exclude='.depend' \
+                    "$BUILD_DIR/module_driver/$md_sub/" "$md_builtin_dir/src/$md_sub/"
+            fi
+        done
+        local stale_dir stale_mod
+        for stale_dir in \
+            "$BUILD_DIR/module_driver/output" \
+            "$BUILD_DIR/buildroot/buildroot/output/target/module_driver"; do
+            [ -d "$stale_dir" ] || continue
+            for stale_mod in \
+                utils soc_utils rmem_manager soc_rotator \
+                soc_fb_layer_mixer soc_fb lcd_sy049wdm01; do
+                rm -f "$stale_dir/${stale_mod}.ko" "$stale_dir/${stale_mod}.sh"
+            done
+        done
+    fi
 
     # 5) configs/third_party/ -> $BUILD_DIR/third_party/ (layered: common -> $PRODUCT;
     #    overlay_manifest.txt reconciles reverts without wiping compiled umtprd objects)
@@ -959,6 +1015,82 @@ ensure_config() {
 # End-func ensure_config
 
 ##
+ # @brief Purge $BUILD_DIR/module_driver/output before building module_driver so
+ #        disabled packages never linger in output/ or driver_default_init_script.sh.
+ #
+ # @note Cleaning output/ does NOT trigger .o recompilation: module_driver's
+ #       module_srcs runs incremental kbuild in each active source directory,
+ #       finalize_hooks re-copy active .ko/.sh into output/, and target_final
+ #       regenerates output/driver_default_init_script.sh solely from output/*.sh.
+ #
+clean_module_driver_output() {
+    load_product
+    local cfg="$BUILD_DIR/build/.config.in"
+    local md_out="$BUILD_DIR/module_driver/output"
+    if [ -d "$BUILD_DIR/module_driver" ] && [ -f "$cfg" ] && grep -q '^APP_module_driver=y$' "$cfg"; then
+        rm -rf "$md_out"
+        mkdir -p "$md_out"
+    fi
+}
+# End-func clean_module_driver_output
+
+##
+ # @brief Reconcile $TARGET/module_driver against active module_driver/output/
+ #        and active in-tree kernel '=m' modules from modules.order.
+ #
+ # @note Scoped to x2000_minilite (or STAGE_KERNEL_MODULES=y) so darwin_v211
+ #       behavior stays untouched. Guarantees disabled module_driver packages
+ #       and migrated/removed in-tree '=m' modules never linger in rootfs even
+ #       if .stamps/kernel_staged_modules.txt is missing.
+ #
+reconcile_target_module_driver() {
+    load_product
+    if [ "$PRODUCT" != "x2000_minilite" ] && [ "${STAGE_KERNEL_MODULES:-n}" != "y" ]; then
+        return 0
+    fi
+
+    local target_md="$BUILD_DIR/buildroot/buildroot/output/target/module_driver"
+    [ -d "$target_md" ] || return 0
+
+    local md_out="$BUILD_DIR/module_driver/output"
+    local k_dir="$BUILD_DIR/$(sb_path "$KERNEL_DIR")"
+    local stamps="$BUILD_DIR/.stamps"
+    mkdir -p "$stamps"
+
+    local allow_file="$stamps/active_module_driver.txt"
+    : > "$allow_file"
+
+    if [ -d "$md_out" ]; then
+        find "$md_out" -maxdepth 1 -mindepth 1 -printf '%f\n' >> "$allow_file"
+    fi
+
+    if [ -f "$k_dir/.config" ] && grep -q '=m$' "$k_dir/.config" && [ -f "$k_dir/modules.order" ]; then
+        local mod_rel
+        while IFS= read -r mod_rel || [ -n "$mod_rel" ]; do
+            [ -n "$mod_rel" ] || continue
+            basename "$mod_rel" >> "$allow_file"
+        done < "$k_dir/modules.order"
+    fi
+
+    LC_ALL=C sort -u -o "$allow_file" "$allow_file"
+
+    local entry base purged=""
+    for entry in "$target_md"/* "$target_md"/.[!.]* "$target_md"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base="$(basename "$entry")"
+        if ! grep -Fxq -- "$base" "$allow_file"; then
+            rm -rf "$entry"
+            purged="$purged $base"
+        fi
+    done
+
+    if [ -n "$purged" ]; then
+        info "pruned stale target/module_driver entries:${purged}"
+    fi
+}
+# End-func reconcile_target_module_driver
+
+##
  # @brief Build in-tree '=m' kernel modules (when enabled for x2000_minilite) and
  #        stage active modules from modules.order into target/module_driver/.
  #
@@ -982,6 +1114,15 @@ stage_kernel_modules() {
 
     [ -f "$k_dir/.config" ] || return 0
 
+    if grep -q '^CONFIG_MD_BUILTIN=y$' "$k_dir/.config" && [ -d "$target_md" ]; then
+        local migrated_mod
+        for migrated_mod in \
+            utils soc_utils rmem_manager soc_rotator \
+            soc_fb_layer_mixer soc_fb lcd_sy049wdm01; do
+            rm -f "$target_md/${migrated_mod}.ko" "$target_md/${migrated_mod}.sh"
+        done
+    fi
+
     if ! grep -q '=m$' "$k_dir/.config"; then
         if [ -f "$stamp_file" ] && [ -d "$target_md" ]; then
             local old_ko
@@ -990,6 +1131,7 @@ stage_kernel_modules() {
             done < "$stamp_file"
             rm -f "$stamp_file"
         fi
+        reconcile_target_module_driver
         return 0
     fi
 
@@ -1029,6 +1171,8 @@ stage_kernel_modules() {
     fi
     mv -f "$new_stamp" "$stamp_file"
 
+    reconcile_target_module_driver
+
     [ -n "$staged_list" ] && info "staged in-tree kernel modules -> target/module_driver:${staged_list}"
     return 0
 }
@@ -1044,11 +1188,25 @@ do_kernel() {
 # End-func do_kernel
 
 ##
+ # @brief Rebuild all vendor apps (cleaning stale module_driver/output first).
+ #
+do_apps() {
+    sync_sources
+    ensure_config
+    clean_module_driver_output
+    info "make apps (jobs=$JOBS)"
+    vendor_make_nosync apps
+    stage_kernel_modules 0
+}
+# End-func do_apps
+
+##
  # @brief Rebuild the kernel driver modules only (the module_driver package).
  #
 do_module_driver() {
     sync_sources
     ensure_config
+    clean_module_driver_output
     info "make apps packages=module_driver (jobs=$JOBS)"
     vendor_make_nosync apps packages=module_driver
     stage_kernel_modules 0
@@ -1498,6 +1656,7 @@ do_all() {
     prebuild_staging_deps
     vendor_make_nosync kernel
     info "phase 3/4: vendor apps & final buildroot pass"
+    clean_module_driver_output
     vendor_make_nosync apps
     vendor_make_nosync buildroot
     if [ "$MEDIA" = "nand" ] && grep -q '^APP_system_overlay_bootfs=y' "$BUILD_DIR/build/.config.in" 2>/dev/null; then
@@ -1947,7 +2106,7 @@ case "$TARGET" in
     uboot)         acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make uboot ;;
     kernel)        acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_kernel ;;
     buildroot)     acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make buildroot ;;
-    apps)          acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_vendor_make apps ;;
+    apps)          acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_apps ;;
     module_driver) acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_module_driver ;;
     module_test)   acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_module_test ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ;;
     fs)            acquire_product_lock; info "product: $PRODUCT (override with -p <product>)"; do_fs ;;

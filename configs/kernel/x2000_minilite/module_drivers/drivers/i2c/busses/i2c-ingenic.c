@@ -36,6 +36,8 @@
 #include <linux/platform_device.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/of.h>
 #include <linux/clk-provider.h>
 
@@ -213,6 +215,11 @@ struct i2c_ingenic {
 	unsigned int speed_hz;		/*hz*/
 	unsigned int id;		/*chip id*/
 	bool clk_always_enable;
+
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_default;
+	struct pinctrl_state *pins_gpio;
+	struct i2c_bus_recovery_info rinfo;
 };
 
 static inline unsigned short i2c_readl(struct i2c_ingenic *i2c,
@@ -323,6 +330,63 @@ static void i2c_ingenic_reset(struct i2c_ingenic *i2c)
 
 	while (i2c_readl(i2c, I2C_STA) & I2C_STA_RFNE)
 		i2c_readl(i2c, I2C_DC);
+}
+
+static int i2c_ingenic_recover_bus(struct i2c_adapter *adap)
+{
+	struct i2c_ingenic *i2c = adap->algo_data;
+	struct gpio_desc *scl, *sda;
+	int k, sda_val = 1;
+
+	if (!i2c || !i2c->pinctrl || !i2c->pins_default || !i2c->pins_gpio)
+		return -EOPNOTSUPP;
+
+	i2c_ingenic_enable(i2c, 0);
+	pinctrl_select_state(i2c->pinctrl, i2c->pins_gpio);
+
+	scl = gpiod_get_optional(i2c->dev, "scl", GPIOD_IN);
+	if (IS_ERR_OR_NULL(scl)) {
+		pinctrl_select_state(i2c->pinctrl, i2c->pins_default);
+		return scl ? PTR_ERR(scl) : -EOPNOTSUPP;
+	}
+	sda = gpiod_get_optional(i2c->dev, "sda", GPIOD_IN);
+	if (IS_ERR(sda))
+		sda = NULL;
+
+	udelay(5);
+
+	/* Clock up to 9 open-drain SCL pulses (~100 kHz) to free stuck slave SDA */
+	for (k = 0; k < 9; k++) {
+		if (sda && k > 0 && gpiod_get_raw_value_cansleep(sda))
+			break;
+		gpiod_direction_output_raw(scl, 0);
+		udelay(5);
+		gpiod_direction_input(scl);
+		udelay(5);
+	}
+
+	/* Generate an open-drain STOP condition (SDA 0 -> 1 while SCL == 1) */
+	gpiod_direction_output_raw(scl, 0);
+	udelay(5);
+	if (sda)
+		gpiod_direction_output_raw(sda, 0);
+	udelay(5);
+	gpiod_direction_input(scl);
+	udelay(5);
+	if (sda) {
+		gpiod_direction_input(sda);
+		udelay(5);
+		sda_val = gpiod_get_raw_value_cansleep(sda);
+		gpiod_put(sda);
+	}
+	gpiod_put(scl);
+
+	pinctrl_select_state(i2c->pinctrl, i2c->pins_default);
+	udelay(5);
+
+	dev_info(&adap->dev, "i2c%d 9-clock GPIO bus recovery complete (sda=%d)\n",
+		 adap->nr, sda_val);
+	return sda_val ? 0 : -EBUSY;
 }
 
 /* function: send read command
@@ -1156,6 +1220,26 @@ static int i2c_ingenic_probe(struct platform_device *pdev)
 		clk_disable_unprepare(i2c->clk);
 
 	init_completion(&i2c->complete);
+
+	if (pdev->dev.of_node &&
+	    of_find_property(pdev->dev.of_node, "scl-gpios", NULL)) {
+		struct pinctrl *p = devm_pinctrl_get(&pdev->dev);
+
+		if (!IS_ERR_OR_NULL(p)) {
+			struct pinctrl_state *def_st =
+				pinctrl_lookup_state(p, PINCTRL_STATE_DEFAULT);
+			struct pinctrl_state *gpio_st =
+				pinctrl_lookup_state(p, "gpio");
+
+			if (!IS_ERR_OR_NULL(def_st) && !IS_ERR_OR_NULL(gpio_st)) {
+				i2c->pinctrl = p;
+				i2c->pins_default = def_st;
+				i2c->pins_gpio = gpio_st;
+				i2c->rinfo.recover_bus = i2c_ingenic_recover_bus;
+				i2c->adap.bus_recovery_info = &i2c->rinfo;
+			}
+		}
+	}
 
 	ret = i2c_add_numbered_adapter(&i2c->adap);
 	if (ret < 0) {

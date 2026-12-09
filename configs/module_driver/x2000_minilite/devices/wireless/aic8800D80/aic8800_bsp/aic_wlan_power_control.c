@@ -8,7 +8,7 @@
  *   - Module enable:    PE02 (GPIO_PE(2), WL_REG_ON, active-HIGH 1.8V)
  *
  * Power-on sequence:
- *   PB01 HIGH -> msleep(20) -> PE02 HIGH -> msleep(50) -> ingenic_mmc_manual_detect(1, 1)
+ *   PB01 HIGH -> msleep(20) -> PE02 HIGH -> msleep(80) -> ingenic_mmc_manual_detect(1, 1)
  * Power-off sequence (fully idempotent for aicsdio.c err1->err0 double-call & S60WiFi stop/start):
  *   ingenic_mmc_manual_detect(1, 0) -> msleep(50) -> PE02 LOW -> msleep(10) -> PB01 LOW
  *
@@ -208,13 +208,13 @@ int aic_wlan_power_on(int flag)
 		gpio_set_value(active_reg_on_gpio, 0);
 		msleep(10);
 		gpio_set_value(active_reg_on_gpio, 1);
-		msleep(50);
+		msleep(80);
 		is_powered = true;
 		break;
 
 	case NORMAL:
 	default:
-		/* Ensure clean cold power-on sequence: PB01(3.3V) -> 20ms -> PE02(WL_REG_ON) -> 50ms -> MSC1 */
+		/* Ensure clean cold power-on sequence: PB01(3.3V) -> 20ms -> PE02(WL_REG_ON) -> 80ms -> MSC1 */
 		if (is_powered || sdio_attached) {
 			aic_wlan_power_down_locked(true);
 			msleep(20);
@@ -223,7 +223,7 @@ int aic_wlan_power_on(int flag)
 		gpio_set_value(active_pwr_gpio, 1);
 		msleep(20);
 		gpio_set_value(active_reg_on_gpio, 1);
-		msleep(50);
+		msleep(80);
 		is_powered = true;
 		ingenic_mmc_manual_detect(active_mmc_num, 1);
 		sdio_attached = true;
