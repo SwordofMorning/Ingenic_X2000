@@ -14,6 +14,7 @@
 #include <linux/videodev2.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <media/v4l2-dev.h>
 #include <media/v4l2-event.h>
@@ -177,7 +178,7 @@ uvc_v4l2_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	if (ret < 0)
 		return ret;
 
-	schedule_work(&video->pump);
+	queue_work(system_highpri_wq, &video->pump);
 
 	return ret;
 }

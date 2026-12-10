@@ -21,6 +21,7 @@
 #include <linux/vmalloc.h>
 #include <linux/sched.h>
 #include <linux/ioctl.h>
+#include <linux/uaccess.h>
 #include <common.h>
 #include <soc/base.h>
 
@@ -159,9 +160,10 @@ static int wb_format(enum fb_fmt format)
 
 static void init_writeback_desc(struct fb_layer_mixer_dev *dev)
 {
-
     struct lcdc_frame *frame = &dev->frame;
     struct framedesc *desc = frame->framedesc;
+
+    memset(desc, 0, sizeof(*desc));
 
     desc->FrameCfgAddr = virt_to_phys(desc);
 
@@ -187,7 +189,7 @@ static void init_writeback_desc(struct fb_layer_mixer_dev *dev)
     desc->InterruptControl = 0;
     set_bit_field(&desc->InterruptControl, f_EOW_MSK, 1);
 
-    m_cache_sync_write(frame->framedesc, sizeof(frame->framedesc));
+    m_cache_sync_write(frame->framedesc, sizeof(*frame->framedesc));
 }
 
 static void config_writeback_desc(struct fb_layer_mixer_dev *dev)
@@ -204,7 +206,7 @@ static void config_writeback_desc(struct fb_layer_mixer_dev *dev)
     desc->WritebackBufferAddr = virt_to_phys(dev->mixer_cfg.dst_mem);
     desc->WritebackStride = dev->mixer_cfg.wb_stride ? dev->mixer_cfg.wb_stride : dev->mixer_cfg.xres;
 
-    m_cache_sync_write(frame->framedesc, sizeof(frame->framedesc));
+    m_cache_sync_write(frame->framedesc, sizeof(*frame->framedesc));
 }
 
 static void fb_layer_mixer_enable(void)
@@ -224,7 +226,7 @@ static void fb_layer_mixer_disable(void)
 
     layer_mixer.is_enable = 0;
 
-    clk_disable(layer_mixer.clk);
+    clk_disable_unprepare(layer_mixer.clk);
 }
 
 static irqreturn_t fb_layer_mixer_irq_handler(int irq, void *data)
@@ -232,8 +234,9 @@ static irqreturn_t fb_layer_mixer_irq_handler(int irq, void *data)
     unsigned long flags = dpu_read(INT_FLAG);
 
     if (get_bit_field(&flags, WDMA_END)) {
-        layer_mixer.frame_state = State_writeback_end;
         dpu_write(CLR_ST, bit_field_val(CLR_WDMA_END, 1));
+        WRITE_ONCE(layer_mixer.frame_state, State_writeback_end);
+        smp_wmb();
         wake_up_all(&waiter);
         return IRQ_HANDLED;
     }
@@ -273,7 +276,11 @@ struct fb_layer_mixer_dev *fb_layer_mixer_create(struct device *dev)
 
     int i = 0;
 
-    struct fb_layer_mixer_dev *mixer = kmalloc(sizeof(struct fb_layer_mixer_dev), GFP_KERNEL);
+    struct fb_layer_mixer_dev *mixer = kzalloc(sizeof(struct fb_layer_mixer_dev), GFP_KERNEL);
+    if (!mixer) {
+        mutex_unlock(&lock);
+        return NULL;
+    }
     mixer->dev = dev;
     mixer->frame.framedesc = m_dma_alloc_coherent(dev, sizeof(struct framedesc));
 
@@ -350,14 +357,17 @@ void fb_layer_mixer_work_out_one_frame(struct fb_layer_mixer_dev *mixer)
 
     fast_iob();
 
-    dpu_write(FRM_CFG_ADDR, virt_to_phys(frame->framedesc));
+    WRITE_ONCE(layer_mixer.frame_state, State_writeback_start);
+    smp_wmb();
 
-    layer_mixer.frame_state = State_writeback_start;
+    dpu_write(FRM_CFG_ADDR, virt_to_phys(frame->framedesc));
     dpu_start_composer();
 
-    wait_event_timeout(waiter, layer_mixer.frame_state == State_writeback_end, 300);
-    if (layer_mixer.frame_state != State_writeback_end)
-        printk(KERN_ERR "frame write back timeout %d\n", layer_mixer.frame_state);
+    wait_event_timeout(waiter,
+        READ_ONCE(layer_mixer.frame_state) == State_writeback_end,
+        msecs_to_jiffies(300));
+    if (READ_ONCE(layer_mixer.frame_state) != State_writeback_end)
+        printk(KERN_ERR "frame write back timeout %d\n", READ_ONCE(layer_mixer.frame_state));
 
     mutex_unlock(&lock);
 }
@@ -409,12 +419,12 @@ static long fb_layer_mixer_ioctl(struct file *file, unsigned int cmd, unsigned l
 {
     struct fb_layer_mixer_dev *mixer = (struct fb_layer_mixer_dev *)file->private_data;
     struct fb_layer_mixer_output_cfg mixer_cfg;
-    struct fb_layer_mixer_layer *layer;
+    struct fb_layer_mixer_layer layer;
 
     switch (cmd) {
     case CMD_SET_OUTPUT_FRAME :
-        if (copy_from_user(&mixer_cfg, (struct fb_layer_mixer_output_cfg *)arg, sizeof(struct fb_layer_mixer_output_cfg)))
-            return -EINVAL;
+        if (copy_from_user(&mixer_cfg, (void __user *)arg, sizeof(struct fb_layer_mixer_output_cfg)))
+            return -EFAULT;
 
         if (mixer_cfg.dst_mem >= (void *)(512*1024*1024) || !mixer_cfg.dst_mem) {
             printk(KERN_ERR "fb_layer_mixer: dst_mem must be phyaddr : %p\n", mixer_cfg.dst_mem);
@@ -436,12 +446,18 @@ static long fb_layer_mixer_ioctl(struct file *file, unsigned int cmd, unsigned l
         fb_layer_mixer_set_output_frame(mixer, &mixer_cfg);
         break;
 
-    case CMD_SET_INPUT_LAYER :
-        layer = (struct fb_layer_mixer_layer *)arg;
-        if (!layer)
-            return -EINVAL;
+    case CMD_SET_INPUT_LAYER : {
+        struct lcdc_layer *user_cfg;
+        struct lcdc_layer *cfg;
 
-        struct lcdc_layer *user_cfg = &layer->cfg;
+        if (copy_from_user(&layer, (void __user *)arg, sizeof(layer)))
+            return -EFAULT;
+        if (layer.layer_id < 0 || layer.layer_id >= 4) {
+            printk(KERN_ERR "fb_layer_mixer: invalid layer_id: %d\n", layer.layer_id);
+            return -EINVAL;
+        }
+
+        user_cfg = &layer.cfg;
 
         if (user_cfg->layer_order > lcdc_layer_3) {
             printk(KERN_ERR "fb_layer_mixer: invalid order: %d\n", user_cfg->layer_order);
@@ -493,7 +509,7 @@ static long fb_layer_mixer_ioctl(struct file *file, unsigned int cmd, unsigned l
 
         mutex_lock(&lock);
 
-        struct lcdc_layer *cfg = &mixer->layer_cfg[layer->layer_id];
+        cfg = &mixer->layer_cfg[layer.layer_id];
         *cfg = *user_cfg;
 
         if (cfg->fb_fmt < fb_fmt_NV12) {
@@ -505,8 +521,9 @@ static long fb_layer_mixer_ioctl(struct file *file, unsigned int cmd, unsigned l
 
         mutex_unlock(&lock);
 
-        fb_layer_mixer_set_input_layer(mixer, layer->layer_id, cfg);
+        fb_layer_mixer_set_input_layer(mixer, layer.layer_id, cfg);
         break;
+    }
 
     case CMD_WORK_OUT :
         fb_layer_mixer_work_out_one_frame(mixer);

@@ -6,10 +6,16 @@
  *   - Strictly 960x720 (960p) output: MJPEG (bFormatIndex=1) and optional
  *     H.264 FRAMEBASED (bFormatIndex=2), hardware-encoded via Ingenic Helix
  *     VPU (/dev/video1) using /dev/rmem_manager SMP-coherent NV12 buffers.
- *   - Zero-hardware-dependency animated test patterns (colorbar, stripe,
- *     checker, border, cross, solid) with live 5x7 HUD + bouncing target,
- *     boot logo JPEG decode (/dev/mmcblk0p3 -> /usr/share/logo.jpg -> /logo.jpg),
- *     and live OLED /dev/fb2 framebuffer mirroring via fixed MIPS MSA CSC.
+ *   - Default `--source auto`: automatically mirrors the live DSI display
+ *     output — hardware DPU composite writeback `/dev/fb3` (VO L0/L1 + UI L2)
+ *     when `SRDMA_DISPLAY` is active, or live OLED `/dev/fb2` (tracking
+ *     double-buffer `yoffset` flips with SMP cache sync) when `SRDMA` is off,
+ *     with zero synthetic HUD clutter and lazy open/close on STREAMON/STREAMOFF
+ *     so `seeya049/mode` switching is never blocked while UVC is idle.
+ *   - Live `SIGHUP` + `/tmp/run/uvc_source` source hot-switching without
+ *     closing g_uvc or dropping the active USB stream, plus animated test
+ *     patterns (`colorbar`, `stripe`, `checker`, `border`, `cross`, `solid`)
+ *     and boot logo JPEG decode.
  *   - Plug-and-play composite RNDIS+UVC safe: pre-initializes all heavy
  *     resources before open(g_uvc) (which asserts USB D+ pull-up), queries
  *     dynamic VC/VS interface IDs via UVCIOC_GET_INTF_CONTROL_STREAMING,
@@ -106,6 +112,16 @@ struct rmem_alloc_data {
 #define RMEM_CACHE_MEM_TO_DEV	1UL
 
 /* --------------------------------------------------------------------------
+ * Ingenic soc_fb (jzfb.c) SRDMA Writeback & SMP Cache Sync UAPI
+ * -------------------------------------------------------------------------- */
+#ifndef CMD_get_wb_index
+#define CMD_get_wb_index	_IOR('i', 84, int)
+#endif
+#ifndef CMD_sync_cache
+#define CMD_sync_cache		_IOW('i', 85, unsigned int)
+#endif
+
+/* --------------------------------------------------------------------------
  * Fixed 960p Constants & Limits
  * -------------------------------------------------------------------------- */
 #define UVC_WIDTH		960U
@@ -118,7 +134,7 @@ struct rmem_alloc_data {
 
 #define UVC_MJPEG_MAX_FRAME	(UVC_WIDTH * UVC_HEIGHT * 2U) /* 1,382,400 B */
 #define UVC_H264_MAX_FRAME	(UVC_WIDTH * UVC_HEIGHT * 3U / 4U) /* 518,400 B */
-#define UVC_NUM_BUFS		3U
+#define UVC_NUM_BUFS		4U
 
 #define UVC_INTERVAL_30FPS	333333U /* 100 ns units */
 #define UVC_INTERVAL_25FPS	400000U /* 100 ns units */
@@ -129,8 +145,13 @@ struct rmem_alloc_data {
 #define LOGO_READ_CHUNK_BYTES	(256U * 1024U)
 
 #define DEFAULT_FB_DEV		"/dev/fb2"
+#define DEFAULT_WB_DEV		"/dev/fb3"
 #define DEFAULT_VENC_DEV	"/dev/video1"
 #define DEFAULT_RMEM_DEV	"/dev/rmem_manager"
+#define UVC_SOURCE_FILE		"/tmp/run/uvc_source"
+#define UVC_ACTIVE_SOURCE_FILE	"/tmp/run/uvc_active_source"
+#define SRDMA_ENABLE_PARAM	"/sys/module/soc_fb/parameters/srdma_enable"
+#define SRDMA_FRAMES_PARAM	"/sys/module/soc_fb/parameters/srdma_frames"
 
 #define ARRAY_SIZE(a)		(sizeof(a) / sizeof((a)[0]))
 
@@ -138,9 +159,11 @@ struct rmem_alloc_data {
  * Types
  * -------------------------------------------------------------------------- */
 enum source_mode {
-	SRC_PATTERN = 0,
-	SRC_LOGO,
+	SRC_AUTO = 0,
+	SRC_WB,
 	SRC_FB2,
+	SRC_LOGO,
+	SRC_PATTERN,
 };
 
 enum pattern_type {
@@ -162,6 +185,7 @@ struct app_config {
 	char uvc_dev[PATH_MAX];
 	char venc_dev[PATH_MAX];
 	char fb_dev[PATH_MAX];
+	char wb_dev[PATH_MAX];
 	uint32_t fps;
 	uint32_t bitrate;
 	uint32_t quality;
@@ -171,9 +195,11 @@ struct app_config {
 	bool quiet;
 	bool status_only;
 	bool no_hud;
+	bool force_hud;
 	bool is_static;
 	bool hud_set_explicit;
 	bool static_set_explicit;
+	bool source_set_explicit;
 };
 
 struct rmem_buf {
@@ -206,11 +232,15 @@ struct fb_source {
 	int fd;
 	uint8_t *map;
 	size_t map_len;
+	size_t frame_bytes;
+	uint32_t num_frames;
 	uint32_t xres;
 	uint32_t yres;
 	uint32_t bpp;
 	uint32_t line_length;
+	bool is_wb;
 	bool ready;
+	char dev_path[PATH_MAX];
 };
 
 struct anim_state {
@@ -273,20 +303,30 @@ struct uvc_app {
 	uint64_t session_bytes;
 	uint64_t start_ns;
 	uint64_t last_stat_ns;
+	uint64_t last_probe_ns;
 	uint64_t last_stat_frames;
 	uint64_t last_stat_bytes;
 	double measured_fps;
+	bool logo_loaded;
+	char active_source_desc[128];
 };
 
 /* --------------------------------------------------------------------------
  * Globals & Signal Handling
  * -------------------------------------------------------------------------- */
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_reload_source = 0;
 
 static void on_signal(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+static void on_sighup(int sig)
+{
+	(void)sig;
+	g_reload_source = 1;
 }
 
 static uint64_t mono_ns(void)
@@ -1184,14 +1224,120 @@ static bool load_logo_into_fb(struct uvc_app *app)
 }
 
 /* --------------------------------------------------------------------------
- * /dev/fb2 Live Framebuffer Mirror Source
+ * /dev/fb3 (SRDMA Writeback) & /dev/fb2 Live Framebuffer Mirror Source
  * -------------------------------------------------------------------------- */
-static bool fb_source_open(struct fb_source *fb, const char *dev_path)
+static bool srdma_is_enabled(void)
+{
+	char val[64];
+
+	if (!read_text_file(SRDMA_ENABLE_PARAM, val, sizeof(val)))
+		return false;
+	if (strcmp(val, "1") != 0)
+		return false;
+	if (read_text_file(SRDMA_FRAMES_PARAM, val, sizeof(val))) {
+		if (strtoul(val, NULL, 0) == 0)
+			return false;
+	}
+	return true;
+}
+
+static bool discover_srdma_fb_dev(char *out, size_t out_len)
+{
+	char path[PATH_MAX];
+	char val[128];
+
+	/* 1) Primary: match fb_fix_screeninfo.id ("jzfb-srdma") in sysfs */
+	for (int i = 0; i < 8; i++) {
+		snprintf(path, sizeof(path), "/sys/class/graphics/fb%d/name", i);
+		if (read_text_file(path, val, sizeof(val)) &&
+		    strstr(val, "srdma") != NULL) {
+			snprintf(path, sizeof(path), "/dev/fb%d", i);
+			if (access(path, R_OK) == 0) {
+				snprintf(out, out_len, "%s", path);
+				return true;
+			}
+		}
+	}
+
+	/* 2) Fallback: match S10ko srdma_fb_dev() count of enabled layers 0..3 */
+	int idx = 0;
+	for (int l = 0; l < 4; l++) {
+		snprintf(path, sizeof(path),
+			 "/sys/module/soc_fb/parameters/layer%d_enable", l);
+		if (read_text_file(path, val, sizeof(val)) &&
+		    strcmp(val, "1") == 0)
+			idx++;
+	}
+	if (idx <= 0)
+		idx = 3;
+	snprintf(path, sizeof(path), "/dev/fb%d", idx);
+	if (access(path, R_OK) == 0) {
+		snprintf(out, out_len, "%s", path);
+		return true;
+	}
+	if (access(DEFAULT_WB_DEV, R_OK) == 0) {
+		snprintf(out, out_len, "%s", DEFAULT_WB_DEV);
+		return true;
+	}
+	return false;
+}
+
+static void write_active_source_file(struct uvc_app *app, const char *desc)
+{
+	FILE *fp;
+
+	if (!desc)
+		return;
+	if (strcmp(app->active_source_desc, desc) == 0)
+		return;
+	snprintf(app->active_source_desc, sizeof(app->active_source_desc),
+		 "%s", desc);
+	fp = fopen(UVC_ACTIVE_SOURCE_FILE, "w");
+	if (fp) {
+		fprintf(fp, "%s\n", desc);
+		fclose(fp);
+	}
+}
+
+static const char *pattern_name_str(enum pattern_type pat)
+{
+	switch (pat) {
+	case PAT_COLORBAR: return "colorbar";
+	case PAT_STRIPE:   return "stripe";
+	case PAT_CHECKER:  return "checker";
+	case PAT_BORDER:   return "border";
+	case PAT_CROSS:    return "cross";
+	case PAT_SOLID:    return "solid";
+	default:           return "colorbar";
+	}
+}
+
+static void fb_source_close(struct fb_source *fb)
+{
+	if (fb->map) {
+		munmap(fb->map, fb->map_len);
+		fb->map = NULL;
+	}
+	if (fb->fd >= 0) {
+		close(fb->fd);
+		fb->fd = -1;
+	}
+	fb->map_len = 0;
+	fb->frame_bytes = 0;
+	fb->num_frames = 0;
+	fb->is_wb = false;
+	fb->ready = false;
+	fb->dev_path[0] = '\0';
+}
+
+static bool fb_source_open(struct fb_source *fb, const char *dev_path, bool is_wb)
 {
 	struct fb_fix_screeninfo finfo;
 	struct fb_var_screeninfo vinfo;
+	size_t frame_bytes;
 
-	memset(fb, 0, sizeof(*fb));
+	fb_source_close(fb);
+
 	fb->fd = open(dev_path, O_RDONLY);
 	if (fb->fd < 0)
 		return false;
@@ -1203,12 +1349,14 @@ static bool fb_source_open(struct fb_source *fb, const char *dev_path)
 		return false;
 	}
 
-	if (vinfo.bits_per_pixel != 32 || vinfo.xres < UVC_WIDTH ||
-	    vinfo.yres < UVC_HEIGHT || finfo.smem_len < finfo.line_length * UVC_HEIGHT) {
+	frame_bytes = (size_t)vinfo.yres * (size_t)finfo.line_length;
+	if (vinfo.bits_per_pixel != 32 || vinfo.xres < 32 || vinfo.yres < 32 ||
+	    finfo.line_length < vinfo.xres * 4U || frame_bytes == 0 ||
+	    finfo.smem_len < frame_bytes) {
 		fprintf(stderr,
-			"[uvc_test] Unsupported fb %s geometry (%ux%u %ubpp stride=%u)\n",
+			"[uvc_test] Unsupported fb %s geometry (%ux%u %ubpp stride=%u smem=%u)\n",
 			dev_path, vinfo.xres, vinfo.yres, vinfo.bits_per_pixel,
-			finfo.line_length);
+			finfo.line_length, finfo.smem_len);
 		close(fb->fd);
 		fb->fd = -1;
 		return false;
@@ -1223,40 +1371,171 @@ static bool fb_source_open(struct fb_source *fb, const char *dev_path)
 	}
 
 	fb->map_len = finfo.smem_len;
+	fb->frame_bytes = frame_bytes;
+	fb->num_frames = (uint32_t)(finfo.smem_len / frame_bytes);
 	fb->xres = vinfo.xres;
 	fb->yres = vinfo.yres;
 	fb->bpp = vinfo.bits_per_pixel;
 	fb->line_length = finfo.line_length;
+	fb->is_wb = is_wb;
 	fb->ready = true;
+	snprintf(fb->dev_path, sizeof(fb->dev_path), "%s", dev_path);
 	return true;
 }
 
-static void fb_source_close(struct fb_source *fb)
+static const uint8_t *fb_source_active_ptr(struct fb_source *fb,
+					   uint32_t *stride_out,
+					   bool *io_err_out)
 {
-	if (fb->map) {
-		munmap(fb->map, fb->map_len);
-		fb->map = NULL;
-	}
-	if (fb->fd >= 0) {
-		close(fb->fd);
-		fb->fd = -1;
-	}
-	fb->ready = false;
-}
-
-static const uint8_t *fb_source_active_ptr(struct fb_source *fb, uint32_t *stride_out)
-{
-	struct fb_var_screeninfo vinfo;
 	size_t off = 0;
 
-	if (xioctl(fb->fd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
-		size_t cand = (size_t)vinfo.yoffset * fb->line_length;
-
-		if (cand + (size_t)UVC_HEIGHT * fb->line_length <= fb->map_len)
-			off = cand;
+	if (io_err_out)
+		*io_err_out = false;
+	if (!fb->ready || fb->fd < 0 || !fb->map) {
+		if (io_err_out)
+			*io_err_out = true;
+		return NULL;
 	}
+
+	if (fb->is_wb) {
+		int wb_idx = 0;
+
+		if (xioctl(fb->fd, CMD_get_wb_index, &wb_idx) < 0) {
+			if (errno == ENODEV || errno == EBADF) {
+				if (io_err_out)
+					*io_err_out = true;
+				return NULL;
+			}
+			wb_idx = 0;
+		}
+		if (wb_idx >= 0) {
+			size_t cand = (size_t)wb_idx * fb->frame_bytes;
+
+			if (cand + fb->frame_bytes <= fb->map_len)
+				off = cand;
+		}
+	} else {
+		struct fb_var_screeninfo vinfo;
+		unsigned int frm_idx = 0;
+
+		if (xioctl(fb->fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+			if (errno == ENODEV || errno == EBADF) {
+				if (io_err_out)
+					*io_err_out = true;
+				return NULL;
+			}
+		} else {
+			if (vinfo.xres != fb->xres || vinfo.yres != fb->yres) {
+				if (io_err_out)
+					*io_err_out = true;
+				return NULL;
+			}
+			size_t cand = (size_t)vinfo.yoffset * fb->line_length;
+
+			if (cand + fb->frame_bytes <= fb->map_len)
+				off = cand;
+			if (fb->yres > 0)
+				frm_idx = vinfo.yoffset / fb->yres;
+		}
+		/* SMP L1D sync across dual-core XBurst2 (<10 us); ignore on older kernels */
+		(void)xioctl(fb->fd, CMD_sync_cache, &frm_idx);
+	}
+
 	*stride_out = fb->line_length;
 	return fb->map + off;
+}
+
+static void uvc_attach_live_source(struct uvc_app *app)
+{
+	char want_dev[PATH_MAX] = "";
+	bool want_wb = false;
+	char desc[128];
+
+	if (app->cfg.source == SRC_PATTERN) {
+		fb_source_close(&app->fb);
+		snprintf(desc, sizeof(desc), "pattern:%s",
+			 pattern_name_str(app->cfg.pattern));
+		write_active_source_file(app, desc);
+		return;
+	}
+
+	if (app->cfg.source == SRC_LOGO) {
+		fb_source_close(&app->fb);
+		write_active_source_file(app, app->logo_loaded ? "logo" : "pattern:colorbar");
+		return;
+	}
+
+	if (app->cfg.source == SRC_AUTO) {
+		if (srdma_is_enabled()) {
+			if (app->cfg.wb_dev[0] && access(app->cfg.wb_dev, R_OK) == 0) {
+				snprintf(want_dev, sizeof(want_dev), "%s", app->cfg.wb_dev);
+				want_wb = true;
+			} else if (discover_srdma_fb_dev(want_dev, sizeof(want_dev))) {
+				want_wb = true;
+			}
+		}
+		if (!want_wb) {
+			snprintf(want_dev, sizeof(want_dev), "%s", app->cfg.fb_dev);
+			want_wb = false;
+		}
+	} else if (app->cfg.source == SRC_WB) {
+		if (app->cfg.wb_dev[0]) {
+			snprintf(want_dev, sizeof(want_dev), "%s", app->cfg.wb_dev);
+			want_wb = true;
+		} else if (discover_srdma_fb_dev(want_dev, sizeof(want_dev))) {
+			want_wb = true;
+		} else {
+			snprintf(want_dev, sizeof(want_dev), "%s", app->cfg.fb_dev);
+			want_wb = false;
+		}
+	} else { /* SRC_FB2 */
+		snprintf(want_dev, sizeof(want_dev), "%s", app->cfg.fb_dev);
+		want_wb = false;
+	}
+
+	if (app->fb.ready && app->fb.is_wb == want_wb &&
+	    strcmp(app->fb.dev_path, want_dev) == 0) {
+		return;
+	}
+
+	if (fb_source_open(&app->fb, want_dev, want_wb)) {
+		snprintf(desc, sizeof(desc), "%s:%.*s",
+			 want_wb ? "wb" : "fb2",
+			 (int)(sizeof(desc) - 8), want_dev);
+		if (!app->cfg.quiet) {
+			fprintf(stderr,
+				"[uvc_test] Mirroring live %s %s (%ux%u %ubpp, %u bufs)\n",
+				want_wb ? "SRDMA writeback" : "DSI framebuffer",
+				want_dev, app->fb.xres, app->fb.yres,
+				app->fb.bpp, app->fb.num_frames);
+		}
+		write_active_source_file(app, desc);
+		return;
+	}
+
+	/* If SRDMA writeback failed in auto/wb mode, fall back cleanly to /dev/fb2 */
+	if (want_wb && strcmp(want_dev, app->cfg.fb_dev) != 0 &&
+	    fb_source_open(&app->fb, app->cfg.fb_dev, false)) {
+		snprintf(desc, sizeof(desc), "fb2:%.*s",
+			 (int)(sizeof(desc) - 8), app->cfg.fb_dev);
+		if (!app->cfg.quiet) {
+			fprintf(stderr,
+				"[uvc_test] SRDMA %s unavailable; mirroring %s (%ux%u %ubpp)\n",
+				want_dev, app->cfg.fb_dev, app->fb.xres,
+				app->fb.yres, app->fb.bpp);
+		}
+		write_active_source_file(app, desc);
+		return;
+	}
+
+	/* Final fallback: render colorbar pattern without failing the UVC stream */
+	fb_source_close(&app->fb);
+	if (!app->cfg.quiet) {
+		fprintf(stderr,
+			"[uvc_test] WARN: cannot open %s (%s); falling back to colorbar\n",
+			want_dev, strerror(errno));
+	}
+	write_active_source_file(app, "pattern:colorbar(fallback)");
 }
 
 /* --------------------------------------------------------------------------
@@ -1682,11 +1961,26 @@ static bool venc_encode_nv12(struct uvc_app *app, bool force_idr,
 
 	*bs_out = (const uint8_t *)v->cap_va;
 	*bs_len_out = cap_planes[0].bytesused;
-	return (*bs_len_out > 0 && *bs_len_out <= v->cap_len);
+	if (*bs_len_out == 0 || *bs_len_out > v->cap_len)
+		return false;
+	if (v->fourcc == V4L2_PIX_FMT_JPEG) {
+		const uint8_t *jp = *bs_out;
+		uint32_t jl = *bs_len_out;
+
+		if (jl < 4 || jp[0] != 0xFF || jp[1] != 0xD8 ||
+		    jp[jl - 2] != 0xFF || jp[jl - 1] != 0xD9) {
+			fprintf(stderr,
+				"[uvc_test] WARN: malformed Helix JPEG (len=%u head=%02x%02x tail=%02x%02x)\n",
+				jl, jl >= 2 ? jp[0] : 0, jl >= 2 ? jp[1] : 0,
+				jl >= 2 ? jp[jl - 2] : 0, jl >= 2 ? jp[jl - 1] : 0);
+			return false;
+		}
+	}
+	return true;
 }
 
 /* --------------------------------------------------------------------------
- * Frame Composition (Animated Pattern / Logo / Live /dev/fb2 -> NV12)
+ * Frame Composition (Live DSI /dev/fb3 & /dev/fb2 Mirror / Logo / Pattern -> NV12)
  * -------------------------------------------------------------------------- */
 #define ANIM_BOX_SIZE		48
 #define ANIM_MIN_X		24
@@ -1701,20 +1995,91 @@ static bool venc_encode_nv12(struct uvc_app *app, bool force_idr,
 #define HUD_W			(UVC_WIDTH - 32U)
 #define HUD_H			36U
 
-static void render_frame_to_nv12(struct uvc_app *app, uint8_t *dst_y, uint8_t *dst_uv)
+static void scale_xrgb_to_uvc(const uint8_t *src, uint32_t src_w,
+			      uint32_t src_h, uint32_t src_stride,
+			      uint8_t *dst)
 {
-	if (app->cfg.source == SRC_FB2 && app->fb.ready) {
-		uint32_t fb_stride = 0;
-		const uint8_t *fb_ptr = fb_source_active_ptr(&app->fb, &fb_stride);
-
-		csc_xrgb8888_to_nv12(fb_ptr, fb_stride,
-				     dst_y, UVC_WIDTH,
-				     dst_uv, UVC_WIDTH,
-				     UVC_WIDTH, UVC_HEIGHT);
+	if (src_w == UVC_WIDTH && src_h == UVC_HEIGHT) {
+		for (uint32_t y = 0; y < UVC_HEIGHT; y++) {
+			memcpy(dst + (size_t)y * UVC_STRIDE_RGBA,
+			       src + (size_t)y * src_stride,
+			       UVC_STRIDE_RGBA);
+		}
 		return;
 	}
 
-	/* Pattern or Logo mode on work_fb (dirty-rect restore from base_fb) */
+	for (uint32_t dy = 0; dy < UVC_HEIGHT; dy++) {
+		uint32_t sy = (uint32_t)(((uint64_t)dy * src_h) / UVC_HEIGHT);
+		const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * src_stride);
+		uint32_t *drow = (uint32_t *)(dst + (size_t)dy * UVC_STRIDE_RGBA);
+
+		for (uint32_t dx = 0; dx < UVC_WIDTH; dx++) {
+			uint32_t sx = (uint32_t)(((uint64_t)dx * src_w) / UVC_WIDTH);
+
+			drow[dx] = srow[sx];
+		}
+	}
+}
+
+static void draw_hud_overlay(struct uvc_app *app, const char *tag)
+{
+	char hud[128];
+	const char *codec = (app->negotiated_fcc == V4L2_PIX_FMT_H264) ?
+			    "H264" : "MJPEG";
+	double disp_fps = (app->measured_fps > 0.5) ? app->measured_fps :
+			  (10000000.0 / (double)app->negotiated_interval);
+
+	snprintf(hud, sizeof(hud),
+		 "X2000 %s 960X720 %s %4.1fFPS F:%06" PRIu64,
+		 tag, codec, disp_fps, app->frame_count);
+	fb_darken_rect(app->work_fb, HUD_X, HUD_Y, HUD_W, HUD_H);
+	fb_draw_hline(app->work_fb, HUD_X, HUD_X + HUD_W - 1, HUD_Y,
+		      120, 220, 255);
+	fb_draw_text(app->work_fb, HUD_X + 14U, HUD_Y + 11U, hud, 2U,
+		     255, 255, 255);
+}
+
+static void render_frame_to_nv12(struct uvc_app *app, uint8_t *dst_y, uint8_t *dst_uv)
+{
+	if ((app->cfg.source == SRC_AUTO || app->cfg.source == SRC_WB ||
+	     app->cfg.source == SRC_FB2) && app->fb.ready) {
+		uint32_t fb_stride = 0;
+		bool io_err = false;
+		const uint8_t *fb_ptr = fb_source_active_ptr(&app->fb, &fb_stride, &io_err);
+
+		if (io_err || !fb_ptr) {
+			/* FB device disappeared or re-inited; re-probe cleanly */
+			fb_source_close(&app->fb);
+			uvc_attach_live_source(app);
+			if (app->fb.ready)
+				fb_ptr = fb_source_active_ptr(&app->fb, &fb_stride, &io_err);
+		}
+
+		if (app->fb.ready && fb_ptr && !io_err) {
+			if (!app->cfg.force_hud &&
+			    app->fb.xres == UVC_WIDTH &&
+			    app->fb.yres == UVC_HEIGHT) {
+				/* Zero-copy clean mirror fast path (no HUD / animation) */
+				csc_xrgb8888_to_nv12(fb_ptr, fb_stride,
+						     dst_y, UVC_WIDTH,
+						     dst_uv, UVC_WIDTH,
+						     UVC_WIDTH, UVC_HEIGHT);
+				return;
+			}
+			scale_xrgb_to_uvc(fb_ptr, app->fb.xres, app->fb.yres,
+					  fb_stride, app->work_fb);
+			if (app->cfg.force_hud)
+				draw_hud_overlay(app, app->fb.is_wb ? "WB" : "FB2");
+			app->anim.prev_valid = false;
+			csc_xrgb8888_to_nv12(app->work_fb, UVC_STRIDE_RGBA,
+					     dst_y, UVC_WIDTH,
+					     dst_uv, UVC_WIDTH,
+					     UVC_WIDTH, UVC_HEIGHT);
+			return;
+		}
+	}
+
+	/* Pattern or Logo mode (or fallback pattern) on work_fb */
 	if (app->anim.prev_valid) {
 		fb_copy_rect(app->work_fb, app->base_fb,
 			     (uint32_t)app->anim.prev_box_x,
@@ -1787,20 +2152,7 @@ static void render_frame_to_nv12(struct uvc_app *app, uint8_t *dst_y, uint8_t *d
 	}
 
 	if (!app->cfg.no_hud) {
-		char hud[128];
-		const char *codec = (app->negotiated_fcc == V4L2_PIX_FMT_H264) ?
-				    "H264" : "MJPEG";
-		double disp_fps = (app->measured_fps > 0.5) ? app->measured_fps :
-				  (10000000.0 / (double)app->negotiated_interval);
-
-		snprintf(hud, sizeof(hud),
-			 "X2000 UVC 960X720 %s %4.1fFPS F:%06" PRIu64,
-			 codec, disp_fps, app->frame_count);
-		fb_darken_rect(app->work_fb, HUD_X, HUD_Y, HUD_W, HUD_H);
-		fb_draw_hline(app->work_fb, HUD_X, HUD_X + HUD_W - 1, HUD_Y,
-			      120, 220, 255);
-		fb_draw_text(app->work_fb, HUD_X + 14U, HUD_Y + 11U, hud, 2U,
-			     255, 255, 255);
+		draw_hud_overlay(app, "UVC");
 		app->anim.prev_valid = true;
 	}
 
@@ -1943,6 +2295,13 @@ static void uvc_stream_stop(struct uvc_app *app)
 
 	venc_stop(&app->venc);
 
+	/*
+	 * Non-intrusive display sharing: immediately close /dev/fb2 or /dev/fb3
+	 * whenever UVC is idle so jzfb_get_open_count() returns to 0 and
+	 * seeya049/mode or S10ko switch-srdma can reinit display modes freely!
+	 */
+	fb_source_close(&app->fb);
+
 	if (app->streaming && !app->cfg.quiet) {
 		fprintf(stderr,
 			"[uvc_test] Stream stopped (sent %" PRIu64 " frames, %" PRIu64 " KiB)\n",
@@ -1950,6 +2309,7 @@ static void uvc_stream_stop(struct uvc_app *app)
 	}
 	app->streaming = false;
 	app->pending_buf_idx = -1;
+	write_active_source_file(app, "idle");
 }
 
 static bool uvc_stream_start(struct uvc_app *app)
@@ -1963,6 +2323,10 @@ static bool uvc_stream_start(struct uvc_app *app)
 
 	if (app->streaming)
 		uvc_stream_stop(app);
+
+	/* 0) Attach live DSI framebuffer (/dev/fb3 SRDMA or /dev/fb2) on demand */
+	uvc_attach_live_source(app);
+	app->last_probe_ns = mono_ns();
 
 	/* 1) Configure UVC V4L2 OUTPUT format */
 	memset(&fmt, 0, sizeof(fmt));
@@ -2479,8 +2843,12 @@ static int run_status(struct app_config *cfg)
 	char uvc_dev[PATH_MAX] = "";
 	char venc_dev[PATH_MAX] = "";
 	char gadget_dir[PATH_MAX] = "";
+	char wb_dev[PATH_MAX] = "";
+	char src_cfg[128] = "";
+	char src_act[128] = "";
 	uint32_t maxpkt = 1024;
 	bool has_h264 = false;
+	bool srdma_on = srdma_is_enabled();
 
 	if (cfg->uvc_dev[0])
 		snprintf(uvc_dev, sizeof(uvc_dev), "%s", cfg->uvc_dev);
@@ -2492,7 +2860,14 @@ static int run_status(struct app_config *cfg)
 	else
 		discover_venc_dev(venc_dev, sizeof(venc_dev));
 
+	if (cfg->wb_dev[0])
+		snprintf(wb_dev, sizeof(wb_dev), "%s", cfg->wb_dev);
+	else
+		discover_srdma_fb_dev(wb_dev, sizeof(wb_dev));
+
 	probe_configfs_uvc(&maxpkt, &has_h264, gadget_dir, sizeof(gadget_dir));
+	(void)read_text_file(UVC_SOURCE_FILE, src_cfg, sizeof(src_cfg));
+	(void)read_text_file(UVC_ACTIVE_SOURCE_FILE, src_act, sizeof(src_act));
 
 	printf("uvc_test status (960x720 only):\n");
 	printf("  UVC gadget node : %s\n", uvc_dev[0] ? uvc_dev : "(not bound)");
@@ -2504,13 +2879,19 @@ static int run_status(struct app_config *cfg)
 	       access(venc_dev, R_OK | W_OK) == 0 ? "ready" : "missing");
 	printf("  rmem_manager    : %s (%s)\n", DEFAULT_RMEM_DEV,
 	       access(DEFAULT_RMEM_DEV, R_OK | W_OK) == 0 ? "ready" : "missing");
+	printf("  SRDMA writeback : %s (srdma_enable=%d, node=%s)\n",
+	       (srdma_on && wb_dev[0]) ? "ACTIVE" : "inactive",
+	       srdma_on ? 1 : 0, wb_dev[0] ? wb_dev : "absent");
 	printf("  OLED fb2 node   : %s (%s)\n", cfg->fb_dev,
 	       access(cfg->fb_dev, R_OK) == 0 ? "ready" : "missing");
+	printf("  Source file     : %s (%s)\n", UVC_SOURCE_FILE,
+	       src_cfg[0] ? src_cfg : "default=auto");
+	printf("  Active source   : %s\n", src_act[0] ? src_act : "(not running)");
 	return 0;
 }
 
 /* --------------------------------------------------------------------------
- * CLI Argument Parsing
+ * CLI Argument & Live Source Spec Parsing
  * -------------------------------------------------------------------------- */
 static void print_usage(const char *prog)
 {
@@ -2519,17 +2900,22 @@ static void print_usage(const char *prog)
 	       "X2000H Mini-Lite standalone 960p (960x720) UVC gadget daemon & test tool.\n"
 	       "\n"
 	       "Source & Pattern Options:\n"
-	       "  --source <pattern|logo|fb2>   Frame source (default: pattern)\n"
-	       "  -p, --pattern <name>          Pattern: colorbar (default), stripe, checker,\n"
+	       "  --source <spec>               Frame source (default: auto):\n"
+	       "                                auto (SRDMA /dev/fb3 if active, else /dev/fb2),\n"
+	       "                                wb (/dev/fb3 DPU writeback), fb2 (/dev/fb2),\n"
+	       "                                logo, pattern[:colorbar|stripe|checker|border|cross|solid[:RRGGBB]]\n"
+	       "  -p, --pattern <name>          Pattern: colorbar, stripe, checker,\n"
 	       "                                border, cross, solid[:RRGGBB], logo\n"
 	       "  --logo-file <path>            Explicit JPEG path for --source logo\n"
+	       "  --hud                         Overlay 5x7 telemetry HUD even on live fb2/wb mirror\n"
 	       "  --no-hud                      Disable bottom 5x7 telemetry HUD overlay\n"
 	       "  --static                      Disable bouncing target & sweep animation\n"
 	       "\n"
 	       "Device & Encoder Options (Strictly 960x720):\n"
 	       "  --uvc-dev <path>              UVC gadget V4L2 node (default: auto g_uvc)\n"
 	       "  --venc-dev <path>             Helix VPU node (default: auto /dev/video1)\n"
-	       "  --fb-dev <path>               Framebuffer path for --source fb2 (default: /dev/fb2)\n"
+	       "  --fb-dev <path>               Framebuffer path for fb2 mirror (default: /dev/fb2)\n"
+	       "  --wb-dev <path>               SRDMA writeback fb path (default: auto /dev/fb3)\n"
 	       "  --fps <25|30>                 Preferred default FPS (default: 30; honors host)\n"
 	       "  --bitrate <bps>               H.264 target bitrate 100000..4000000 (default: 3000000)\n"
 	       "  --quality <0..2>              Helix JPEG quality 0=low 1=med 2=high (default: 2)\n"
@@ -2539,8 +2925,12 @@ static void print_usage(const char *prog)
 	       "Runtime Options:\n"
 	       "  -t, --time <sec>              Run duration in seconds (default: 0 = forever)\n"
 	       "  -q, --quiet                   Quiet mode (suppress periodic FPS telemetry)\n"
-	       "  -S, --status                  Print UVC/Helix/ConfigFS status and exit\n"
-	       "  -h, --help                    Show this help message\n",
+	       "  -S, --status                  Print UVC/Helix/ConfigFS/SRDMA status and exit\n"
+	       "  -h, --help                    Show this help message\n"
+	       "\n"
+	       "Live Hot-Switch:\n"
+	       "  Write a source spec into /tmp/run/uvc_source and send SIGHUP to switch\n"
+	       "  sources seamlessly without dropping the active USB UVC stream.\n",
 	       prog);
 }
 
@@ -2560,16 +2950,173 @@ static bool parse_solid_color(const char *s, uint8_t *r, uint8_t *g, uint8_t *b)
 	return true;
 }
 
+static bool parse_pattern_name(const char *name, enum source_mode *src_out,
+			       enum pattern_type *pat_out,
+			       uint8_t *r, uint8_t *g, uint8_t *b)
+{
+	if (!name || !*name)
+		return false;
+	if (strcasecmp(name, "colorbar") == 0 || strcasecmp(name, "bars") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_COLORBAR;
+		return true;
+	}
+	if (strcasecmp(name, "stripe") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_STRIPE;
+		return true;
+	}
+	if (strcasecmp(name, "checker") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_CHECKER;
+		return true;
+	}
+	if (strcasecmp(name, "border") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_BORDER;
+		return true;
+	}
+	if (strcasecmp(name, "cross") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_CROSS;
+		return true;
+	}
+	if (strcasecmp(name, "logo") == 0) {
+		*src_out = SRC_LOGO;
+		return true;
+	}
+	if (strncasecmp(name, "solid", 5) == 0 &&
+	    (name[5] == '\0' || name[5] == ':')) {
+		const char *hex = (name[5] == ':') ? name + 6 : "";
+
+		if (!parse_solid_color(hex, r, g, b))
+			return false;
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_SOLID;
+		return true;
+	}
+	return false;
+}
+
+static bool parse_source_spec(const char *spec, enum source_mode *src_out,
+			      enum pattern_type *pat_out,
+			      uint8_t *r, uint8_t *g, uint8_t *b)
+{
+	char buf[128];
+	size_t len;
+
+	if (!spec)
+		return false;
+	while (*spec && isspace((unsigned char)*spec))
+		spec++;
+	snprintf(buf, sizeof(buf), "%s", spec);
+	len = strlen(buf);
+	while (len > 0 && isspace((unsigned char)buf[len - 1]))
+		buf[--len] = '\0';
+	if (len == 0)
+		return false;
+
+	if (strcasecmp(buf, "auto") == 0) {
+		*src_out = SRC_AUTO;
+		return true;
+	}
+	if (strcasecmp(buf, "wb") == 0 || strcasecmp(buf, "srdma") == 0 ||
+	    strcasecmp(buf, "fb3") == 0) {
+		*src_out = SRC_WB;
+		return true;
+	}
+	if (strcasecmp(buf, "fb2") == 0 || strcasecmp(buf, "fb") == 0) {
+		*src_out = SRC_FB2;
+		return true;
+	}
+	if (strcasecmp(buf, "logo") == 0) {
+		*src_out = SRC_LOGO;
+		return true;
+	}
+	if (strcasecmp(buf, "pattern") == 0) {
+		*src_out = SRC_PATTERN;
+		*pat_out = PAT_COLORBAR;
+		return true;
+	}
+	if (strncasecmp(buf, "pattern:", 8) == 0) {
+		return parse_pattern_name(buf + 8, src_out, pat_out, r, g, b);
+	}
+	/* Also allow bare pattern names (colorbar, stripe, checker, etc.) */
+	return parse_pattern_name(buf, src_out, pat_out, r, g, b);
+}
+
+static void prepare_canvas_for_source(struct uvc_app *app)
+{
+	if (app->cfg.source == SRC_LOGO) {
+		app->logo_loaded = load_logo_into_fb(app);
+		if (!app->logo_loaded) {
+			fprintf(stderr,
+				"[uvc_test] WARN: boot logo not found, falling back to colorbar\n");
+			app->cfg.pattern = PAT_COLORBAR;
+			render_base_pattern(app);
+		}
+	} else {
+		/* Always keep pattern rendered in base_fb (used directly or as fallback) */
+		render_base_pattern(app);
+	}
+	memcpy(app->work_fb, app->base_fb, UVC_FB_BYTES);
+	app->anim.prev_valid = false;
+}
+
+static void apply_source_reload(struct uvc_app *app)
+{
+	char spec[128] = "";
+	enum source_mode new_src = SRC_AUTO;
+	enum pattern_type new_pat = PAT_COLORBAR;
+	uint8_t nr = app->cfg.solid_r;
+	uint8_t ng = app->cfg.solid_g;
+	uint8_t nb = app->cfg.solid_b;
+
+	if (!read_text_file(UVC_SOURCE_FILE, spec, sizeof(spec))) {
+		snprintf(spec, sizeof(spec), "auto");
+	}
+	if (!parse_source_spec(spec, &new_src, &new_pat, &nr, &ng, &nb)) {
+		fprintf(stderr,
+			"[uvc_test] WARN: ignoring invalid %s spec '%s'\n",
+			UVC_SOURCE_FILE, spec);
+		return;
+	}
+
+	app->cfg.source = new_src;
+	app->cfg.pattern = new_pat;
+	app->cfg.solid_r = nr;
+	app->cfg.solid_g = ng;
+	app->cfg.solid_b = nb;
+
+	prepare_canvas_for_source(app);
+
+	if (app->streaming) {
+		uvc_attach_live_source(app);
+		app->last_probe_ns = mono_ns();
+		if (app->negotiated_fcc == V4L2_PIX_FMT_H264)
+			app->force_idr = true;
+	} else {
+		fb_source_close(&app->fb);
+	}
+
+	if (!app->cfg.quiet) {
+		fprintf(stderr, "[uvc_test] Reloaded source -> '%s' (streaming=%s)\n",
+			spec, app->streaming ? "yes" : "no");
+	}
+}
+
 static bool parse_args(int argc, char **argv, struct app_config *cfg)
 {
 	enum {
 		OPT_SOURCE = 256,
 		OPT_LOGO_FILE,
+		OPT_HUD,
 		OPT_NO_HUD,
 		OPT_STATIC,
 		OPT_UVC_DEV,
 		OPT_VENC_DEV,
 		OPT_FB_DEV,
+		OPT_WB_DEV,
 		OPT_FPS,
 		OPT_BITRATE,
 		OPT_QUALITY,
@@ -2581,11 +3128,13 @@ static bool parse_args(int argc, char **argv, struct app_config *cfg)
 		{"source",    required_argument, NULL, OPT_SOURCE},
 		{"pattern",   required_argument, NULL, 'p'},
 		{"logo-file", required_argument, NULL, OPT_LOGO_FILE},
+		{"hud",       no_argument,       NULL, OPT_HUD},
 		{"no-hud",    no_argument,       NULL, OPT_NO_HUD},
 		{"static",    no_argument,       NULL, OPT_STATIC},
 		{"uvc-dev",   required_argument, NULL, OPT_UVC_DEV},
 		{"venc-dev",  required_argument, NULL, OPT_VENC_DEV},
 		{"fb-dev",    required_argument, NULL, OPT_FB_DEV},
+		{"wb-dev",    required_argument, NULL, OPT_WB_DEV},
 		{"fps",       required_argument, NULL, OPT_FPS},
 		{"bitrate",   required_argument, NULL, OPT_BITRATE},
 		{"quality",   required_argument, NULL, OPT_QUALITY},
@@ -2599,7 +3148,7 @@ static bool parse_args(int argc, char **argv, struct app_config *cfg)
 	};
 
 	memset(cfg, 0, sizeof(*cfg));
-	cfg->source = SRC_PATTERN;
+	cfg->source = SRC_AUTO;
 	cfg->pattern = PAT_COLORBAR;
 	cfg->solid_r = cfg->solid_g = cfg->solid_b = 255;
 	snprintf(cfg->fb_dev, sizeof(cfg->fb_dev), "%s", DEFAULT_FB_DEV);
@@ -2612,60 +3161,40 @@ static bool parse_args(int argc, char **argv, struct app_config *cfg)
 	while ((opt = getopt_long(argc, argv, "p:t:qSh", long_opts, NULL)) != -1) {
 		switch (opt) {
 		case OPT_SOURCE:
-			if (strcmp(optarg, "pattern") == 0) {
-				cfg->source = SRC_PATTERN;
-			} else if (strcmp(optarg, "logo") == 0) {
-				cfg->source = SRC_LOGO;
-			} else if (strcmp(optarg, "fb2") == 0 || strcmp(optarg, "fb") == 0) {
-				cfg->source = SRC_FB2;
-			} else {
-				fprintf(stderr, "Invalid --source '%s' (use pattern|logo|fb2)\n",
+			if (!parse_source_spec(optarg, &cfg->source, &cfg->pattern,
+					       &cfg->solid_r, &cfg->solid_g,
+					       &cfg->solid_b)) {
+				fprintf(stderr,
+					"Invalid --source '%s' (use auto|wb|fb2|logo|pattern[:name])\n",
 					optarg);
 				return false;
 			}
+			cfg->source_set_explicit = true;
 			break;
 
 		case 'p':
-			if (strcmp(optarg, "colorbar") == 0 || strcmp(optarg, "bars") == 0) {
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_COLORBAR;
-			} else if (strcmp(optarg, "stripe") == 0) {
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_STRIPE;
-			} else if (strcmp(optarg, "checker") == 0) {
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_CHECKER;
-			} else if (strcmp(optarg, "border") == 0) {
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_BORDER;
-			} else if (strcmp(optarg, "cross") == 0) {
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_CROSS;
-			} else if (strcmp(optarg, "logo") == 0) {
-				cfg->source = SRC_LOGO;
-			} else if (strncmp(optarg, "solid", 5) == 0) {
-				const char *hex = (optarg[5] == ':') ? optarg + 6 : "";
-
-				if (!parse_solid_color(hex, &cfg->solid_r,
-						       &cfg->solid_g, &cfg->solid_b)) {
-					fprintf(stderr, "Invalid solid color '%s' (use solid[:RRGGBB])\n",
-						optarg);
-					return false;
-				}
-				cfg->source = SRC_PATTERN;
-				cfg->pattern = PAT_SOLID;
-			} else {
+			if (!parse_pattern_name(optarg, &cfg->source, &cfg->pattern,
+						&cfg->solid_r, &cfg->solid_g,
+						&cfg->solid_b)) {
 				fprintf(stderr, "Invalid pattern '%s'\n", optarg);
 				return false;
 			}
+			cfg->source_set_explicit = true;
 			break;
 
 		case OPT_LOGO_FILE:
 			snprintf(cfg->logo_file, sizeof(cfg->logo_file), "%s", optarg);
 			break;
 
+		case OPT_HUD:
+			cfg->force_hud = true;
+			cfg->no_hud = false;
+			cfg->hud_set_explicit = true;
+			break;
+
 		case OPT_NO_HUD:
 			cfg->no_hud = true;
+			cfg->force_hud = false;
 			cfg->hud_set_explicit = true;
 			break;
 
@@ -2684,6 +3213,10 @@ static bool parse_args(int argc, char **argv, struct app_config *cfg)
 
 		case OPT_FB_DEV:
 			snprintf(cfg->fb_dev, sizeof(cfg->fb_dev), "%s", optarg);
+			break;
+
+		case OPT_WB_DEV:
+			snprintf(cfg->wb_dev, sizeof(cfg->wb_dev), "%s", optarg);
 			break;
 
 		case OPT_FPS: {
@@ -2792,9 +3325,19 @@ int main(int argc, char **argv)
 	if (app.cfg.status_only)
 		return run_status(&app.cfg);
 
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
-	signal(SIGPIPE, SIG_IGN);
+	{
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;
+		sa.sa_handler = on_signal;
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+		sa.sa_handler = on_sighup;
+		sigaction(SIGHUP, &sa, NULL);
+		signal(SIGPIPE, SIG_IGN);
+	}
 
 	/*
 	 * CRITICAL ORDERING: Perform ALL heavy initialization BEFORE open(uvc_dev)!
@@ -2815,7 +3358,7 @@ int main(int argc, char **argv)
 	}
 
 	if (!app.cfg.uvc_dev[0]) {
-		/* Wait up to 5 seconds for g_uvc node if launched concurrently with S35USB */
+		/* Wait up to 5 seconds for g_uvc node if launched concurrently with S85USB */
 		for (int tries = 0; tries < 50 && !g_stop; tries++) {
 			if (discover_uvc_dev_sysfs(app.cfg.uvc_dev, sizeof(app.cfg.uvc_dev)))
 				break;
@@ -2833,7 +3376,7 @@ int main(int argc, char **argv)
 			"[uvc_test] NOTE: /dev/rmem_manager unavailable, using Helix MMAP OUTPUT\n");
 	}
 
-	/* Initialize frame source */
+	/* Initialize 960x720 canvases; honor /tmp/run/uvc_source if no CLI source given */
 	app.base_fb = malloc(UVC_FB_BYTES);
 	app.work_fb = malloc(UVC_FB_BYTES);
 	if (!app.base_fb || !app.work_fb) {
@@ -2842,32 +3385,33 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	if (app.cfg.source == SRC_FB2) {
-		if (!fb_source_open(&app.fb, app.cfg.fb_dev)) {
-			fprintf(stderr,
-				"[uvc_test] WARN: cannot open %s (%s), falling back to colorbar\n",
-				app.cfg.fb_dev, strerror(errno));
-			app.cfg.source = SRC_PATTERN;
-			app.cfg.pattern = PAT_COLORBAR;
-		} else if (!app.cfg.quiet) {
-			fprintf(stderr, "[uvc_test] Mirroring live framebuffer %s (%ux%u %ubpp)\n",
-				app.cfg.fb_dev, app.fb.xres, app.fb.yres, app.fb.bpp);
+	if (!app.cfg.source_set_explicit) {
+		char spec[128] = "";
+
+		if (read_text_file(UVC_SOURCE_FILE, spec, sizeof(spec))) {
+			enum source_mode file_src = app.cfg.source;
+			enum pattern_type file_pat = app.cfg.pattern;
+			uint8_t fr = app.cfg.solid_r;
+			uint8_t fg = app.cfg.solid_g;
+			uint8_t fb = app.cfg.solid_b;
+
+			if (parse_source_spec(spec, &file_src, &file_pat, &fr, &fg, &fb)) {
+				app.cfg.source = file_src;
+				app.cfg.pattern = file_pat;
+				app.cfg.solid_r = fr;
+				app.cfg.solid_g = fg;
+				app.cfg.solid_b = fb;
+			}
 		}
 	}
 
-	if (app.cfg.source == SRC_LOGO) {
-		if (!load_logo_into_fb(&app)) {
-			fprintf(stderr,
-				"[uvc_test] WARN: boot logo not found, falling back to colorbar\n");
-			app.cfg.source = SRC_PATTERN;
-			app.cfg.pattern = PAT_COLORBAR;
-		}
-	}
-
-	if (app.cfg.source == SRC_PATTERN)
-		render_base_pattern(&app);
-
-	memcpy(app.work_fb, app.base_fb, UVC_FB_BYTES);
+	/*
+	 * Keep /dev/fb* CLOSED while idle (opened lazily in uvc_stream_start()
+	 * and closed in uvc_stream_stop()) so seeya049/mode & S10ko switch-srdma
+	 * see jzfb_get_open_count() == 0 whenever no PC host is actively viewing UVC!
+	 */
+	prepare_canvas_for_source(&app);
+	write_active_source_file(&app, "idle");
 	app.anim.box_x = 80;
 	app.anim.box_y = 340;
 	app.anim.box_vx = 7;
@@ -2934,11 +3478,25 @@ int main(int argc, char **argv)
 	uint64_t next_frame_ns = app.start_ns;
 
 	while (!g_stop) {
+		if (g_reload_source) {
+			g_reload_source = 0;
+			apply_source_reload(&app);
+		}
+
 		uint64_t now = mono_ns();
 
 		if (app.cfg.duration_sec > 0 &&
 		    now - app.start_ns >= (uint64_t)app.cfg.duration_sec * 1000000000ULL) {
 			break;
+		}
+
+		/* Re-check SRDMA / live framebuffer availability once per second while streaming */
+		if (app.streaming &&
+		    (app.cfg.source == SRC_AUTO || app.cfg.source == SRC_WB ||
+		     (app.cfg.source == SRC_FB2 && !app.fb.ready)) &&
+		    now - app.last_probe_ns >= 1000000000ULL) {
+			uvc_attach_live_source(&app);
+			app.last_probe_ns = now;
 		}
 
 		/* Periodic FPS telemetry while streaming */

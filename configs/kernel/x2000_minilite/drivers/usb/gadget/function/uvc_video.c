@@ -12,12 +12,21 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/video.h>
+#include <linux/workqueue.h>
 
 #include <media/v4l2-dev.h>
 
 #include "uvc.h"
 #include "uvc_queue.h"
 #include "uvc_video.h"
+
+/*
+ * Keep a shallow cushion of zero-length ISOC keepalive requests in-flight
+ * between video frames so DWC2's ISOC DDMA ring never drains or hits BNA
+ * during the ~26 ms inter-frame gap at 30 fps.
+ */
+#define UVCG_ISOC_ZERO_INFLIGHT_TARGET	16
+#define UVCG_ISOC_ZERO_INT_INTERVAL	4
 
 /* --------------------------------------------------------------------------
  * Video codecs
@@ -222,6 +231,7 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 	struct uvc_video *video = ureq->video;
 	struct uvc_video_queue *queue = &video->queue;
 	unsigned long flags;
+	bool requeue;
 
 	switch (req->status) {
 	case 0:
@@ -240,10 +250,14 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 
 	spin_lock_irqsave(&video->req_lock, flags);
+	if (video->req_inflight > 0)
+		video->req_inflight--;
 	list_add_tail(&req->list, &video->req_free);
+	requeue = video->is_enabled && (req->status == 0);
 	spin_unlock_irqrestore(&video->req_lock, flags);
 
-	schedule_work(&video->pump);
+	if (requeue)
+		queue_work(system_highpri_wq, &video->pump);
 }
 
 static int
@@ -340,20 +354,31 @@ static void uvcg_video_pump(struct work_struct *work)
 	struct usb_request *req;
 	struct uvc_buffer *buf;
 	unsigned long flags;
+	unsigned int inflight;
+	unsigned int zero_target;
+	bool req_free_empty;
+	bool is_isoc;
 	int ret;
+
+	zero_target = min_t(unsigned int, UVCG_ISOC_ZERO_INFLIGHT_TARGET,
+			    video->uvc_num_requests / 2);
 
 	while (1) {
 		/* Retrieve the first available USB request, protected by the
-		 * request lock.
+		 * request lock. Reserve the inflight slot before queueing so
+		 * completion on another CPU cannot race req_inflight.
 		 */
 		spin_lock_irqsave(&video->req_lock, flags);
-		if (list_empty(&video->req_free)) {
+		if (!video->is_enabled || list_empty(&video->req_free)) {
 			spin_unlock_irqrestore(&video->req_lock, flags);
 			return;
 		}
 		req = list_first_entry(&video->req_free, struct usb_request,
 					list);
 		list_del(&req->list);
+		req_free_empty = list_empty(&video->req_free);
+		inflight = video->req_inflight;
+		video->req_inflight++;
 		spin_unlock_irqrestore(&video->req_lock, flags);
 
 		/* Retrieve the first available video buffer and fill the
@@ -361,24 +386,50 @@ static void uvcg_video_pump(struct work_struct *work)
 		 */
 		spin_lock_irqsave(&queue->irqlock, flags);
 		buf = uvcg_queue_head(queue);
-		if (buf == NULL) {
-			spin_unlock_irqrestore(&queue->irqlock, flags);
-			break;
-		}
+		if (buf != NULL) {
+			video->encode(req, video, buf);
 
-		video->encode(req, video, buf);
-
-		/* With usb3 we have more requests. This will decrease the
-		 * interrupt load to a quarter but also catches the corner
-		 * cases, which needs to be handled */
-		if (list_empty(&video->req_free) ||
-		    buf->state == UVC_BUF_STATE_DONE ||
-		    !(video->req_int_count %
-		       DIV_ROUND_UP(video->uvc_num_requests, 4))) {
-			video->req_int_count = 0;
-			req->no_interrupt = 0;
+			/* With usb3 we have more requests. This will decrease the
+			 * interrupt load to a quarter but also catches the corner
+			 * cases, which needs to be handled
+			 */
+			if (req_free_empty ||
+			    buf->state == UVC_BUF_STATE_DONE ||
+			    !(video->req_int_count %
+			       DIV_ROUND_UP(video->uvc_num_requests, 4))) {
+				video->req_int_count = 0;
+				req->no_interrupt = 0;
+			} else {
+				req->no_interrupt = 1;
+			}
 		} else {
-			req->no_interrupt = 1;
+			is_isoc = !video->max_payload_size &&
+				  video->ep && video->ep->desc &&
+				  usb_endpoint_xfer_isoc(video->ep->desc);
+			if (!is_isoc || inflight >= zero_target) {
+				spin_unlock_irqrestore(&queue->irqlock, flags);
+				break;
+			}
+
+			/*
+			 * Queue zero-length ISOC keepalive packets while idle
+			 * between frames to keep the UDC ISOC pipeline locked
+			 * and prevent BNA / cold-start microframe drops.
+			 */
+			req->buf = ((struct uvc_request *)req->context)->req_buffer;
+			req->length = 0;
+			req->zero = 0;
+			req->sg = NULL;
+			req->num_sgs = 0;
+
+			if (req_free_empty ||
+			    inflight + 1 >= zero_target ||
+			    !(video->req_int_count % UVCG_ISOC_ZERO_INT_INTERVAL)) {
+				video->req_int_count = 0;
+				req->no_interrupt = 0;
+			} else {
+				req->no_interrupt = 1;
+			}
 		}
 
 		/* Queue the USB request */
@@ -393,6 +444,8 @@ static void uvcg_video_pump(struct work_struct *work)
 	}
 
 	spin_lock_irqsave(&video->req_lock, flags);
+	if (video->req_inflight > 0)
+		video->req_inflight--;
 	list_add_tail(&req->list, &video->req_free);
 	spin_unlock_irqrestore(&video->req_lock, flags);
 	return;
@@ -403,6 +456,7 @@ static void uvcg_video_pump(struct work_struct *work)
  */
 int uvcg_video_enable(struct uvc_video *video, int enable)
 {
+	unsigned long flags;
 	unsigned int i;
 	int ret;
 
@@ -413,6 +467,10 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 	}
 
 	if (!enable) {
+		spin_lock_irqsave(&video->req_lock, flags);
+		video->is_enabled = false;
+		spin_unlock_irqrestore(&video->req_lock, flags);
+
 		cancel_work_sync(&video->pump);
 		uvcg_queue_cancel(&video->queue, 0);
 
@@ -420,8 +478,13 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 			if (video->ureq && video->ureq[i].req)
 				usb_ep_dequeue(video->ep, video->ureq[i].req);
 
+		cancel_work_sync(&video->pump);
 		uvc_video_free_requests(video);
 		uvcg_queue_enable(&video->queue, 0);
+
+		spin_lock_irqsave(&video->req_lock, flags);
+		video->req_inflight = 0;
+		spin_unlock_irqrestore(&video->req_lock, flags);
 		return 0;
 	}
 
@@ -440,7 +503,12 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 
 	video->req_int_count = 0;
 
-	schedule_work(&video->pump);
+	spin_lock_irqsave(&video->req_lock, flags);
+	video->req_inflight = 0;
+	video->is_enabled = true;
+	spin_unlock_irqrestore(&video->req_lock, flags);
+
+	queue_work(system_highpri_wq, &video->pump);
 
 	return ret;
 }
@@ -455,6 +523,8 @@ int uvcg_video_init(struct uvc_video *video, struct uvc_device *uvc)
 	INIT_WORK(&video->pump, uvcg_video_pump);
 
 	video->uvc = uvc;
+	video->is_enabled = false;
+	video->req_inflight = 0;
 	video->fcc = V4L2_PIX_FMT_YUYV;
 	video->bpp = 16;
 	video->width = 320;

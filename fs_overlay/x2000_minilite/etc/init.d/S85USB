@@ -60,21 +60,27 @@
  #   S85USB restart [mode]          - Stop and re-apply mode
  #   S85USB status                  - Show UDC, gadget, functions, netdevs, ttyGS0, daemons
  #   S85USB mode <new_mode>         - Save mode to /manufacturer/usb/mode (if rw) and apply
- #   S85USB <mode>                  - Switch immediately to standalone or composite mode:
+ #   S85USB uvc enable [source]     - Dynamically add UVC onto active USB mode (MS1836-style)
+ #   S85USB uvc disable             - Dynamically remove UVC & restore previous USB functions
+ #   S85USB uvc source [spec]       - Show or hot-switch live UVC video source (SIGHUP, 0-drop)
+ #   S85USB uvc status|restart      - Show UVC daemon/source status or restart uvc_test
+ #   S85USB <mode>                  - Switch immediately to standalone or composite mode
+ #                                    (case-insensitive, '_' or '+' separator):
  #       Standalone : adb | mtp | rndis | ncm | acm | serial | storage | uvc
- #       Composite  : adb_mtp_rndis_acm | adb_mtp_rndis | adb_mtp_ncm | adb_mtp_ncm_acm |
- #                    rndis_mtp | ncm_mtp | rndis_mtp_acm | ncm_mtp_acm |
- #                    adb_acm | adb_mtp | adb_rndis | adb_ncm |
+ #       Composite  : rndis_uvc | rndis_acm_uvc | adb_mtp_rndis_uvc | adb_mtp_rndis_acm |
+ #                    adb_mtp_rndis | adb_mtp_ncm | adb_mtp_ncm_acm | rndis_mtp | ncm_mtp |
+ #                    rndis_mtp_acm | ncm_mtp_acm | adb_acm | adb_mtp | adb_rndis | adb_ncm |
  #                    rndis_acm | ncm_acm | mtp_acm | rndis_storage | ncm_storage |
  #                    storage_acm | uvc_ncm | uvc_rndis | uvc_adb | uvc_acm
- #                    ('+' separator is also accepted, e.g. adb+mtp+rndis)
- #   S85USB composite <f1> <f2> [f3] [f4]
+ #   S85USB composite <f1> <f2> [f3] [f4]  (case-insensitive, e.g. 'S85USB composite RNDIS UVC')
  #
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-ACTION="${1:-help}"
+ACTION=$(printf '%s' "${1:-help}" | tr 'A-Z' 'a-z')
 ARG2="${2:-}"
+ARG3="${3:-}"
+ARG4="${4:-}"
 
 USB_GADGET="/sys/kernel/config/usb_gadget"
 GADGET_NAME="${GADGET_NAME:-x2000_g1}"
@@ -88,6 +94,7 @@ MTP_STORAGE="${MTP_STORAGE:-/userdata}"
 USB_MODE_FILE="${USB_MODE_FILE:-/manufacturer/usb/mode}"
 USB_DEFAULT_MODE="${USB_DEFAULT_MODE:-rndis_uvc}"
 USB_ACTIVE_MODE_FILE="/tmp/run/usb_mode"
+USB_PRE_UVC_MODE_FILE="/tmp/run/usb_pre_uvc_mode"
 USB_ASYNC_PID_FILE="/tmp/run/usb_async.pid"
 USB_BOOT_STARTED_FILE="/tmp/run/usb_boot_started"
 USB_SWITCH_LOCK="/tmp/run/usb_switching"
@@ -97,10 +104,16 @@ USB_LOG_FILE="/tmp/usb_gadget.log"
 USB_SCRIPT_TAG=$(basename "$0")
 USB_CUR_PID="$$"
 
-UVC_SERVICE="/etc/init.d/S86uvc"
 UVC_DAEMON_BIN="${UVC_DAEMON_BIN:-/usr/bin/uvc_test}"
+UVC_ARGS="${UVC_TEST_ARGS:--q}"
 UVC_SUP_PID_FILE="/tmp/run/uvc_sup.pid"
 UVC_APP_PID_FILE="/tmp/run/uvc_test.pid"
+UVC_ARGS_FILE="/tmp/run/uvc_test.args"
+UVC_STOP_FLAG="/tmp/run/uvc_stopping"
+UVC_LOG_FILE="/tmp/uvc_test.log"
+UVC_SOURCE_FILE="/tmp/run/uvc_source"
+UVC_ACTIVE_SOURCE_FILE="/tmp/run/uvc_active_source"
+SRDMA_ENABLE_PARAM="/sys/module/soc_fb/parameters/srdma_enable"
 
 # Network configuration (aligned with Hi3559V200 S85USB & /etc/net/udhcpdusb.conf)
 RNDIS_IP="${RNDIS_IP:-192.168.8.168}"
@@ -180,6 +193,11 @@ fi
 Func_Log()
 {
     echo "[S85USB] $*"
+}
+
+Func_ToLower()
+{
+    printf '%s' "$1" | tr 'A-Z' 'a-z'
 }
 
 Func_FindBin()
@@ -519,6 +537,69 @@ Func_StopUsbDhcpd()
     done
 }
 
+# Brief: Return 0 if functions/uvc.0 is linked into configs/c.1 and UDC is bound
+Func_IsUvcBound()
+{
+    local g udc
+    if [ -L "$USB_GADGET/$GADGET_NAME/configs/c.1/uvc.0" ]; then
+        udc=$(cat "$USB_GADGET/$GADGET_NAME/UDC" 2>/dev/null | tr -d '\n\r ')
+        [ -n "$udc" ] && return 0
+    fi
+    for g in "$USB_GADGET"/*; do
+        [ -d "$g" ] || continue
+        if [ -L "$g/configs/c.1/uvc.0" ]; then
+            udc=$(cat "$g/UDC" 2>/dev/null | tr -d '\n\r ')
+            [ -n "$udc" ] && return 0
+        fi
+    done
+    return 1
+}
+
+# Brief: Gracefully stop a single PID (SIGTERM -> up to 1.5s wait -> SIGKILL)
+Func_StopPidGraceful()
+{
+    local pid="$1" w=0
+    [ -n "$pid" ] || return 0
+    kill -0 "$pid" 2>/dev/null || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    while [ "$w" -lt 15 ]; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        usleep 100000 2>/dev/null || sleep 1
+        w=$((w + 1))
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    return 0
+}
+
+# Brief: Return 0 if the embedded UVC supervisor background process is alive
+Func_IsUvcSupAlive()
+{
+    local pid
+    [ -f "$UVC_SUP_PID_FILE" ] || return 1
+    pid=$(head -n 1 "$UVC_SUP_PID_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -n "$pid" ] || return 1
+    Func_IsUsbScriptPid "$pid"
+}
+
+# Brief: Return live PID of uvc_test (from pidfile or pidof fallback)
+Func_GetUvcAppPid()
+{
+    local pid=""
+    if [ -f "$UVC_APP_PID_FILE" ]; then
+        pid=$(head -n 1 "$UVC_APP_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$pid" ] && Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test; then
+            printf '%s' "$pid"
+            return 0
+        fi
+    fi
+    pid=$(pidof uvc_test 2>/dev/null | awk '{print $1}')
+    if [ -n "$pid" ] && Func_IsPidAlive "$pid"; then
+        printf '%s' "$pid"
+        return 0
+    fi
+    return 1
+}
+
 # Brief: Discover the V4L2 device node (/dev/videoN) belonging to g_uvc
 Func_FindUvcVideoNode()
 {
@@ -542,26 +623,127 @@ Func_FindUvcVideoNode()
     return 1
 }
 
-# Brief: Stop S86uvc supervisor and uvc_test cleanly before UDC unbind
+# Brief: Self-contained UVC supervisor loop (replaces separate S86uvc init script)
+Func_UvcSupervisorLoop()
+{
+    local child_pid="" rc=0 quick_fails=0 t_start=0 t_end=0 w=0 uvc_dev=""
+
+    trap - EXIT
+    trap '' HUP
+    trap '
+        : > "$UVC_STOP_FLAG" 2>/dev/null || true
+        if [ -n "$child_pid" ]; then
+            Func_StopPidGraceful "$child_pid"
+        fi
+        rm -f "$UVC_APP_PID_FILE" "$UVC_SUP_PID_FILE" "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true
+        exit 0
+    ' TERM INT
+
+    while [ ! -f "$UVC_STOP_FLAG" ]; do
+        if ! Func_IsUvcBound; then
+            echo "[S85USB] uvc.0 unbound; UVC supervisor exiting"
+            break
+        fi
+
+        w=0
+        uvc_dev=""
+        while [ "$w" -lt 20 ] && [ ! -f "$UVC_STOP_FLAG" ]; do
+            uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
+            [ -n "$uvc_dev" ] && break
+            usleep 100000 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+
+        [ -f "$UVC_STOP_FLAG" ] && break
+        if [ -z "$uvc_dev" ]; then
+            echo "[S85USB] WARN: g_uvc video node absent; retrying in 1s"
+            sleep 1
+            continue
+        fi
+
+        t_start=$(date +%s 2>/dev/null || echo 0)
+        echo "[S85USB] starting UVC daemon: $UVC_DAEMON_BIN $UVC_ARGS (node=$uvc_dev)"
+        # shellcheck disable=SC2086
+        "$UVC_DAEMON_BIN" $UVC_ARGS &
+        child_pid=$!
+        Func_WritePidFileAtomic "$UVC_APP_PID_FILE" "$child_pid"
+
+        wait "$child_pid"
+        rc=$?
+        child_pid=""
+        rm -f "$UVC_APP_PID_FILE" "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true
+
+        if [ -f "$UVC_STOP_FLAG" ] || ! Func_IsUvcBound; then
+            echo "[S85USB] uvc_test stopped cleanly (rc=$rc)"
+            break
+        fi
+
+        t_end=$(date +%s 2>/dev/null || echo 0)
+        if [ $((t_end - t_start)) -lt 5 ]; then
+            quick_fails=$((quick_fails + 1))
+        else
+            quick_fails=0
+        fi
+
+        if [ "$quick_fails" -ge 3 ]; then
+            echo "[S85USB] WARN: uvc_test exited (rc=$rc, rapid_fails=$quick_fails); restarting in 3s"
+            sleep 3
+        else
+            echo "[S85USB] WARN: uvc_test exited (rc=$rc); restarting in 1s"
+            sleep 1
+        fi
+    done
+
+    rm -f "$UVC_APP_PID_FILE" "$UVC_SUP_PID_FILE" "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true
+    exit 0
+}
+
+# Brief: Stop embedded UVC supervisor and uvc_test cleanly before UDC unbind
 Func_StopUvcService()
 {
-    if [ -x "$UVC_SERVICE" ]; then
-        "$UVC_SERVICE" stop >/dev/null 2>&1 || true
+    local sup_pid="" app_pid="" w=0
+    mkdir -p /tmp/run 2>/dev/null
+    : > "$UVC_STOP_FLAG" 2>/dev/null || true
+
+    if [ -f "$UVC_SUP_PID_FILE" ]; then
+        sup_pid=$(head -n 1 "$UVC_SUP_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$sup_pid" ] && Func_IsUsbScriptPid "$sup_pid"; then
+            Func_StopPidGraceful "$sup_pid"
+        fi
     fi
-    Func_StopPidfile "$UVC_SUP_PID_FILE"
-    Func_StopPidfile "$UVC_APP_PID_FILE"
+
+    if [ -f "$UVC_APP_PID_FILE" ]; then
+        app_pid=$(head -n 1 "$UVC_APP_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$app_pid" ] && Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test; then
+            Func_StopPidGraceful "$app_pid"
+        fi
+    fi
+
     if pidof uvc_test >/dev/null 2>&1; then
         killall -TERM uvc_test 2>/dev/null || true
-        usleep 100000 2>/dev/null || sleep 1
-        killall -KILL uvc_test 2>/dev/null || true
+        while [ "$w" -lt 10 ] && pidof uvc_test >/dev/null 2>&1; do
+            usleep 100000 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+        if pidof uvc_test >/dev/null 2>&1; then
+            killall -KILL uvc_test 2>/dev/null || true
+        fi
     fi
+
+    rm -f "$UVC_SUP_PID_FILE" "$UVC_APP_PID_FILE" "$UVC_ACTIVE_SOURCE_FILE" "$UVC_STOP_FLAG" 2>/dev/null || true
     return 0
 }
 
-# Brief: Launch S86uvc post-bind so uvc_test opens g_uvc and activates D+ pull-up
+# Brief: Launch embedded UVC supervisor post-bind so uvc_test opens g_uvc and activates D+ pull-up
 Func_StartUvcService()
 {
-    local w=0 uvc_dev=""
+    local w=0 uvc_dev="" sup_pid=""
+
+    if [ ! -x "$UVC_DAEMON_BIN" ]; then
+        Func_Log "ERROR: $UVC_DAEMON_BIN not found or not executable"
+        return 1
+    fi
+
     while [ "$w" -lt 20 ]; do
         uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
         [ -n "$uvc_dev" ] && break
@@ -572,18 +754,125 @@ Func_StartUvcService()
         Func_Log "ERROR: g_uvc /dev/videoN node did not appear after UDC bind"
         return 1
     fi
-    if [ -x "$UVC_SERVICE" ]; then
-        UVC_FROM_USB_SCRIPT=1 "$UVC_SERVICE" start || return 1
-    else
-        Func_Log "ERROR: $UVC_SERVICE missing or not executable"
-        return 1
+
+    if Func_IsUvcSupAlive && Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test; then
+        Func_Log "UVC daemon already active on $uvc_dev (pid=$(cat "$UVC_APP_PID_FILE" 2>/dev/null))"
+        return 0
     fi
-    if ! Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test && ! pidof uvc_test >/dev/null 2>&1; then
-        Func_Log "ERROR: uvc_test failed to stay running on $uvc_dev"
-        return 1
+
+    # Clean up any stale supervisor or orphan uvc_test before spawning fresh supervisor
+    Func_StopUvcService
+
+    mkdir -p /tmp/run 2>/dev/null
+    rm -f "$UVC_STOP_FLAG" "$UVC_APP_PID_FILE" "$UVC_SUP_PID_FILE" 2>/dev/null || true
+    printf '%s\n' "$UVC_ARGS" > "$UVC_ARGS_FILE" 2>/dev/null
+
+    Func_UvcSupervisorLoop </dev/null >>"$UVC_LOG_FILE" 2>&1 &
+    sup_pid=$!
+    Func_WritePidFileAtomic "$UVC_SUP_PID_FILE" "$sup_pid"
+
+    w=0
+    while [ "$w" -lt 25 ]; do
+        if Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test; then
+            break
+        fi
+        if ! kill -0 "$sup_pid" 2>/dev/null; then
+            Func_Log "ERROR: UVC supervisor exited prematurely (check $UVC_LOG_FILE)"
+            return 1
+        fi
+        usleep 100000 2>/dev/null || sleep 1
+        w=$((w + 1))
+    done
+
+    usleep 200000 2>/dev/null || sleep 1
+    if Func_IsUvcSupAlive && Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test; then
+        Func_Log "UVC daemon active on $uvc_dev (sup=$sup_pid, pid=$(cat "$UVC_APP_PID_FILE" 2>/dev/null), args='$UVC_ARGS')"
+        return 0
     fi
-    Func_Log "UVC daemon active on $uvc_dev"
-    return 0
+
+    Func_Log "ERROR: uvc_test failed to stay running on $uvc_dev (check $UVC_LOG_FILE)"
+    Func_StopUvcService
+    return 1
+}
+
+# Brief: Validate UVC live video source spec (matches uvc_test.c parse_source_spec)
+Func_ValidateUvcSource()
+{
+    local s hex
+    s=$(Func_ToLower "$1")
+    case "$s" in
+        auto|wb|srdma|fb3|fb2|fb|logo|pattern|\
+        colorbar|bars|stripe|checker|border|cross|solid|\
+        pattern:colorbar|pattern:bars|pattern:stripe|pattern:checker|pattern:border|pattern:cross|pattern:logo|pattern:solid)
+            return 0
+            ;;
+        solid:*|pattern:solid:*)
+            hex="${s##*:}"
+            case "$hex" in
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) return 0 ;;
+                *)
+                    Func_Log "ERROR: invalid solid RGB hex '$1' (expected 6 hex digits, e.g. pattern:solid:ff0000)"
+                    return 1
+                    ;;
+            esac
+            ;;
+        *)
+            Func_Log "ERROR: unknown UVC source '$1' (valid: auto, wb, fb2, logo, pattern[:colorbar|stripe|checker|border|cross|solid[:RRGGBB]])"
+            return 1
+            ;;
+    esac
+}
+
+# Brief: Atomically write UVC source spec to /tmp/run/uvc_source
+Func_WriteUvcSource()
+{
+    local spec tmp
+    spec=$(Func_ToLower "$1")
+    mkdir -p /tmp/run 2>/dev/null
+    tmp="${UVC_SOURCE_FILE}.tmp.${USB_CUR_PID}"
+    printf '%s\n' "$spec" > "$tmp" 2>/dev/null && mv -f "$tmp" "$UVC_SOURCE_FILE" 2>/dev/null
+}
+
+# Brief: Send SIGHUP to live uvc_test to hot-switch source without disconnecting USB
+Func_SignalUvcReload()
+{
+    local pid
+    pid=$(Func_GetUvcAppPid 2>/dev/null || true)
+    [ -n "$pid" ] || return 1
+    kill -HUP "$pid" 2>/dev/null
+}
+
+# Brief: Read active USB mode (from /tmp/run/usb_mode or live bound ConfigFS gadget)
+Func_GetActiveMode()
+{
+    local m="" g udc fn f
+    if [ -r "$USB_ACTIVE_MODE_FILE" ]; then
+        m=$(tr -d '\r\n ' < "$USB_ACTIVE_MODE_FILE" 2>/dev/null | tr 'A-Z' 'a-z')
+        if [ -n "$m" ] && [ "$m" != "none" ]; then
+            printf '%s' "$m"
+            return 0
+        fi
+    fi
+    for g in "$USB_GADGET"/*; do
+        [ -d "$g" ] || continue
+        udc=$(cat "$g/UDC" 2>/dev/null | tr -d '\n\r ')
+        [ -n "$udc" ] || continue
+        for f in "$g"/configs/c.1/*; do
+            [ -L "$f" ] || continue
+            fn=$(basename "$f")
+            case "$fn" in
+                ffs.adb)        m="${m:+${m}_}adb" ;;
+                ffs.mtp)        m="${m:+${m}_}mtp" ;;
+                rndis.*)        m="${m:+${m}_}rndis" ;;
+                ncm.*)          m="${m:+${m}_}ncm" ;;
+                acm.*)          m="${m:+${m}_}acm" ;;
+                mass_storage.*) m="${m:+${m}_}storage" ;;
+                uvc.*)          m="${m:+${m}_}uvc" ;;
+            esac
+        done
+        [ -n "$m" ] && break
+    done
+    printf '%s' "$m"
 }
 
 # Brief: Recursively remove ConfigFS UVC function sub-items before rmdir functions/uvc.*
@@ -1038,7 +1327,7 @@ Func_SetupAndRunMtp()
         return 3
     fi
 
-    "$umtprd_bin" -conf "$MTP_CONF_RUNTIME" >/dev/null 2>&1 &
+    "$umtprd_bin" -conf "$MTP_CONF_RUNTIME" </dev/null >/dev/null 2>&1 &
     Func_WaitFfsReady "$FFS_MTP_DIR" umtprd 60 || return 3
     return 0
 }
@@ -1063,7 +1352,7 @@ Func_SetupAndRunAdb()
         }
     fi
 
-    "$adbd_bin" >/dev/null 2>&1 &
+    "$adbd_bin" </dev/null >/dev/null 2>&1 &
     Func_WaitFfsReady "$FFS_ADB_DIR" adbd 60 || return 3
     return 0
 }
@@ -1144,7 +1433,7 @@ EOF
         touch "$lease" 2>/dev/null
         Func_StopPidfile "$pidf"
         Func_KillByCmdline "$conf"
-        udhcpd -f "$conf" >/dev/null 2>&1 &
+        udhcpd -f "$conf" </dev/null >/dev/null 2>&1 &
         echo "$!" > "$pidf"
         Func_Log "$ifc up: $ip/$mask (udhcpd pool ${net}.20-${net}.100)"
     else
@@ -1152,7 +1441,7 @@ EOF
     fi
 
     if [ -x /usr/bin/rtc_test ]; then
-        (sleep 2; /usr/bin/rtc_test -a >/dev/null 2>&1) &
+        (sleep 2; /usr/bin/rtc_test -a >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
     fi
     return 0
 }
@@ -1228,6 +1517,7 @@ API_ApplyFunctions()
     local tok canon="" rndis_tmpl="" ncm_tmpl=""
 
     for tok in "$@"; do
+        tok=$(Func_ToLower "$tok")
         case "$tok" in
             adb)
                 [ "$has_adb" -eq 1 ] && continue
@@ -1407,6 +1697,7 @@ Func_ValidateFunctionTokens()
     local count=0 total_in=0 large_in=0 tok
 
     for tok in "$@"; do
+        tok=$(Func_ToLower "$tok")
         case "$tok" in
             adb)
                 [ "$has_adb" -eq 1 ] && continue
@@ -1463,16 +1754,16 @@ Func_ValidateFunctionTokens()
 Func_ValidateModeString()
 {
     local raw="$1" tokens
-    tokens=$(printf '%s' "$raw" | tr '_+,' '   ')
+    tokens=$(printf '%s' "$raw" | tr 'A-Z_+,' 'a-z   ')
     # shellcheck disable=SC2086
     Func_ValidateFunctionTokens $tokens
 }
 
-# Brief: Parse a mode string (e.g. "adb_mtp_rndis" or "adb+mtp+rndis") and apply it
+# Brief: Parse a mode string (e.g. "adb_mtp_rndis" or "RNDIS+UVC") and apply it
 API_ApplyModeString()
 {
     local raw="$1" tokens
-    tokens=$(printf '%s' "$raw" | tr '_+,' '   ')
+    tokens=$(printf '%s' "$raw" | tr 'A-Z_+,' 'a-z   ')
     # shellcheck disable=SC2086
     API_ApplyFunctions $tokens
 }
@@ -1482,7 +1773,7 @@ Func_ReadBootMode()
 {
     local m=""
     if [ -r "$USB_MODE_FILE" ]; then
-        m=$(grep -v '^[[:space:]]*#' "$USB_MODE_FILE" 2>/dev/null | tr -d '\r' | awk 'NF {print $1; exit}')
+        m=$(grep -v '^[[:space:]]*#' "$USB_MODE_FILE" 2>/dev/null | tr -d '\r' | awk 'NF {print $1; exit}' | tr 'A-Z' 'a-z')
     fi
     printf '%s' "${m:-$USB_DEFAULT_MODE}"
 }
@@ -1550,13 +1841,15 @@ API_StartAsync()
 # Brief: Persist mode to /manufacturer/usb/mode (when writable) and switch immediately
 API_SetMode()
 {
-    local new_mode="$1" rc
+    local new_mode rc
+    new_mode=$(Func_ToLower "${1:-}")
     if [ -z "$new_mode" ]; then
         echo "Current active mode : $(cat "$USB_ACTIVE_MODE_FILE" 2>/dev/null || echo none)"
         echo "Boot default mode   : $(Func_ReadBootMode) ($USB_MODE_FILE)"
         return 0
     fi
 
+    rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
     API_ApplyModeString "$new_mode"
     rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -1574,9 +1867,244 @@ API_SetMode()
     return 0
 }
 
+# Brief: Dynamically add UVC onto the active USB mode (MS1836-style enable)
+# Params: $1=optional video source spec (auto|wb|fb2|logo|pattern[:name])
+API_UvcEnable()
+{
+    local src_arg="${1:-}" cur_mode tokens tok
+    local h_adb=0 h_mtp=0 h_rndis=0 h_ncm=0 h_acm=0 h_ums=0 h_uvc=0
+    local total_in=0 large_in=0 dropped="" target="" uvc_dev=""
+
+    if [ -n "$src_arg" ]; then
+        Func_ValidateUvcSource "$src_arg" || return 1
+        Func_WriteUvcSource "$src_arg"
+    fi
+
+    cur_mode=$(Func_GetActiveMode)
+    tokens=$(printf '%s' "$cur_mode" | tr '_+,' '   ')
+    for tok in $tokens; do
+        case "$tok" in
+            adb)          h_adb=1 ;;
+            mtp)          h_mtp=1 ;;
+            rndis)        h_rndis=1 ;;
+            ncm)          h_ncm=1 ;;
+            acm|serial)   h_acm=1 ;;
+            storage|ums)  h_ums=1 ;;
+            uvc)          h_uvc=1 ;;
+        esac
+    done
+
+    # Fast path: UVC is already bound in the active composite mode (zero USB disconnect!)
+    if [ "$h_uvc" -eq 1 ] && Func_IsUvcBound; then
+        if Func_GetUvcAppPid >/dev/null 2>&1; then
+            if [ -n "$src_arg" ]; then
+                Func_SignalUvcReload || true
+                usleep 150000 2>/dev/null || true
+            fi
+            uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
+            Func_Log "UVC already enabled (mode=$cur_mode, node=${uvc_dev:-absent}, source=$(cat "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || cat "$UVC_SOURCE_FILE" 2>/dev/null || echo auto))"
+            return 0
+        fi
+        Func_StartUvcService
+        return $?
+    fi
+
+    # Save exact pre-UVC mode so 'S85USB uvc disable' restores dropped functions too
+    if [ -n "$cur_mode" ] && [ "$h_uvc" -eq 0 ]; then
+        mkdir -p /tmp/run 2>/dev/null
+        printf '%s\n' "$cur_mode" > "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
+    fi
+
+    # If no USB mode is active, start rndis_uvc so SSH over RNDIS stays reachable
+    if [ $((h_adb + h_mtp + h_rndis + h_ncm + h_acm + h_ums)) -eq 0 ]; then
+        h_rndis=1
+    fi
+    h_uvc=1
+
+    # Fit within X2000H DWC2 hardware EP budget (<= 8 IN, <= 5 large IN),
+    # keeping RNDIS + UVC alive and trimming lowest-priority functions if needed.
+    while :; do
+        total_in=$((h_adb * 1 + h_mtp * 2 + h_rndis * 2 + h_ncm * 2 + h_acm * 2 + h_ums * 1 + h_uvc * 2))
+        large_in=$((h_adb + h_mtp + h_rndis + h_ncm + h_acm + h_ums + h_uvc))
+        if [ "$total_in" -le "$DWC2_MAX_IN_EPS" ] && [ "$large_in" -le "$DWC2_MAX_LARGE_IN_EPS" ]; then
+            break
+        fi
+        if [ "$h_acm" -eq 1 ]; then
+            h_acm=0; dropped="${dropped:+${dropped},}acm"
+        elif [ "$h_ums" -eq 1 ]; then
+            h_ums=0; dropped="${dropped:+${dropped},}storage"
+        elif [ "$h_ncm" -eq 1 ] && [ "$h_rndis" -eq 1 ]; then
+            h_ncm=0; dropped="${dropped:+${dropped},}ncm"
+        elif [ "$h_mtp" -eq 1 ]; then
+            h_mtp=0; dropped="${dropped:+${dropped},}mtp"
+        elif [ "$h_adb" -eq 1 ]; then
+            h_adb=0; dropped="${dropped:+${dropped},}adb"
+        else
+            break
+        fi
+    done
+
+    if [ -n "$dropped" ]; then
+        Func_Log "NOTE: dropping '$dropped' to fit 'uvc' within X2000H ${DWC2_MAX_IN_EPS}-IN-EP limit (saved '$cur_mode' for restore on 'uvc disable')"
+    fi
+
+    [ "$h_adb" -eq 1 ]   && target="$target adb"
+    [ "$h_mtp" -eq 1 ]   && target="$target mtp"
+    [ "$h_rndis" -eq 1 ] && target="$target rndis"
+    [ "$h_ncm" -eq 1 ]   && target="$target ncm"
+    [ "$h_acm" -eq 1 ]   && target="$target acm"
+    [ "$h_ums" -eq 1 ]   && target="$target storage"
+    target="$target uvc"
+
+    # shellcheck disable=SC2086
+    API_ApplyFunctions $target
+    return $?
+}
+
+# Brief: Dynamically remove UVC from the active USB mode and restore remaining functions
+API_UvcDisable()
+{
+    local cur_mode pre_mode="" tokens tok remaining="" rc
+
+    cur_mode=$(Func_GetActiveMode)
+    case "_${cur_mode}_" in
+        *_uvc_*)
+            ;;
+        *)
+            Func_StopUvcService
+            rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
+            Func_Log "UVC is already disabled (active mode: ${cur_mode:-none})"
+            return 0
+            ;;
+    esac
+
+    if [ -r "$USB_PRE_UVC_MODE_FILE" ]; then
+        pre_mode=$(tr -d '\r\n ' < "$USB_PRE_UVC_MODE_FILE" 2>/dev/null | tr 'A-Z' 'a-z')
+        rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
+        case "_${pre_mode}_" in
+            *_uvc_*|"__") pre_mode="" ;;
+        esac
+    fi
+
+    if [ -n "$pre_mode" ]; then
+        Func_Log "disabling UVC -> restoring pre-UVC mode '$pre_mode'"
+        API_ApplyModeString "$pre_mode"
+        rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        Func_Log "WARN: failed to restore '$pre_mode' (rc=$rc); falling back to remaining functions"
+    fi
+
+    tokens=$(printf '%s' "$cur_mode" | tr '_+,' '   ')
+    for tok in $tokens; do
+        [ "$tok" = "uvc" ] && continue
+        remaining="$remaining $tok"
+    done
+
+    if [ -n "$remaining" ]; then
+        Func_Log "disabling UVC -> switching to:${remaining}"
+        # shellcheck disable=SC2086
+        API_ApplyFunctions $remaining
+        rc=$?
+        [ "$rc" -eq 0 ] && return 0
+    else
+        Func_Log "disabling standalone UVC -> restoring default non-UVC composite (adb_mtp_rndis_acm)"
+        API_ApplyModeString "adb_mtp_rndis_acm" && return 0
+    fi
+
+    Func_Log "WARN: fallback to RNDIS-only after UVC disable"
+    API_ApplyFunctions rndis
+    return $?
+}
+
+# Brief: Show or hot-switch live UVC video source without disconnecting USB
+API_UvcSource()
+{
+    local spec="${1:-}" cfg_src="" act_src="" pid
+    if [ -z "$spec" ]; then
+        [ -r "$UVC_SOURCE_FILE" ] && cfg_src=$(tr -d '\r\n' < "$UVC_SOURCE_FILE" 2>/dev/null || true)
+        [ -r "$UVC_ACTIVE_SOURCE_FILE" ] && act_src=$(tr -d '\r\n' < "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true)
+        echo "[S85USB] UVC source config : ${cfg_src:-auto (default)}"
+        echo "[S85USB] UVC active source : ${act_src:-inactive}"
+        return 0
+    fi
+
+    Func_ValidateUvcSource "$spec" || return 1
+    spec=$(Func_ToLower "$spec")
+    Func_WriteUvcSource "$spec" || {
+        Func_Log "ERROR: failed to write $UVC_SOURCE_FILE"
+        return 1
+    }
+
+    pid=$(Func_GetUvcAppPid 2>/dev/null || true)
+    if [ -n "$pid" ]; then
+        kill -HUP "$pid" 2>/dev/null || true
+        usleep 150000 2>/dev/null || true
+        [ -r "$UVC_ACTIVE_SOURCE_FILE" ] && act_src=$(tr -d '\r\n' < "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true)
+        Func_Log "hot-switched UVC source to '$spec' (SIGHUP -> pid=$pid, active=${act_src:-pending})"
+    else
+        Func_Log "saved UVC source '$spec' to $UVC_SOURCE_FILE (will apply when UVC starts)"
+    fi
+    return 0
+}
+
+# Brief: Restart uvc_test daemon in-place if UVC is bound, otherwise enable UVC
+API_UvcRestart()
+{
+    if Func_IsUvcBound; then
+        Func_StopUvcService
+        Func_StartUvcService
+        return $?
+    fi
+    API_UvcEnable ""
+    return $?
+}
+
+# Brief: Print focused UVC state, device node, source, SRDMA, and composite summary
+API_UvcStatus()
+{
+    local cur_mode funcs="" g udc_dev uvc_dev sup_st="stopped" app_st="stopped" app_pid=""
+    local cfg_src="" act_src="" srdma_en="0" bound="no"
+
+    cur_mode=$(Func_GetActiveMode)
+    Func_IsUvcBound && bound="yes"
+    uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
+    [ -r "$UVC_SOURCE_FILE" ] && cfg_src=$(tr -d '\r\n' < "$UVC_SOURCE_FILE" 2>/dev/null || true)
+    [ -r "$UVC_ACTIVE_SOURCE_FILE" ] && act_src=$(tr -d '\r\n' < "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true)
+    [ -r "$SRDMA_ENABLE_PARAM" ] && srdma_en=$(tr -d '\r\n ' < "$SRDMA_ENABLE_PARAM" 2>/dev/null || echo 0)
+
+    for g in "$USB_GADGET"/*; do
+        [ -d "$g" ] || continue
+        udc_dev=$(cat "$g/UDC" 2>/dev/null | tr -d '\n\r ')
+        [ -n "$udc_dev" ] || continue
+        funcs=$(ls "$g/configs/c.1/" 2>/dev/null | grep -v -E '^(strings|MaxPower|bmAttributes)$' | tr '\n' ' ')
+        break
+    done
+
+    if Func_IsUvcSupAlive; then
+        sup_st="RUNNING (pid=$(head -n 1 "$UVC_SUP_PID_FILE" 2>/dev/null | tr -dc '0-9'))"
+    fi
+    app_pid=$(Func_GetUvcAppPid 2>/dev/null || true)
+    if [ -n "$app_pid" ]; then
+        app_st="RUNNING (pid=$app_pid)"
+    fi
+
+    echo "[S85USB] UVC active      : $bound"
+    echo "[S85USB] active USB mode : ${cur_mode:-none}"
+    echo "[S85USB] composite funcs : ${funcs:-none}"
+    echo "[S85USB] uvc node        : ${uvc_dev:-absent}"
+    echo "[S85USB] uvc supervisor  : $sup_st"
+    echo "[S85USB] uvc_test        : $app_st"
+    echo "[S85USB] source config   : ${cfg_src:-auto (default)}"
+    echo "[S85USB] active source   : ${act_src:-inactive}"
+    echo "[S85USB] SRDMA writeback : srdma_enable=$srdma_en ($([ "$srdma_en" = "1" ] && echo "ACTIVE /dev/fb3" || echo "off -> /dev/fb2"))"
+    echo "[S85USB] uvc log         : $UVC_LOG_FILE"
+    return 0
+}
+
 API_Stop()
 {
     local was_ums=0 rc
+    rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
     Func_WasMassStorageActive && was_ums=1
     Func_GadgetCleanup
     rc=$?
@@ -1617,7 +2145,7 @@ API_Status()
         echo "[S85USB] serial      : $ACM_TTY_DEV absent"
     fi
 
-    local uvc_dev
+    local uvc_dev uvc_pid uvc_src
     uvc_dev=$(Func_FindUvcVideoNode 2>/dev/null || true)
     if [ -n "$uvc_dev" ]; then
         echo "[S85USB] uvc node    : $uvc_dev PRESENT"
@@ -1627,8 +2155,18 @@ API_Status()
 
     pidof adbd   >/dev/null 2>&1 && echo "[S85USB] adbd        : RUNNING ($FFS_ADB_DIR)" || echo "[S85USB] adbd        : stopped"
     pidof umtprd >/dev/null 2>&1 && echo "[S85USB] umtprd      : RUNNING ($FFS_MTP_DIR -> $MTP_STORAGE)" || echo "[S85USB] umtprd      : stopped"
-    if Func_IsPidfileAlive "$UVC_APP_PID_FILE" uvc_test || pidof uvc_test >/dev/null 2>&1; then
-        echo "[S85USB] uvc_test    : RUNNING (${uvc_dev:-/dev/video?})"
+    if Func_IsUvcSupAlive; then
+        echo "[S85USB] uvc sup     : RUNNING (pid=$(head -n 1 "$UVC_SUP_PID_FILE" 2>/dev/null | tr -dc '0-9'))"
+    else
+        echo "[S85USB] uvc sup     : stopped"
+    fi
+    uvc_pid=$(Func_GetUvcAppPid 2>/dev/null || true)
+    uvc_src=""
+    [ -r "$UVC_ACTIVE_SOURCE_FILE" ] && uvc_src=$(tr -d '\r\n' < "$UVC_ACTIVE_SOURCE_FILE" 2>/dev/null || true)
+    [ -z "$uvc_src" ] && [ -r "$UVC_SOURCE_FILE" ] && uvc_src=$(tr -d '\r\n' < "$UVC_SOURCE_FILE" 2>/dev/null || true)
+    uvc_src="${uvc_src:-auto}"
+    if [ -n "$uvc_pid" ]; then
+        echo "[S85USB] uvc_test    : RUNNING (pid=$uvc_pid, node=${uvc_dev:-/dev/video?}, source=$uvc_src)"
     else
         echo "[S85USB] uvc_test    : stopped"
     fi
@@ -1644,10 +2182,27 @@ API_Status()
 # Part III: main
 ###############################################################################
 
+Func_UvcUsage()
+{
+    cat <<EOF
+Usage: $0 uvc <subcommand> [args...]   (also available via: uvc_ctl <subcommand>)
+
+UVC Control (MS1836-style, zero app-layer integration needed):
+  uvc enable [source]      Add UVC onto active USB mode & launch uvc_test (aliases: on|1|start)
+                           Optional source: auto (default: /dev/fb3 SRDMA else /dev/fb2),
+                           wb, fb2, logo, pattern[:colorbar|stripe|checker|border|cross|solid[:RRGGBB]]
+  uvc disable              Remove UVC & restore previous USB functions (aliases: off|0|stop)
+  uvc source [spec]        Show or hot-switch live video source via SIGHUP (zero USB disconnect)
+  uvc status               Show UVC active state, /dev/videoN, source, SRDMA, and composite funcs
+  uvc restart              Restart uvc_test daemon in-place
+  uvc [standalone]         Switch to standalone UVC-only USB gadget mode
+EOF
+}
+
 Func_Usage()
 {
     cat <<EOF
-Usage: $0 <action> [args...]
+Usage: $0 <action> [args...]   (all actions and function names are case-insensitive)
 
 Lifecycle:
   start [mode]             Non-blocking async start (default: $USB_DEFAULT_MODE or $USB_MODE_FILE)
@@ -1655,6 +2210,13 @@ Lifecycle:
   restart [mode]           Stop and restart synchronously
   status                   Show UDC, active gadget/functions, netdevs, ttyGS0, daemons
   mode [new_mode]          Show or switch & persist boot mode ($USB_MODE_FILE)
+
+UVC Video Output (self-contained in S85USB; mirrors live DSI /dev/fb3 or /dev/fb2 automatically):
+  uvc enable [source]      Dynamically add UVC onto active USB mode (aliases: on|1|start)
+  uvc disable              Dynamically remove UVC & restore remaining/previous USB functions (off|0|stop)
+  uvc source [spec]        Show or live hot-switch source (auto|wb|fb2|logo|pattern[:name]) via SIGHUP
+  uvc status               Show UVC active state, /dev/videoN, current source, SRDMA & functions
+  uvc restart              Restart uvc_test daemon in-place
 
 Standalone modes:
   adb | mtp | rndis | ncm | acm | serial | storage | uvc
@@ -1673,7 +2235,7 @@ Composite modes ('_' or '+' separator, X2000H DWC2 max 8 IN / 5 large IN EPs):
   adb_acm | adb_mtp | adb_rndis | adb_ncm
   rndis_acm | ncm_acm | mtp_acm | rndis_storage | ncm_storage | storage_acm
   uvc_ncm | uvc_rndis | uvc_adb | uvc_acm
-  composite <f1> <f2> [f3] [f4]
+  composite <f1> <f2> [f3] [f4]   (e.g. 'S85USB composite RNDIS UVC')
 EOF
 }
 
@@ -1690,7 +2252,7 @@ Func_BeginSyncLock()
 
 main()
 {
-    local ret=0 async_spawned=0 lock_owned=0 ppid_cmd=""
+    local ret=0 async_spawned=0 lock_owned=0 ppid_cmd="" sub=""
 
     case "$ACTION" in
         -h|--help|help)
@@ -1750,6 +2312,7 @@ main()
             fi
             Func_BeginSyncLock || return 1
             lock_owned=1
+            rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
             Func_GadgetCleanup || true
             API_StartSync "$ARG2"
             ret=$?
@@ -1769,11 +2332,62 @@ main()
             API_SetMode "$ARG2"
             ret=$?
             ;;
+        uvc)
+            sub=$(Func_ToLower "$ARG2")
+            case "$sub" in
+                ""|standalone|only)
+                    Func_BeginSyncLock || return 1
+                    lock_owned=1
+                    rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
+                    API_ApplyFunctions uvc
+                    ret=$?
+                    ;;
+                enable|on|1|start)
+                    if [ -n "$ARG3" ]; then
+                        Func_ValidateUvcSource "$ARG3" || return 1
+                    fi
+                    Func_BeginSyncLock || return 1
+                    lock_owned=1
+                    API_UvcEnable "$ARG3"
+                    ret=$?
+                    ;;
+                disable|off|0|stop)
+                    Func_BeginSyncLock || return 1
+                    lock_owned=1
+                    API_UvcDisable
+                    ret=$?
+                    ;;
+                source|src)
+                    API_UvcSource "$ARG3"
+                    return $?
+                    ;;
+                status)
+                    API_UvcStatus
+                    return $?
+                    ;;
+                restart)
+                    Func_BeginSyncLock || return 1
+                    lock_owned=1
+                    API_UvcRestart
+                    ret=$?
+                    ;;
+                -h|--help|help)
+                    Func_UvcUsage
+                    return 0
+                    ;;
+                *)
+                    Func_Log "ERROR: unknown uvc subcommand '$ARG2' (use: enable|disable|source|status|restart|standalone)"
+                    Func_UvcUsage
+                    return 1
+                    ;;
+            esac
+            ;;
         composite)
             shift
             Func_ValidateFunctionTokens "$@" || return $?
             Func_BeginSyncLock || return 1
             lock_owned=1
+            rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
             API_ApplyFunctions "$@"
             ret=$?
             ;;
@@ -1781,6 +2395,7 @@ main()
             Func_ValidateModeString "$ACTION" || return $?
             Func_BeginSyncLock || return 1
             lock_owned=1
+            rm -f "$USB_PRE_UVC_MODE_FILE" 2>/dev/null
             API_ApplyModeString "$ACTION"
             ret=$?
             ;;
