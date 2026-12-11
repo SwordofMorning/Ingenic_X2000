@@ -904,19 +904,26 @@ static void dwc2_gadget_config_nonisoc_xfer_ddma(struct dwc2_hsotg_ep *hs_ep,
  * @hs_ep: The isochronous endpoint.
  * @dma_buff: usb requests dma buffer.
  * @len: usb request transfer length.
+ * @no_interrupt: true to omit IOC on non-wrap descriptors.
  *
- * Fills next free descriptor with the data of the arrived usb request,
- * frame info, sets Last and IOC bits increments next_desc. If filled
- * descriptor is not the first one, removes L bit from the previous descriptor
- * status.
+ * Fills next free descriptor in the 256-entry cyclic ISOC DDMA ring.
+ * Never mutates the previous descriptor's L bit while DMA is active:
+ * DEV_DMA_L (and DEV_DMA_IOC) are only set on the final ring entry
+ * (MAX_DMA_DESC_NUM_HS_ISOC - 1) so the ring wraps cleanly without
+ * live-descriptor races. Builds the status word in a register and commits
+ * it with a single barriered store after desc->buf so DMA never observes
+ * an uninitialized HREADY (0) descriptor.
  */
 static int dwc2_gadget_fill_isoc_desc(struct dwc2_hsotg_ep *hs_ep,
-				      dma_addr_t dma_buff, unsigned int len)
+				      dma_addr_t dma_buff, unsigned int len,
+				      bool no_interrupt)
 {
 	struct dwc2_dma_desc *desc;
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
 	u32 index;
 	u32 mask = 0;
+	u32 bs;
+	u32 status;
 	u8 pid = 0;
 
 	dwc2_gadget_get_desc_params(hs_ep, &mask);
@@ -924,43 +931,49 @@ static int dwc2_gadget_fill_isoc_desc(struct dwc2_hsotg_ep *hs_ep,
 	index = hs_ep->next_desc;
 	desc = &hs_ep->desc_list[index];
 
-	/* Check if descriptor chain full */
-	if ((desc->status >> DEV_DMA_BUFF_STS_SHIFT) ==
-	    DEV_DMA_BUFF_STS_HREADY) {
+	/* Check if descriptor slot is still owned by DMA */
+	bs = (READ_ONCE(desc->status) & DEV_DMA_BUFF_STS_MASK) >>
+	     DEV_DMA_BUFF_STS_SHIFT;
+	if (bs == DEV_DMA_BUFF_STS_HREADY || bs == DEV_DMA_BUFF_STS_DMABUSY) {
 		dev_dbg(hsotg->dev, "%s: desc chain full\n", __func__);
 		return 1;
 	}
 
-	/* Clear L bit of previous desc if more than one entries in the chain */
-	if (hs_ep->next_desc)
-		hs_ep->desc_list[index - 1].status &= ~DEV_DMA_L;
-
 	dev_dbg(hsotg->dev, "%s: Filling ep %d, dir %s isoc desc # %d\n",
 		__func__, hs_ep->index, hs_ep->dir_in ? "in" : "out", index);
 
-	desc->status = 0;
-	desc->status |= (DEV_DMA_BUFF_STS_HBUSY	<< DEV_DMA_BUFF_STS_SHIFT);
+	/*
+	 * Keep a valid aligned DMA address even for zero-length ISOC packets
+	 * (usb_gadget_map_request skips length == 0, leaving req->dma unmapped).
+	 */
+	desc->buf = len ? dma_buff : hs_ep->desc_list_dma;
 
-	desc->buf = dma_buff;
-	desc->status |= (DEV_DMA_L | DEV_DMA_IOC |
-			 ((len << DEV_DMA_NBYTES_SHIFT) & mask));
+	status = (DEV_DMA_BUFF_STS_HREADY << DEV_DMA_BUFF_STS_SHIFT) |
+		 ((len << DEV_DMA_NBYTES_SHIFT) & mask);
+
+	if (index == MAX_DMA_DESC_NUM_HS_ISOC - 1)
+		status |= DEV_DMA_L | DEV_DMA_IOC;
+	else if (!no_interrupt)
+		status |= DEV_DMA_IOC;
 
 	if (hs_ep->dir_in) {
 		if (len)
 			pid = DIV_ROUND_UP(len, hs_ep->ep.maxpacket);
 		else
 			pid = 1;
-		desc->status |= ((pid << DEV_DMA_ISOC_PID_SHIFT) &
-				 DEV_DMA_ISOC_PID_MASK) |
-				((len % hs_ep->ep.maxpacket) ?
-				 DEV_DMA_SHORT : 0) |
-				((hs_ep->target_frame <<
-				  DEV_DMA_ISOC_FRNUM_SHIFT) &
-				 DEV_DMA_ISOC_FRNUM_MASK);
+		status |= ((pid << DEV_DMA_ISOC_PID_SHIFT) &
+			   DEV_DMA_ISOC_PID_MASK) |
+			  ((len % hs_ep->ep.maxpacket) ?
+			   DEV_DMA_SHORT : 0) |
+			  ((hs_ep->target_frame <<
+			    DEV_DMA_ISOC_FRNUM_SHIFT) &
+			   DEV_DMA_ISOC_FRNUM_MASK);
 	}
 
-	desc->status &= ~DEV_DMA_BUFF_STS_MASK;
-	desc->status |= (DEV_DMA_BUFF_STS_HREADY << DEV_DMA_BUFF_STS_SHIFT);
+	/* Ensure desc->buf is visible to DMA before exposing HREADY status */
+	dma_wmb();
+	WRITE_ONCE(desc->status, status);
+	dma_wmb();
 
 	/* Increment frame number by interval for IN */
 	if (hs_ep->dir_in)
@@ -1002,9 +1015,8 @@ static void dwc2_gadget_start_isoc_ddma(struct dwc2_hsotg_ep *hs_ep)
 	/* Initialize descriptor chain by Host Busy status */
 	for (i = 0; i < MAX_DMA_DESC_NUM_HS_ISOC; i++) {
 		desc = &hs_ep->desc_list[i];
-		desc->status = 0;
-		desc->status |= (DEV_DMA_BUFF_STS_HBUSY
-				    << DEV_DMA_BUFF_STS_SHIFT);
+		WRITE_ONCE(desc->status,
+			   DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT);
 	}
 
 	hs_ep->next_desc = 0;
@@ -1016,7 +1028,8 @@ static void dwc2_gadget_start_isoc_ddma(struct dwc2_hsotg_ep *hs_ep)
 			dma_addr = sg_dma_address(hs_req->req.sg);
 		}
 		ret = dwc2_gadget_fill_isoc_desc(hs_ep, dma_addr,
-						 hs_req->req.length);
+						 hs_req->req.length,
+						 hs_req->req.no_interrupt);
 		if (ret)
 			break;
 	}
@@ -1024,6 +1037,9 @@ static void dwc2_gadget_start_isoc_ddma(struct dwc2_hsotg_ep *hs_ep)
 	hs_ep->compl_desc = 0;
 	depctl = hs_ep->dir_in ? DIEPCTL(index) : DOEPCTL(index);
 	dma_reg = hs_ep->dir_in ? DIEPDMA(index) : DOEPDMA(index);
+
+	/* Flush descriptor ring writes before arming endpoint DMA */
+	dma_wmb();
 
 	/* write descriptor chain address to control register */
 	dwc2_writel(hsotg, hs_ep->desc_list_dma, dma_reg);
@@ -1478,7 +1494,8 @@ static int dwc2_hsotg_ep_queue(struct usb_ep *ep, struct usb_request *req,
 				dma_addr = sg_dma_address(hs_req->req.sg);
 			}
 			dwc2_gadget_fill_isoc_desc(hs_ep, dma_addr,
-						   hs_req->req.length);
+						   hs_req->req.length,
+						   hs_req->req.no_interrupt);
 		}
 		return 0;
 	}
@@ -2192,13 +2209,16 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 	struct dwc2_hsotg_req *hs_req;
 	struct usb_request *ureq;
 	u32 desc_sts;
+	u32 dma_sts;
 	u32 mask;
+	bool saw_last = false;
 
-	desc_sts = hs_ep->desc_list[hs_ep->compl_desc].status;
+	desc_sts = READ_ONCE(hs_ep->desc_list[hs_ep->compl_desc].status);
 
 	/* Process only descriptors with buffer status set to DMA done */
 	while ((desc_sts & DEV_DMA_BUFF_STS_MASK) >>
 		DEV_DMA_BUFF_STS_SHIFT == DEV_DMA_BUFF_STS_DMADONE) {
+		u32 cur_idx = hs_ep->compl_desc;
 
 		hs_req = get_ep_head(hs_ep);
 		if (!hs_req) {
@@ -2207,9 +2227,12 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 		}
 		ureq = &hs_req->req;
 
+		if (desc_sts & DEV_DMA_L)
+			saw_last = true;
+
 		/* Check completion status */
-		if ((desc_sts & DEV_DMA_STS_MASK) >> DEV_DMA_STS_SHIFT ==
-			DEV_DMA_STS_SUCC) {
+		dma_sts = (desc_sts & DEV_DMA_STS_MASK) >> DEV_DMA_STS_SHIFT;
+		if (dma_sts == DEV_DMA_STS_SUCC) {
 			mask = hs_ep->dir_in ? DEV_DMA_ISOC_TX_NBYTES_MASK :
 				DEV_DMA_ISOC_RX_NBYTES_MASK;
 			ureq->actual = ureq->length - ((desc_sts & mask) >>
@@ -2225,14 +2248,113 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 			ureq->frame_number =
 				(desc_sts & DEV_DMA_ISOC_FRNUM_MASK) >>
 				DEV_DMA_ISOC_FRNUM_SHIFT;
+		} else if (hs_ep->dir_in && ureq->length > 0) {
+			dev_warn_ratelimited(hsotg->dev,
+				"%s: ep%d IN ISOC desc %u failed (sts=%u, len=%u, fr=0x%x, cur=0x%x)\n",
+				__func__, hs_ep->index, cur_idx, dma_sts,
+				ureq->length,
+				(desc_sts & DEV_DMA_ISOC_FRNUM_MASK) >>
+				DEV_DMA_ISOC_FRNUM_SHIFT,
+				dwc2_hsotg_read_frameno(hsotg));
 		}
+
+		/*
+		 * Mark slot HBUSY and advance compl_desc BEFORE dropping
+		 * hsotg->lock inside dwc2_hsotg_complete_request() so a
+		 * concurrent ep_queue/ep_disable cannot observe stale state.
+		 */
+		WRITE_ONCE(hs_ep->desc_list[cur_idx].status,
+			   DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT);
+		hs_ep->compl_desc++;
+		if (hs_ep->compl_desc >= MAX_DMA_DESC_NUM_HS_ISOC)
+			hs_ep->compl_desc = 0;
 
 		dwc2_hsotg_complete_request(hsotg, hs_ep, hs_req, 0);
 
-		hs_ep->compl_desc++;
-		if (hs_ep->compl_desc > (MAX_DMA_DESC_NUM_HS_ISOC - 1))
-			hs_ep->compl_desc = 0;
-		desc_sts = hs_ep->desc_list[hs_ep->compl_desc].status;
+		if (hs_ep->target_frame == TARGET_FRAME_INITIAL)
+			return;
+
+		desc_sts = READ_ONCE(hs_ep->desc_list[hs_ep->compl_desc].status);
+	}
+
+	/*
+	 * If hardware cleared EPENA upon reaching DEV_DMA_L at the end of the
+	 * 256-entry descriptor ring (instead of auto-wrapping), immediately
+	 * re-arm DIEPDMA/DOEPDMA from desc_list[compl_desc] if ready, or reset
+	 * target_frame so the next token re-synchronizes cleanly.
+	 */
+	if (saw_last && hs_ep->target_frame != TARGET_FRAME_INITIAL) {
+		u32 depctl = hs_ep->dir_in ? DIEPCTL(hs_ep->index) :
+					     DOEPCTL(hs_ep->index);
+		u32 ctrl = dwc2_readl(hsotg, depctl);
+
+		if (!(ctrl & DXEPCTL_EPENA)) {
+			u32 next_bs = (READ_ONCE(hs_ep->desc_list[hs_ep->compl_desc].status) &
+				       DEV_DMA_BUFF_STS_MASK) >>
+				      DEV_DMA_BUFF_STS_SHIFT;
+
+			if (!list_empty(&hs_ep->queue) &&
+			    next_bs == DEV_DMA_BUFF_STS_HREADY) {
+				u32 dma_reg = hs_ep->dir_in ?
+					      DIEPDMA(hs_ep->index) :
+					      DOEPDMA(hs_ep->index);
+				dma_addr_t next_dma = hs_ep->desc_list_dma +
+					hs_ep->compl_desc *
+					sizeof(struct dwc2_dma_desc);
+
+				/*
+				 * Re-stamp FRNUM on queued HREADY descriptors
+				 * with a fresh SOFFN + lead margin while DMA
+				 * is stopped (EPENA == 0) so IRQ/giveback
+				 * latency across the desc[255] wrap cannot
+				 * cause BUFF_FLUSH on desc[0].
+				 */
+				if (hs_ep->dir_in &&
+				    !hsotg->params.service_interval) {
+					int lead = (hs_ep->interval == 1) ? 4 : 1;
+					int i;
+					u32 idx = hs_ep->compl_desc;
+					u32 count;
+
+					hsotg->frame_number =
+						dwc2_hsotg_read_frameno(hsotg);
+					hs_ep->target_frame = hsotg->frame_number;
+					for (i = 0; i < lead; i++)
+						dwc2_gadget_incr_frame_num(hs_ep);
+
+					for (count = 0;
+					     count < MAX_DMA_DESC_NUM_HS_ISOC;
+					     count++) {
+						u32 st = READ_ONCE(hs_ep->desc_list[idx].status);
+
+						if (((st & DEV_DMA_BUFF_STS_MASK) >>
+						     DEV_DMA_BUFF_STS_SHIFT) !=
+						    DEV_DMA_BUFF_STS_HREADY)
+							break;
+
+						st &= ~DEV_DMA_ISOC_FRNUM_MASK;
+						st |= (hs_ep->target_frame <<
+						       DEV_DMA_ISOC_FRNUM_SHIFT) &
+						      DEV_DMA_ISOC_FRNUM_MASK;
+						WRITE_ONCE(hs_ep->desc_list[idx].status, st);
+						dwc2_gadget_incr_frame_num(hs_ep);
+
+						idx++;
+						if (idx >= MAX_DMA_DESC_NUM_HS_ISOC)
+							idx = 0;
+					}
+				}
+
+				dma_wmb();
+				dwc2_writel(hsotg, next_dma, dma_reg);
+				ctrl |= DXEPCTL_EPENA | DXEPCTL_CNAK;
+				dwc2_writel(hsotg, ctrl, depctl);
+			} else {
+				hs_ep->target_frame = TARGET_FRAME_INITIAL;
+				hs_ep->next_desc = 0;
+				hs_ep->compl_desc = 0;
+			}
+		}
 	}
 }
 
@@ -2241,17 +2363,22 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
  * @hs_ep: The isochronous endpoint.
  *
  * If EP ISOC OUT then need to flush RX FIFO to remove source of BNA
- * interrupt. Reset target frame and next_desc to allow to start
- * ISOC's on NAK interrupt for IN direction or on OUTTKNEPDIS
- * interrupt for OUT direction.
+ * interrupt. For ISOC IN, drain any already-completed DMADONE descriptors
+ * first and preserve unsent queued requests instead of silently dropping
+ * get_ep_head(), then reset target frame and descriptor indices so the next
+ * NAK cleanly re-arms the ISOC DDMA ring.
  */
 static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
 
-	if (!hs_ep->dir_in)
+	if (!hs_ep->dir_in) {
 		dwc2_flush_rx_fifo(hsotg);
-	dwc2_hsotg_complete_request(hsotg, hs_ep, get_ep_head(hs_ep), 0);
+		dwc2_hsotg_complete_request(hsotg, hs_ep,
+					    get_ep_head(hs_ep), 0);
+	} else {
+		dwc2_gadget_complete_isoc_request_ddma(hs_ep);
+	}
 
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
 	hs_ep->next_desc = 0;
@@ -2995,11 +3122,34 @@ static void dwc2_gadget_handle_nak(struct dwc2_hsotg_ep *hs_ep)
 	if (!dir_in || !hs_ep->isochronous)
 		return;
 
+	if (using_desc_dma(hsotg)) {
+		u32 epctl = dwc2_readl(hsotg, DIEPCTL(hs_ep->index));
+
+		if (hs_ep->target_frame != TARGET_FRAME_INITIAL &&
+		    !(epctl & DXEPCTL_EPENA) && !list_empty(&hs_ep->queue)) {
+			dwc2_gadget_complete_isoc_request_ddma(hs_ep);
+			hs_ep->target_frame = TARGET_FRAME_INITIAL;
+			hs_ep->next_desc = 0;
+			hs_ep->compl_desc = 0;
+		}
+	}
+
 	if (hs_ep->target_frame == TARGET_FRAME_INITIAL) {
 
 		if (using_desc_dma(hsotg)) {
+			int lead = (!hsotg->params.service_interval &&
+				    hs_ep->interval == 1) ? 4 : 1;
+			int i;
+
+			/*
+			 * Read fresh DSTS.SOFFN and give HS bInterval=1 ISOC IN
+			 * a 4-microframe (500 us) lead so SOFFN cannot overtake
+			 * desc[0] while DDMA initializes the descriptor chain.
+			 */
+			hsotg->frame_number = dwc2_hsotg_read_frameno(hsotg);
 			hs_ep->target_frame = hsotg->frame_number;
-			dwc2_gadget_incr_frame_num(hs_ep);
+			for (i = 0; i < lead; i++)
+				dwc2_gadget_incr_frame_num(hs_ep);
 
 			/* In service interval mode target_frame must
 			 * be set to last (u)frame of the service interval.
@@ -3021,6 +3171,7 @@ static void dwc2_gadget_handle_nak(struct dwc2_hsotg_ep *hs_ep)
 			return;
 		}
 
+		hsotg->frame_number = dwc2_hsotg_read_frameno(hsotg);
 		hs_ep->target_frame = hsotg->frame_number;
 		if (hs_ep->interval > 1) {
 			u32 ctrl = dwc2_readl(hsotg,
@@ -3033,8 +3184,8 @@ static void dwc2_gadget_handle_nak(struct dwc2_hsotg_ep *hs_ep)
 			dwc2_writel(hsotg, ctrl, DIEPCTL(hs_ep->index));
 		}
 
-		dwc2_hsotg_complete_request(hsotg, hs_ep,
-					    get_ep_head(hs_ep), 0);
+		if (!hs_ep->req)
+			dwc2_gadget_start_next_request(hs_ep);
 	}
 
 	if (!using_desc_dma(hsotg))
@@ -3416,6 +3567,9 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 	if (!is_usb_reset) {
 		if (dwc2_core_reset(hsotg, true))
 			return;
+		if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
+			dwc2_set_bit(hsotg, GUSBCFG, GUSBCFG_FORCEDEVMODE);
+		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
 	} else {
 		bool stuck_ep = false;
 
@@ -4415,8 +4569,36 @@ static int dwc2_hsotg_ep_dequeue(struct usb_ep *ep, struct usb_request *req)
 	}
 
 	/* Dequeue already started request */
-	if (req == &hs_ep->req->req)
+	if (using_desc_dma(hs) && hs_ep->isochronous) {
+		u32 depctl = hs_ep->dir_in ? DIEPCTL(hs_ep->index) :
+					     DOEPCTL(hs_ep->index);
+		bool ep_active = !!(dwc2_readl(hs, depctl) & DXEPCTL_EPENA);
+
+		/*
+		 * In ISOC DDMA mode hs_ep->req is NULL while the descriptor
+		 * ring is running. Halt hardware DMA and clear all descriptor
+		 * slots before unmapping/completing any queued request so DMA
+		 * can never read freed buffers on STREAMOFF or daemon exit.
+		 */
+		if (ep_active)
+			dwc2_hsotg_ep_stop_xfr(hs, hs_ep);
+		if (ep_active || hs_ep->target_frame != TARGET_FRAME_INITIAL) {
+			if (hs_ep->desc_list) {
+				int i;
+
+				for (i = 0; i < MAX_DMA_DESC_NUM_HS_ISOC; i++)
+					WRITE_ONCE(hs_ep->desc_list[i].status,
+						   DEV_DMA_BUFF_STS_HBUSY <<
+						   DEV_DMA_BUFF_STS_SHIFT);
+				dma_wmb();
+			}
+			hs_ep->target_frame = TARGET_FRAME_INITIAL;
+			hs_ep->next_desc = 0;
+			hs_ep->compl_desc = 0;
+		}
+	} else if (hs_ep->req && req == &hs_ep->req->req) {
 		dwc2_hsotg_ep_stop_xfr(hs, hs_ep);
+	}
 
 	dwc2_hsotg_complete_request(hs, hs_ep, hs_req, -ECONNRESET);
 	spin_unlock_irqrestore(&hs->lock, flags);
@@ -4643,7 +4825,7 @@ static int dwc2_hsotg_udc_start(struct usb_gadget *gadget,
 		otg_set_peripheral(hsotg->uphy->otg, &hsotg->gadget);
 
 	spin_lock_irqsave(&hsotg->lock, flags);
-	if (dwc2_hw_is_device(hsotg)) {
+	if (dwc2_is_device_mode(hsotg)) {
 		dwc2_hsotg_init(hsotg);
 		dwc2_hsotg_core_init_disconnected(hsotg, false);
 	}
@@ -4690,8 +4872,11 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
 
 	spin_lock_irqsave(&hsotg->lock, flags);
 
+	if (hsotg->ll_hw_enabled && dwc2_is_device_mode(hsotg))
+		dwc2_hsotg_core_disconnect(hsotg);
 	hsotg->driver = NULL;
 	hsotg->gadget.speed = USB_SPEED_UNKNOWN;
+	hsotg->gadget.deactivated = false;
 	hsotg->enabled = 0;
 
 	spin_unlock_irqrestore(&hsotg->lock, flags);
@@ -5179,6 +5364,14 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 		hsotg->gadget.is_otg = 1;
 	else if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
 		hsotg->op_state = OTG_STATE_B_PERIPHERAL;
+
+	/*
+	 * Assert DCTL_SFTDISCON before the first udc_start / phy_init so
+	 * functions that bind deactivated (e.g. f_uvc) do not pull D+ high
+	 * with an uninitialized EP0 before userspace opens the device.
+	 */
+	if (dwc2_is_device_mode(hsotg))
+		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
 
 	ret = dwc2_hsotg_hw_cfg(hsotg);
 	if (ret) {

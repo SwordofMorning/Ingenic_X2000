@@ -33,6 +33,7 @@
 #include <linux/workqueue.h>
 #include <linux/timer.h>
 #include <linux/poll.h>
+#include <linux/fs.h>
 #include <linux/platform_device.h>
 #include <linux/io.h>
 #include <linux/ctype.h>
@@ -61,11 +62,21 @@
 #define MINI_2S_RECHG_REG	0x63	/* CELL=2S, TRECHG=1024ms, VRECHG=200mV */
 #define MINI_2S_TIMER_REG	0x7d	/* TOPOFF_TMR=15min + safety timers + TMR2X */
 #define MINI_2S_CTRL1_REG	0xa8	/* VBUS_BACKUP=80%, VAC_OVP=12V, WD_RST=1, WD=Dis */
-#define MINI_2S_VINDPM_USB_REG	0x2e	/* 4600 mV for 5V USB (VAC1) */
-#define MINI_2S_VINDPM_EXT_REG	0x3c	/* 6000 mV (3.0V/cell) for Ext 2S 18650 (VAC2) */
-#define MINI_2S_VINDPM_USB_MV	4600
-#define MINI_2S_VINDPM_EXT_MV	6000
-#define MINI_2S_IINDPM_EXT_MA	1300
+#define MINI_2S_VINDPM_USB_REG		0x2e	/* 4600 mV for 5V USB SDP (VAC1) */
+#define MINI_2S_VINDPM_USB_WALL_REG	0x2d	/* 4500 mV for 5V wall adapter (VAC1) */
+#define MINI_2S_VINDPM_EXT_REG		0x3c	/* 6000 mV (3.0V/cell) for Ext 2S 18650 (VAC2) */
+#define MINI_2S_VINDPM_USB_MV		4600
+#define MINI_2S_VINDPM_USB_WALL_MV	4500
+#define MINI_2S_VINDPM_EXT_MV		6000
+#define MINI_2S_IINDPM_USB_ENUM_MA	500
+#define MINI_2S_IINDPM_USB_SDP_MA	1000
+#define MINI_2S_IINDPM_USB_WALL_MA	1600
+#define MINI_2S_IINDPM_EXT_MA		1300
+#define MINI_UDC_FUNCTION_PATH		"/sys/class/udc/13500000.otg/function"
+#define MINI_UDC_STATE_PATH		"/sys/class/udc/13500000.otg/state"
+#define MINI_USB_PLUG_HOLD_MS		1500U
+#define MINI_USB_WALL_DEBOUNCE_MS	5000U
+#define MINI_UVP_PROBE_MS		1500U
 #define BQ25798_NUM_WD_VAL	8
 
 /*
@@ -205,6 +216,7 @@ struct bq25798_state {
 	u8 fault_1;
 	u8 ctrl_0;
 	u8 ctrl_1;
+	u8 ctrl_2;
 	u8 ctrl_3;
 	u8 ctrl_4;
 	u8 ctrl_5;
@@ -282,6 +294,7 @@ struct bq25798_device {
 	enum bq25798_power_mode power_mode;
 	enum bq25798_cap_policy cap_policy;
 	bool user_charge_enable;
+	bool user_ilim_override;
 	bool ext_charge_int_en;
 	bool int_bat_verified;
 	bool empty_bay_latched;
@@ -289,6 +302,8 @@ struct bq25798_device {
 	bool uvp_probe_done_for_plug;
 	bool hold_chg_off_once;
 	bool prev_ext_pwr_present;
+	bool prev_usb_present;
+	bool usb_wall_mode;
 	bool irq_masked;
 	bool removing;
 	bool suspended;
@@ -299,6 +314,10 @@ struct bq25798_device {
 	bool i2c_sysfs_created;
 	u8 latched_fault_flag_0;
 	unsigned long uvp_probe_start_jiffies;
+	unsigned long chg_hold_until_jiffies;
+	unsigned long usb_plug_jiffies;
+	unsigned long usb_wall_cand_jiffies;
+	unsigned int usb_wall_cand_polls;
 	u32 charge_current_ma;
 	u32 input_limit_ma;
 	u32 last_written_iindpm_ma;
@@ -1333,6 +1352,7 @@ static int bq25798_get_state(struct bq25798_device *bq,
 		return ret;
 	state->ctrl_0     = ctrl_buf[0];
 	state->ctrl_1     = ctrl_buf[1];
+	state->ctrl_2     = ctrl_buf[2];
 	state->ctrl_3     = ctrl_buf[3];
 	state->ctrl_4     = ctrl_buf[4];
 	state->ctrl_5     = ctrl_buf[5];
@@ -1602,8 +1622,12 @@ static int bq25798_mini_2s_init(struct bq25798_device *bq)
 	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_1, MINI_2S_CTRL1_REG);
 	if (ret) return ret;
 
-	/* 2. Keep AUTO_INDET_EN=1 (0x40); clear DIS_ACDRV & PFM_FWD_DIS=0 while charging is off */
-	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_2, 0x40);
+	/* 2. Disable AUTO_INDET_EN (D+/D- are floating TP1/TP2); preserve SDRV bits */
+	ret = regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_2,
+				 BQ25798_AUTO_INDET_EN, 0);
+	if (ret) return ret;
+	ret = regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+				 BQ25798_EN_ICO, 0);
 	if (ret) return ret;
 	ret = regmap_write(bq->regmap, BQ25798_CHRG_CTRL_3, 0x00);
 	if (ret) return ret;
@@ -1614,10 +1638,12 @@ static int bq25798_mini_2s_init(struct bq25798_device *bq)
 				 BQ25798_PWM_FREQ_750KHZ);
 	if (ret) return ret;
 
-	/* 4. Enable Ship FET (Q9) presence and IBAT discharge current sensing */
+	/* 4. Enable Ship FET (Q9) presence, IBAT sensing, and polite ILIM_HIZ clamp */
 	ret = regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
-				 BQ25798_SFET_PRESENT | BQ25798_EN_IBAT,
-				 BQ25798_SFET_PRESENT | BQ25798_EN_IBAT);
+				 BQ25798_SFET_PRESENT | BQ25798_EN_IBAT |
+				 BQ25798_EN_EXTILIM,
+				 BQ25798_SFET_PRESENT | BQ25798_EN_IBAT |
+				 BQ25798_EN_EXTILIM);
 	if (ret) return ret;
 
 	/* 5. Ignore TS thermistor (fixed bias divider on board) */
@@ -1639,7 +1665,14 @@ static int bq25798_mini_2s_init(struct bq25798_device *bq)
 	ret = regmap_write(bq->regmap, BQ25798_INPUT_V_LIM, MINI_2S_VINDPM_USB_REG);
 	if (ret) return ret;
 
-	iindpm_val = (bq->input_limit_ma ? bq->input_limit_ma : 1000U) / 10U;
+	/*
+	 * Start at 1000 mA SDP limit during init (CHRG_EN=0, /CE HIGH):
+	 * int_bat_present is not yet verified, and clamping to 500 mA on a
+	 * battery-less USB-powered board (~2.1 W post-boost, no Supplement Mode)
+	 * causes VSYS UVLO brownout during OLED + Wi-Fi + USB-HS bring-up.
+	 */
+	iindpm_val = ((bq->user_ilim_override && bq->input_limit_ma) ?
+		      bq->input_limit_ma : MINI_2S_IINDPM_USB_SDP_MA) / 10U;
 	buf2[0] = (u8)((iindpm_val >> 8) & 0xff);
 	buf2[1] = (u8)(iindpm_val & 0xff);
 	ret = regmap_bulk_write(bq->regmap, BQ25798_INPUT_I_LIM_MSB, buf2, 2);
@@ -1745,10 +1778,63 @@ static void bq25798_bleed_ibat_probe_cap(struct bq25798_device *bq)
 	}
 }
 
+static int bq25798_read_sysfs_str(const char *path, char *buf, size_t bufsz)
+{
+	struct file *f;
+	loff_t pos = 0;
+	ssize_t n;
+
+	if (!buf || bufsz < 2)
+		return -EINVAL;
+	buf[0] = '\0';
+
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+
+	n = kernel_read(f, buf, bufsz - 1, &pos);
+	filp_close(f, NULL);
+	if (n < 0) {
+		buf[0] = '\0';
+		return (int)n;
+	}
+
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+			 buf[n - 1] == ' '  || buf[n - 1] == '\t'))
+		n--;
+	buf[n] = '\0';
+	return (int)n;
+}
+
+static void bq25798_get_udc_usb_status(bool *udc_bound, bool *is_not_attached,
+				       bool *is_configured)
+{
+	char func_buf[64];
+	char state_buf[32];
+	int func_len, state_len;
+
+	*udc_bound = false;
+	*is_not_attached = false;
+	*is_configured = false;
+
+	func_len = bq25798_read_sysfs_str(MINI_UDC_FUNCTION_PATH,
+					  func_buf, sizeof(func_buf));
+	if (func_len > 0 && strcmp(func_buf, "none") != 0)
+		*udc_bound = true;
+
+	state_len = bq25798_read_sysfs_str(MINI_UDC_STATE_PATH,
+					   state_buf, sizeof(state_buf));
+	if (state_len > 0) {
+		*is_not_attached = (strcmp(state_buf, "not attached") == 0);
+		*is_configured = (strcmp(state_buf, "configured") == 0);
+	}
+}
+
 static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 					     unsigned int *next_delay_ms)
 {
 	struct bq25798_state state;
+	unsigned long now = jiffies ? jiffies : 1;
 	unsigned int delay_ms = 1000U;
 	bool allow_charge = false;
 	bool hw_changed = false;
@@ -1767,10 +1853,16 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 		WRITE_ONCE(bq->safe_regs_verified, false);
 		bq->state_valid = false;
 		bq->prev_ext_pwr_present = false;
+		bq->prev_usb_present = false;
+		bq->usb_plug_jiffies = 0;
+		bq->usb_wall_cand_jiffies = 0;
+		bq->usb_wall_cand_polls = 0;
+		bq->usb_wall_mode = false;
 		bq->uvp_probe_done_for_plug = false;
 		bq->empty_bay_latched = false;
 		bq->uvp_probe_active = false;
 		bq->hold_chg_off_once = false;
+		bq->chg_hold_until_jiffies = 0;
 		return ret;
 	}
 
@@ -1794,10 +1886,14 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			 state.ctrl_1, state.ctrl_4, state.ctrl_5,
 			 state.ntc_ctrl_1, state.ichg_ma);
 		bq->prev_ext_pwr_present = false;
+		bq->usb_wall_mode = false;
+		bq->usb_wall_cand_jiffies = 0;
+		bq->usb_wall_cand_polls = 0;
 		bq->uvp_probe_done_for_plug = false;
 		bq->empty_bay_latched = false;
 		bq->uvp_probe_active = false;
 		bq->hold_chg_off_once = false;
+		bq->chg_hold_until_jiffies = 0;
 		ret = bq25798_hw_init(bq);
 		if (ret)
 			return ret;
@@ -1806,9 +1902,18 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			return ret;
 	}
 
+	/* Keep AUTO_INDET_EN=0 (floating D+/D- TP1/TP2) without clobbering SDRV bits */
+	if (state.ctrl_2 & BQ25798_AUTO_INDET_EN) {
+		if (regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_2,
+				       BQ25798_AUTO_INDET_EN, 0) == 0) {
+			state.ctrl_2 &= ~BQ25798_AUTO_INDET_EN;
+			hw_changed = true;
+		}
+	}
+
 	/* Re-unmask plug/unplug IRQ after 1s hardware debounce cooldown */
 	if (bq->irq_masked &&
-	    time_after_eq(jiffies, bq->last_irq_jiffies + msecs_to_jiffies(1000))) {
+	    time_after_eq(now, bq->last_irq_jiffies + msecs_to_jiffies(1000))) {
 		bq25798_clear_irq_flags(bq);
 		regmap_write(bq->regmap, BQ25798_CHRG_MSK_0, 0xF8);
 		bq->irq_masked = false;
@@ -1841,6 +1946,17 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_3,
 						   BQ25798_PFM_FWD_DIS, 0);
 			}
+			if (state.ctrl_0 & BQ25798_EN_ICO) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+						   BQ25798_EN_ICO, 0);
+				hw_changed = true;
+			}
+			if (!(state.ctrl_5 & BQ25798_EN_EXTILIM)) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+						   BQ25798_EN_EXTILIM,
+						   BQ25798_EN_EXTILIM);
+				hw_changed = true;
+			}
 			if (!(state.ctrl_0 & BQ25798_EN_HIZ)) {
 				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
 						   BQ25798_EN_HIZ, BQ25798_EN_HIZ);
@@ -1869,9 +1985,16 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 				bq->state_valid = true;
 			}
 			bq->prev_ext_pwr_present = false;
+			bq->prev_usb_present = false;
+			bq->usb_plug_jiffies = 0;
+			bq->usb_wall_cand_jiffies = 0;
+			bq->usb_wall_cand_polls = 0;
+			bq->usb_wall_mode = false;
+			bq->hold_chg_off_once = false;
+			bq->chg_hold_until_jiffies = 0;
 			bq->uvp_probe_active = false;
 			bq->state = state;
-			bq->state_jiffies = jiffies;
+			bq->state_jiffies = now;
 			if (next_delay_ms)
 				*next_delay_ms = 1000U;
 			return 0;
@@ -1884,6 +2007,35 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			hw_changed = true;
 		}
 		if (state.usb_present && !(state.ctrl_4 & BQ25798_EN_ACDRV1)) {
+			u32 default_usb_ilim = state.int_bat_present ?
+					       MINI_2S_IINDPM_USB_ENUM_MA :
+					       MINI_2S_IINDPM_USB_SDP_MA;
+			u32 init_usb_ilim = (bq->user_ilim_override && bq->input_limit_ma) ?
+					    bq->input_limit_ma : default_usb_ilim;
+
+			/*
+			 * Pre-clamp USB input before closing ACDRV1 FETs:
+			 * 500 mA when internal 2S battery can provide Supplement Mode,
+			 * 1000 mA on battery-less boards to prevent VSYS UVLO brownout.
+			 */
+			if (!(state.ctrl_5 & BQ25798_EN_EXTILIM)) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+						   BQ25798_EN_EXTILIM,
+						   BQ25798_EN_EXTILIM);
+				state.ctrl_5 |= BQ25798_EN_EXTILIM;
+			}
+			if (state.ctrl_0 & BQ25798_EN_ICO) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+						   BQ25798_EN_ICO, 0);
+				state.ctrl_0 &= ~BQ25798_EN_ICO;
+			}
+			if (state.vindpm_mv != MINI_2S_VINDPM_USB_MV)
+				regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
+					     MINI_2S_VINDPM_USB_REG);
+			if (bq25798_need_iindpm_write(bq, &state, init_usb_ilim))
+				bq25798_set_input_curr_lim(bq, (int)(init_usb_ilim * 1000U));
+			state.vindpm_mv = MINI_2S_VINDPM_USB_MV;
+			state.iindpm_ma = init_usb_ilim;
 			new_ctrl4 = (new_ctrl4 & ~BQ25798_EN_ACDRV2) |
 				    BQ25798_EN_ACDRV1;
 			regmap_write(bq->regmap, BQ25798_CHRG_CTRL_4, new_ctrl4);
@@ -1906,6 +2058,30 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			hw_changed = true;
 		}
 		if (state.usb_present && !(state.ctrl_4 & BQ25798_EN_ACDRV1)) {
+			u32 default_usb_ilim = state.int_bat_present ?
+					       MINI_2S_IINDPM_USB_ENUM_MA :
+					       MINI_2S_IINDPM_USB_SDP_MA;
+			u32 init_usb_ilim = (bq->user_ilim_override && bq->input_limit_ma) ?
+					    bq->input_limit_ma : default_usb_ilim;
+
+			if (!(state.ctrl_5 & BQ25798_EN_EXTILIM)) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+						   BQ25798_EN_EXTILIM,
+						   BQ25798_EN_EXTILIM);
+				state.ctrl_5 |= BQ25798_EN_EXTILIM;
+			}
+			if (state.ctrl_0 & BQ25798_EN_ICO) {
+				regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+						   BQ25798_EN_ICO, 0);
+				state.ctrl_0 &= ~BQ25798_EN_ICO;
+			}
+			if (state.vindpm_mv != MINI_2S_VINDPM_USB_MV)
+				regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
+					     MINI_2S_VINDPM_USB_REG);
+			if (bq25798_need_iindpm_write(bq, &state, init_usb_ilim))
+				bq25798_set_input_curr_lim(bq, (int)(init_usb_ilim * 1000U));
+			state.vindpm_mv = MINI_2S_VINDPM_USB_MV;
+			state.iindpm_ma = init_usb_ilim;
 			new_ctrl4 = (new_ctrl4 & ~BQ25798_EN_ACDRV2) |
 				    BQ25798_EN_ACDRV1;
 			regmap_write(bq->regmap, BQ25798_CHRG_CTRL_4, new_ctrl4);
@@ -1930,27 +2106,183 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 		break;
 	}
 
+	if (state.usb_present && !bq->prev_usb_present) {
+		bq->usb_plug_jiffies = now;
+		bq->usb_wall_cand_jiffies = 0;
+		bq->usb_wall_cand_polls = 0;
+		bq->usb_wall_mode = false;
+	} else if (!state.usb_present) {
+		bq->usb_plug_jiffies = 0;
+		bq->usb_wall_cand_jiffies = 0;
+		bq->usb_wall_cand_polls = 0;
+		bq->usb_wall_mode = false;
+	}
+	bq->prev_usb_present = state.usb_present;
+
 	/*
-	 * Dynamically maintain VINDPM (REG05) and IINDPM (REG06..07) per active source:
-	 * - USB (VAC1): VINDPM = 4600mV, IINDPM = input_limit_ma (reverts BC1.2 3A overwrite)
-	 * - Ext 2S 18650 (VAC2): VINDPM = 6000mV (prevents auto VBUS0-1.4V=7.0V lockup & UVP)
+	 * Dynamically maintain VINDPM, IINDPM, EN_EXTILIM, and EN_ICO per active source:
+	 * - USB initial plug-in (<5s), unbound UDC boot window, or attach/reset:
+	 *     IINDPM = 500mA when internal 2S battery is present (Supplement Mode),
+	 *     or 1000mA when battery-less (avoids VSYS UVLO brownout),
+	 *     VINDPM = 4600mV, EN_EXTILIM = 1, EN_ICO = 0
+	 * - USB host configured (>=5s):
+	 *     IINDPM = 1000mA, VINDPM = 4600mV, EN_EXTILIM = 1, EN_ICO = 0
+	 * - USB wall adapter (UDC gadget bound AND state == "not attached" continuously >=5s):
+	 *     IINDPM = 1600mA, VINDPM = 4500mV, EN_EXTILIM = 0, EN_ICO = 1 (~7.2W)
+	 * - Ext 2S 18650 (VAC2):
+	 *     IINDPM >= 1300mA, VINDPM = 6000mV, EN_EXTILIM = 1, EN_ICO = 0
 	 */
 	if (state.active_source == BQ_ACT_SRC_USB) {
-		u32 usb_ilim = bq->input_limit_ma ? bq->input_limit_ma : 1000U;
+		bool udc_bound = false, udc_not_attached = false, udc_configured = false;
+		bool want_extilim, want_ico;
+		u32 want_vindpm_mv, want_ilim_ma;
+		u8 want_vindpm_reg;
 
-		if (state.vindpm_mv != MINI_2S_VINDPM_USB_MV)
+		bq25798_get_udc_usb_status(&udc_bound, &udc_not_attached,
+					   &udc_configured);
+		if (udc_bound && udc_not_attached) {
+			if (!bq->usb_wall_cand_jiffies) {
+				bq->usb_wall_cand_jiffies = now;
+				bq->usb_wall_cand_polls = 1;
+			} else {
+				bq->usb_wall_cand_polls++;
+				if (bq->usb_wall_cand_polls >= 3 &&
+				    bq->usb_plug_jiffies &&
+				    time_after_eq(now, bq->usb_plug_jiffies +
+						  msecs_to_jiffies(MINI_USB_WALL_DEBOUNCE_MS)) &&
+				    time_after_eq(now, bq->usb_wall_cand_jiffies +
+						  msecs_to_jiffies(MINI_USB_WALL_DEBOUNCE_MS))) {
+					bq->usb_wall_mode = true;
+				}
+			}
+		} else {
+			bq->usb_wall_cand_jiffies = 0;
+			bq->usb_wall_cand_polls = 0;
+			bq->usb_wall_mode = false;
+		}
+
+		if (bq->user_ilim_override && bq->input_limit_ma) {
+			want_ilim_ma = bq->input_limit_ma;
+			want_vindpm_mv = bq->usb_wall_mode ?
+					 MINI_2S_VINDPM_USB_WALL_MV : MINI_2S_VINDPM_USB_MV;
+			want_vindpm_reg = bq->usb_wall_mode ?
+					  MINI_2S_VINDPM_USB_WALL_REG : MINI_2S_VINDPM_USB_REG;
+			want_extilim = (want_ilim_ma <= 1300U) && !bq->usb_wall_mode;
+			want_ico = bq->usb_wall_mode;
+		} else if (bq->usb_wall_mode) {
+			want_extilim = false;
+			want_ico = true;
+			want_vindpm_mv = MINI_2S_VINDPM_USB_WALL_MV;
+			want_vindpm_reg = MINI_2S_VINDPM_USB_WALL_REG;
+			want_ilim_ma = MINI_2S_IINDPM_USB_WALL_MA;
+		} else {
+			want_extilim = true;
+			want_ico = false;
+			want_vindpm_mv = MINI_2S_VINDPM_USB_MV;
+			want_vindpm_reg = MINI_2S_VINDPM_USB_REG;
+			/*
+			 * Only clamp to 500 mA pre-enumeration when internal 2S
+			 * battery is confirmed present for BQ25798 Supplement Mode;
+			 * keep 1000 mA on battery-less USB boards to prevent VSYS UVLO.
+			 */
+			if (!state.int_bat_present ||
+			    (udc_configured && bq->usb_plug_jiffies &&
+			     time_after_eq(now, bq->usb_plug_jiffies +
+					   msecs_to_jiffies(MINI_USB_WALL_DEBOUNCE_MS))))
+				want_ilim_ma = MINI_2S_IINDPM_USB_SDP_MA;
+			else
+				want_ilim_ma = MINI_2S_IINDPM_USB_ENUM_MA;
+		}
+
+		if (!want_ico && (state.ctrl_0 & BQ25798_EN_ICO)) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+					   BQ25798_EN_ICO, 0);
+			state.ctrl_0 &= ~BQ25798_EN_ICO;
+			hw_changed = true;
+		}
+		if (!!(state.ctrl_5 & BQ25798_EN_EXTILIM) != want_extilim) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+					   BQ25798_EN_EXTILIM,
+					   want_extilim ? BQ25798_EN_EXTILIM : 0);
+			if (want_extilim)
+				state.ctrl_5 |= BQ25798_EN_EXTILIM;
+			else
+				state.ctrl_5 &= ~BQ25798_EN_EXTILIM;
+			hw_changed = true;
+		}
+		if (state.vindpm_mv != want_vindpm_mv) {
 			regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
-				     MINI_2S_VINDPM_USB_REG);
-		if (bq25798_need_iindpm_write(bq, &state, usb_ilim))
-			bq25798_set_input_curr_lim(bq, (int)(usb_ilim * 1000U));
+				     want_vindpm_reg);
+			hw_changed = true;
+		}
+		if (bq25798_need_iindpm_write(bq, &state, want_ilim_ma)) {
+			bq25798_set_input_curr_lim(bq, (int)(want_ilim_ma * 1000U));
+			hw_changed = true;
+		}
+		/* Enable EN_ICO | FORCE_ICO last so BQ25798 starts ICO (AUTO_INDET_EN=0) */
+		if (want_ico && !(state.ctrl_0 & BQ25798_EN_ICO)) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+					   BQ25798_EN_ICO | BQ25798_FORCE_ICO,
+					   BQ25798_EN_ICO | BQ25798_FORCE_ICO);
+			hw_changed = true;
+		}
 	} else if (state.active_source == BQ_ACT_SRC_EXT) {
-		u32 ext_ilim = max(bq->input_limit_ma, (u32)MINI_2S_IINDPM_EXT_MA);
+		u32 ext_ilim = max(bq->user_ilim_override ? bq->input_limit_ma : 0U,
+				   (u32)MINI_2S_IINDPM_EXT_MA);
 
-		if (state.vindpm_mv != MINI_2S_VINDPM_EXT_MV)
+		if (state.ctrl_0 & BQ25798_EN_ICO) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+					   BQ25798_EN_ICO, 0);
+			hw_changed = true;
+		}
+		if (!(state.ctrl_5 & BQ25798_EN_EXTILIM)) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+					   BQ25798_EN_EXTILIM,
+					   BQ25798_EN_EXTILIM);
+			state.ctrl_5 |= BQ25798_EN_EXTILIM;
+			hw_changed = true;
+		}
+		if (state.vindpm_mv != MINI_2S_VINDPM_EXT_MV) {
 			regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
 				     MINI_2S_VINDPM_EXT_REG);
-		if (bq25798_need_iindpm_write(bq, &state, ext_ilim))
+			hw_changed = true;
+		}
+		if (bq25798_need_iindpm_write(bq, &state, ext_ilim)) {
 			bq25798_set_input_curr_lim(bq, (int)(ext_ilim * 1000U));
+			hw_changed = true;
+		}
+	} else {
+		/*
+		 * Unplugged: pre-stage polite 500 mA USB defaults only when an
+		 * internal battery is present for Supplement Mode; otherwise 1000 mA.
+		 */
+		u32 default_idle_ilim = state.int_bat_present ?
+					MINI_2S_IINDPM_USB_ENUM_MA :
+					MINI_2S_IINDPM_USB_SDP_MA;
+		u32 idle_ilim = (bq->user_ilim_override && bq->input_limit_ma) ?
+				bq->input_limit_ma : default_idle_ilim;
+
+		if (state.ctrl_0 & BQ25798_EN_ICO) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_0,
+					   BQ25798_EN_ICO, 0);
+			hw_changed = true;
+		}
+		if (!(state.ctrl_5 & BQ25798_EN_EXTILIM)) {
+			regmap_update_bits(bq->regmap, BQ25798_CHRG_CTRL_5,
+					   BQ25798_EN_EXTILIM,
+					   BQ25798_EN_EXTILIM);
+			state.ctrl_5 |= BQ25798_EN_EXTILIM;
+			hw_changed = true;
+		}
+		if (state.vindpm_mv != MINI_2S_VINDPM_USB_MV) {
+			regmap_write(bq->regmap, BQ25798_INPUT_V_LIM,
+				     MINI_2S_VINDPM_USB_REG);
+			hw_changed = true;
+		}
+		if (bq25798_need_iindpm_write(bq, &state, idle_ilim)) {
+			bq25798_set_input_curr_lim(bq, (int)(idle_ilim * 1000U));
+			hw_changed = true;
+		}
 	}
 
 	ext_pwr_can_chg = (state.active_source == BQ_ACT_SRC_USB) ||
@@ -1959,12 +2291,17 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 
 	if (ext_pwr_can_chg && !bq->prev_ext_pwr_present) {
 		bq->uvp_probe_done_for_plug = false;
-		if (state.int_bat_mv >= 4500U && !(state.ctrl_0 & BQ25798_CHRG_EN))
+		if (state.active_source == BQ_ACT_SRC_USB ||
+		    (state.int_bat_mv >= 4500U && !(state.ctrl_0 & BQ25798_CHRG_EN))) {
 			bq->hold_chg_off_once = true;
+			bq->chg_hold_until_jiffies = now +
+				msecs_to_jiffies(MINI_USB_PLUG_HOLD_MS);
+		}
 	}
 	if (!ext_pwr_can_chg) {
 		bq->uvp_probe_active = false;
 		bq->hold_chg_off_once = false;
+		bq->chg_hold_until_jiffies = 0;
 	}
 	bq->prev_ext_pwr_present = ext_pwr_can_chg;
 
@@ -2002,8 +2339,9 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			bq->int_bat_verified = false;
 			state.int_bat_present = false;
 			allow_charge = false;
-		} else if (time_after_eq(jiffies,
-			   bq->uvp_probe_start_jiffies + msecs_to_jiffies(220))) {
+		} else if (time_after_eq(now,
+			   bq->uvp_probe_start_jiffies +
+			   msecs_to_jiffies(MINI_UVP_PROBE_MS))) {
 			u32 check_mv = 0;
 
 			bq->uvp_probe_active = false;
@@ -2034,23 +2372,32 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 			delay_ms = 250U;
 		}
 	} else if (ext_pwr_can_chg && bq->user_charge_enable) {
-		if (state.int_bat_present) {
-			if (bq->hold_chg_off_once) {
-				/* Hold 1 short cycle (300ms) with CHRG_EN=0 to capture clean V_rest */
-				bq->hold_chg_off_once = false;
-				allow_charge = false;
-				delay_ms = 300U;
-			} else {
+		if (bq->hold_chg_off_once && bq->chg_hold_until_jiffies &&
+		    time_before(now, bq->chg_hold_until_jiffies)) {
+			/*
+			 * Hold CHRG_EN=0 for 1500ms on USB plug-in so PC USB 2.0
+			 * enumeration never suffers VBUS droop or cable GND bounce,
+			 * while also capturing clean V_rest.
+			 */
+			unsigned int rem_ms = jiffies_to_msecs(
+				bq->chg_hold_until_jiffies - now);
+
+			allow_charge = false;
+			delay_ms = clamp(rem_ms, 50U, MINI_USB_PLUG_HOLD_MS);
+		} else {
+			bq->hold_chg_off_once = false;
+			bq->chg_hold_until_jiffies = 0;
+			if (state.int_bat_present) {
 				allow_charge = true;
+			} else if (!bq->empty_bay_latched && !bq->uvp_probe_done_for_plug) {
+				/* Single 1500ms 100mA IBAT_SHORT wake-up probe after plug hold */
+				bq->latched_fault_flag_0 = 0;
+				bq->uvp_probe_active = true;
+				bq->uvp_probe_done_for_plug = true;
+				bq->uvp_probe_start_jiffies = now;
+				allow_charge = true;
+				delay_ms = 250U;
 			}
-		} else if (!bq->empty_bay_latched && !bq->uvp_probe_done_for_plug) {
-			/* Single 250ms 100mA IBAT_SHORT wake-up probe on plug-in */
-			bq->latched_fault_flag_0 = 0;
-			bq->uvp_probe_active = true;
-			bq->uvp_probe_done_for_plug = true;
-			bq->uvp_probe_start_jiffies = jiffies;
-			allow_charge = true;
-			delay_ms = 250U;
 		}
 	}
 
@@ -2085,7 +2432,7 @@ static int bq25798_apply_power_policy_locked(struct bq25798_device *bq,
 	}
 
 	bq->state = state;
-	bq->state_jiffies = jiffies;
+	bq->state_jiffies = now;
 	if (next_delay_ms)
 		*next_delay_ms = delay_ms;
 	return 0;
@@ -2175,6 +2522,7 @@ static int bq25798_charger_set_property(struct power_supply *psy,
 		ret = bq25798_set_input_curr_lim(bq, val->intval);
 		if (!ret) {
 			bq->input_limit_ma = (u32)(val->intval / 1000);
+			bq->user_ilim_override = true;
 			bq->state_valid = false;
 		}
 		mutex_unlock(&bq->lock);
@@ -2191,6 +2539,8 @@ static int bq25798_charger_set_property(struct power_supply *psy,
 			ret = bq25798_apply_power_policy_locked(bq, &delay_ms);
 		} else {
 			bq->user_charge_enable = false;
+			bq->hold_chg_off_once = false;
+			bq->chg_hold_until_jiffies = 0;
 			ret = bq25798_apply_power_policy_locked(bq, &delay_ms);
 		}
 		if (!ret && !bq->removing)
@@ -2265,14 +2615,16 @@ static int bq25798_charger_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		if (!state.chrg_type || (state.chrg_type == BQ25798_OTG_MODE))
+		if ((!state.usb_present && !state.ext_bat_present) ||
+		    state.active_source == BQ_ACT_SRC_INT ||
+		    state.chrg_type == BQ25798_OTG_MODE)
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else if (!state.chrg_status)
-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		else if (state.chrg_status == BQ25798_TERM_CHRG)
 			val->intval = POWER_SUPPLY_STATUS_FULL;
-		else
+		else if (state.chrg_status != BQ25798_NOT_CHRGING)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		switch (state.chrg_status) {
@@ -2311,9 +2663,9 @@ static int bq25798_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = state.ac2_present;
 		break;
-	/* Mini wiring: VAC1 is USB_VBUS. */
+	/* Mini wiring: online when either USB (VAC1) or Ext 2S (VAC2) supplies power. */
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = state.ac1_present;
+		val->intval = (state.usb_present || state.ext_bat_present) ? 1 : 0;
 		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		if (!state.chrg_type) {
@@ -2428,7 +2780,7 @@ static int bq25798_battery_get_property(struct power_supply *psy,
 		else if (state.chrg_status != BQ25798_NOT_CHRGING)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else if (state.active_source == BQ_ACT_SRC_INT ||
-			 state.active_source == BQ_ACT_SRC_EXT)
+			 (!state.usb_present && !state.ext_bat_present))
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -3053,8 +3405,10 @@ static ssize_t charge_enable_store(struct device *dev,
 		return -ENODEV;
 	}
 	bq->user_charge_enable = (val == 1);
-	if (!bq->user_charge_enable)
+	if (!bq->user_charge_enable) {
 		bq->hold_chg_off_once = false;
+		bq->chg_hold_until_jiffies = 0;
+	}
 	ret = bq25798_apply_power_policy_locked(bq, &delay_ms);
 	if (!ret && !bq->removing)
 		mod_delayed_work(system_wq, &bq->charge_policy_work,
@@ -3300,13 +3654,29 @@ static ssize_t input_current_limit_ma_store(struct device *dev,
 
 	if (!bq)
 		return -ENODEV;
-	if (kstrtoul(buf, 0, &ma) || ma < 100 || ma > 3300)
+	if (kstrtoul(buf, 0, &ma) || (ma != 0 && (ma < 100 || ma > 3300)))
 		return -EINVAL;
 	if (mutex_lock_interruptible(&bq->lock))
 		return -ERESTARTSYS;
-	bq->input_limit_ma = (u32)ma;
-	ret = bq25798_set_input_curr_lim(bq, (int)(ma * 1000));
-	bq->state_valid = false;
+	if (bq->removing) {
+		mutex_unlock(&bq->lock);
+		return -ENODEV;
+	}
+	if (ma == 0) {
+		unsigned int delay_ms = 1000U;
+
+		bq->user_ilim_override = false;
+		bq->input_limit_ma = MINI_2S_IINDPM_USB_SDP_MA;
+		ret = bq25798_apply_power_policy_locked(bq, &delay_ms);
+		if (!ret && !bq->removing)
+			mod_delayed_work(system_wq, &bq->charge_policy_work,
+					 msecs_to_jiffies(delay_ms));
+	} else {
+		bq->input_limit_ma = (u32)ma;
+		bq->user_ilim_override = true;
+		ret = bq25798_set_input_curr_lim(bq, (int)(ma * 1000));
+		bq->state_valid = false;
+	}
 	mutex_unlock(&bq->lock);
 	return ret ? ret : count;
 }
@@ -3403,7 +3773,7 @@ static ssize_t status_show(struct device *dev,
 		"sadc_aux1_mv=%u(raw=%u) sadc_aux0_mv=%u(raw=%u) (int=AUX%u ext=AUX%u)\n"
 		"ibat_ma=%d ibus_ma=%d ichg_set_ma=%u iindpm_set_ma=%u vindpm_mv=%u tdie_decic=%d pwm_freq_khz=%u\n"
 		"SOC(int_raw=%d.%02d%% r_chg=%dmOhm r_dis=%dmOhm v_polar=%dmV design=%umAh full_latch=%d empty_bay=%d)\n"
-		"REG(0F=0x%02X 10=0x%02X 12=0x%02X 13=0x%02X 14=0x%02X 1B=0x%02X 20=0x%02X 21=0x%02X)\n",
+		"REG(0F=0x%02X 10=0x%02X 11=0x%02X 12=0x%02X 13=0x%02X 14=0x%02X 1B=0x%02X 20=0x%02X 21=0x%02X)\n",
 		bq25798_power_mode_str(pmode),
 		bq25798_active_src_str(st.active_source),
 		bq25798_chrg_status_str(st.chrg_status),
@@ -3430,7 +3800,7 @@ static ssize_t status_show(struct device *dev,
 		st.int_soc_x100 / 100, abs(st.int_soc_x100 % 100),
 		r_chg, r_dis, v_pol, design_mah,
 		full_latched ? 1 : 0, empty_latched ? 1 : 0,
-		st.ctrl_0, st.ctrl_1, st.ctrl_3, st.ctrl_4, st.ctrl_5,
+		st.ctrl_0, st.ctrl_1, st.ctrl_2, st.ctrl_3, st.ctrl_4, st.ctrl_5,
 		st.stat_0, st.fault_0, st.fault_1);
 }
 static DEVICE_ATTR_RO(status);
@@ -3926,10 +4296,16 @@ static int __maybe_unused bq25798_resume(struct device *dev)
 	WRITE_ONCE(bq_dev->suspended, false);
 	bq_dev->state_valid = false;
 	bq_dev->prev_ext_pwr_present = false;
+	bq_dev->prev_usb_present = false;
+	bq_dev->usb_plug_jiffies = 0;
+	bq_dev->usb_wall_cand_jiffies = 0;
+	bq_dev->usb_wall_cand_polls = 0;
+	bq_dev->usb_wall_mode = false;
 	bq_dev->uvp_probe_done_for_plug = false;
 	bq_dev->empty_bay_latched = false;
 	bq_dev->uvp_probe_active = false;
 	bq_dev->hold_chg_off_once = false;
+	bq_dev->chg_hold_until_jiffies = 0;
 	bq_dev->soc.last_update_jiffies = 0;
 	ret = bq25798_hw_init(bq_dev);
 	if (ret) {

@@ -21,6 +21,12 @@
 #include <linux/sched.h>
 #include <linux/ioctl.h>
 #include <linux/compiler.h>
+#include <linux/uaccess.h>
+#include <linux/smp.h>
+#include <linux/fcntl.h>
+#include <asm/cacheflush.h>
+#include <asm/r4kcache.h>
+#include <asm/pgtable-bits.h>
 #include <soc/base.h>
 
 #include "common.h"
@@ -36,6 +42,11 @@
 #define CMD_enable_cfg    _IO('i', 81)
 #define CMD_disable_cfg   _IO('i', 82)
 #define CMD_read_reg      _IOWR('i', 83, unsigned long)
+#define CMD_get_wb_index  _IOR('i', 84, int)
+#define CMD_sync_cache    _IOW('i', 85, unsigned int)
+
+#define JZFB_CACHE_L2_CHUNK_SIZE  (16UL * 1024UL)
+#define JZFB_CACHE_BATCH_SIZE     (256UL * 1024UL)
 
 enum display_mode {
     COMPOSER_DISPLAY,
@@ -118,6 +129,7 @@ static struct {
     int pan_display_sync;
     int frame_index;
     int wb_index;
+    int last_wb_index;
 
     wait_queue_head_t wait_queue;
 
@@ -373,6 +385,124 @@ static inline void m_cache_sync(void *mem, int size)
     dma_cache_wback((unsigned long)mem, size);
 }
 
+struct jzfb_cache_range_args {
+    unsigned long start;
+    unsigned long end;
+};
+
+static void jzfb_smp_wback_inv_l1d_all(void *info)
+{
+    unsigned long lsize = cpu_dcache_line_size();
+    unsigned long start = INDEX_BASE;
+    unsigned long end = start + current_cpu_data.dcache.waysize;
+    unsigned long ws_inc = 1UL << current_cpu_data.dcache.waybit;
+    unsigned long ws_end = current_cpu_data.dcache.ways <<
+                           current_cpu_data.dcache.waybit;
+    unsigned long ws, addr;
+
+    (void)info;
+    if (!lsize)
+        return;
+
+    for (ws = 0; ws < ws_end; ws += ws_inc)
+        for (addr = start; addr < end; addr += lsize)
+            flush_dcache_line_indexed(addr | ws);
+    __sync();
+}
+
+static void jzfb_smp_inv_l1d_edges(void *info)
+{
+    const struct jzfb_cache_range_args *args = info;
+    unsigned long lsize = cpu_dcache_line_size();
+    unsigned long cmask = lsize - 1;
+    unsigned long lmask = ~cmask;
+    unsigned long start = args->start;
+    unsigned long end = args->end;
+
+    if (!lsize || start >= end)
+        return;
+
+    if (start & cmask) {
+        flush_dcache_line(start & lmask);
+        start = (start + cmask) & lmask;
+    }
+    if (end & cmask) {
+        flush_dcache_line((end - 1) & lmask);
+        end = end & lmask;
+    }
+    if (start < end)
+        blast_inv_dcache_range(start, end);
+    __sync();
+}
+
+static void jzfb_smp_inv_l1d_pure(void *info)
+{
+    const struct jzfb_cache_range_args *args = info;
+
+    if (args->start < args->end)
+        blast_inv_dcache_range(args->start, args->end);
+    __sync();
+}
+
+/*
+ * SMP-safe DEV_TO_MEM cache invalidation for dual-core XBurst2 (non-inclusive
+ * 32 KiB per-core L1D + shared PIPT L2). Keeps dma_cache_inv() sub-chunks at
+ * 16 KiB (< 32 KiB dcache_size) so r4k_dma_cache_inv() never degrades into
+ * local-only Index_Writeback_Inv_D.
+ */
+static void jzfb_smp_dma_inv(void *mem, unsigned long size)
+{
+    unsigned long cur = (unsigned long)mem;
+    unsigned long remaining = size;
+
+    if (!mem || !size)
+        return;
+
+    while (remaining > 0) {
+        unsigned long batch = min(remaining, JZFB_CACHE_BATCH_SIZE);
+        struct jzfb_cache_range_args args;
+        unsigned long sub_cur, sub_rem;
+
+        if (batch < remaining && !PAGE_ALIGNED(cur + batch)) {
+            unsigned long aligned_end = ALIGN(cur + batch, PAGE_SIZE);
+            if (aligned_end > cur && aligned_end - cur < remaining)
+                batch = aligned_end - cur;
+        }
+
+        args.start = cur;
+        args.end = cur + batch;
+
+        on_each_cpu(jzfb_smp_inv_l1d_edges, &args, 1);
+
+        sub_cur = cur;
+        sub_rem = batch;
+        while (sub_rem > 0) {
+            unsigned long sub = min(sub_rem, JZFB_CACHE_L2_CHUNK_SIZE);
+
+            if (sub < sub_rem && !PAGE_ALIGNED(sub_cur + sub)) {
+                unsigned long aligned_end = ALIGN(sub_cur + sub, PAGE_SIZE);
+                if (aligned_end > sub_cur && aligned_end - sub_cur < sub_rem &&
+                    aligned_end - sub_cur <= JZFB_CACHE_L2_CHUNK_SIZE)
+                    sub = aligned_end - sub_cur;
+                else if ((sub_cur + sub) & ~PAGE_MASK)
+                    sub = (sub_cur + sub) - ((sub_cur + sub) & ~PAGE_MASK);
+            }
+
+            dma_cache_inv(sub_cur, sub);
+            sub_cur += sub;
+            sub_rem -= sub;
+        }
+
+        on_each_cpu(jzfb_smp_inv_l1d_pure, &args, 1);
+
+        cur += batch;
+        remaining -= batch;
+
+        if (remaining > 0)
+            cond_resched();
+    }
+}
+
 static void init_fbdev_frame_layer(void)
 {
     int i;
@@ -445,7 +575,7 @@ static void init_fbdev_data(struct fbdev_data *fbdev, int frame_count)
         cfg->fb_fmt = info->fb_fmt;
         cfg->rgb.mem = info->fb_mem;
         cfg->rgb.stride = info->bytes_per_line;
-        cfg->alpha.enable = 1;
+        cfg->alpha.enable = (fbdev->alpha < 255) ? 1 : 0;
         cfg->alpha.value = fbdev->alpha;
     } else {
         info->xres = pdata->xres;
@@ -735,22 +865,27 @@ static void enable_fb_locked(struct fbdev_data *preferred_fbdev, bool run_post_d
     dpu_config_composer_ch();
     jzfb.display_mode = COMPOSER_DISPLAY;
 
-    if (jzfb.mixer_enable) {
+    if (jzfb.mixer_enable && jzfb.fbdev[4].is_enable &&
+        jzfb.fbdev[4].user.frame_count > 0 && jzfb.fbdev[4].fb_mem) {
         jzfb.mixer_cfg.xres = jzfb.layer_xres;
         jzfb.mixer_cfg.yres = jzfb.layer_yres;
         jzfb.mixer_cfg.format = jzfb.pdata->fb_fmt;
         jzfb.mixer_cfg.dst_mem = jzfb.fbdev[4].fb_mem;
 
         jzfb.mixer = fb_layer_mixer_create(jzfb.dev);
-        fb_layer_mixer_set_output_frame(jzfb.mixer, &jzfb.mixer_cfg);
+        if (jzfb.mixer) {
+            fb_layer_mixer_set_output_frame(jzfb.mixer, &jzfb.mixer_cfg);
 
-        for (i = 0; i < 4; i++) {
-            if (jzfb.fbdev[i].is_enable)
-                fb_layer_mixer_set_input_layer(jzfb.mixer, i, &jzfb.fbdev[i].layer_cfg);
+            for (i = 0; i < 4; i++) {
+                if (jzfb.fbdev[i].is_enable)
+                    fb_layer_mixer_set_input_layer(jzfb.mixer, i, &jzfb.fbdev[i].layer_cfg);
+            }
+
+            jzfb.display_mode = SRDMA_DISPLAY;
+            dpu_config_srdma_ch();
+        } else {
+            printk(KERN_ERR "jzfb: fb_layer_mixer_create failed; staying in COMPOSER_DISPLAY\n");
         }
-
-        jzfb.display_mode = SRDMA_DISPLAY;
-        dpu_config_srdma_ch();
     }
 
     jzfb_prepare_initial_frames_locked(preferred_fbdev);
@@ -834,10 +969,11 @@ static void disable_fb(void)
     clk_disable_unprepare(jzfb.clk);
     clk_disable_unprepare(jzfb.pclk);
 
-    if (jzfb.display_mode == SRDMA_DISPLAY) {
+    if (jzfb.display_mode == SRDMA_DISPLAY && jzfb.mixer) {
         fb_layer_mixer_delete(jzfb.mixer);
         jzfb.mixer = NULL;
     }
+    jzfb.display_mode = COMPOSER_DISPLAY;
 
     if (lcd_is_inited)
         lcd_is_inited = 0;
@@ -915,7 +1051,10 @@ static int lcdc_slcd_pan_display(struct lcdc_frame *frame, struct fbdev_data *fb
 static void lcdc_config_composer_layer(struct fbdev_data *fbdev,  struct lcdc_frame *frame, unsigned int fb_index)
 {
     int layer_id = fbdev - jzfb.fbdev;
-    fbdev->layer_cfg.rgb.mem = fbdev->user.fb_mem + fb_index * fbdev->user.bytes_per_frame;
+
+    if (fbdev->user.fb_mem && fbdev->user.frame_count > 0 &&
+        fb_index < fbdev->user.frame_count)
+        fbdev->layer_cfg.rgb.mem = fbdev->user.fb_mem + fb_index * fbdev->user.bytes_per_frame;
 
     if (!fbdev->is_user_setting)
         lcdc_config_layer(frame, layer_id, &fbdev->layer_cfg);
@@ -926,7 +1065,10 @@ static void lcdc_config_composer_layer(struct fbdev_data *fbdev,  struct lcdc_fr
 static void lcdc_config_mixer_layer(struct fbdev_data *fbdev, struct fb_layer_mixer_dev *mixer, unsigned int fb_index)
 {
     int layer_id = fbdev - jzfb.fbdev;
-    fbdev->layer_cfg.rgb.mem = fbdev->user.fb_mem + fb_index * fbdev->user.bytes_per_frame;
+
+    if (fbdev->user.fb_mem && fbdev->user.frame_count > 0 &&
+        fb_index < fbdev->user.frame_count)
+        fbdev->layer_cfg.rgb.mem = fbdev->user.fb_mem + fb_index * fbdev->user.bytes_per_frame;
 
     if (!fbdev->is_user_setting)
         fb_layer_mixer_set_input_layer(mixer, layer_id, &fbdev->layer_cfg);
@@ -946,14 +1088,20 @@ static void lcdc_config_srdma(struct fbdev_data *fbdev, struct lcdc_frame *frame
 static void run_fb_mixer(int index)
 {
     struct fbdev_data *fb_srdma = &jzfb.fbdev[4];
+    void *dst_mem;
 
     if (is_rotated)
-        jzfb.mixer_cfg.dst_mem = jzfb.rotator_buf;
+        dst_mem = jzfb.rotator_buf;
     else
-        jzfb.mixer_cfg.dst_mem = fb_srdma->user.fb_mem + index * fb_srdma->user.bytes_per_frame;
+        dst_mem = fb_srdma->user.fb_mem + index * fb_srdma->user.bytes_per_frame;
+
+    jzfb.mixer_cfg.dst_mem = dst_mem;
     fb_layer_mixer_set_output_frame(jzfb.mixer, &jzfb.mixer_cfg);
 
     fb_layer_mixer_work_out_one_frame(jzfb.mixer);
+
+    if (!is_rotated && dst_mem && fb_srdma->user.bytes_per_frame > 0)
+        jzfb_smp_dma_inv(dst_mem, fb_srdma->user.bytes_per_frame);
 }
 
 static struct lcdc_frame *get_display_frame(void)
@@ -973,7 +1121,10 @@ static int get_wb_index(void)
     int index;
     struct fbdev_data *fb_srdma = &jzfb.fbdev[4];
 
-    index = jzfb.wb_index % fb_srdma->frame_count;
+    if (fb_srdma->user.frame_count == 0)
+        return 0;
+
+    index = jzfb.wb_index % fb_srdma->user.frame_count;
     jzfb.wb_index++;
 
     return index;
@@ -1106,9 +1257,15 @@ static void jzfb_prepare_initial_frames_locked(struct fbdev_data *preferred_fbde
         jzfb.fbdev[4].user.frame_count > 0) {
         run_fb_mixer(0);
         if (is_rotated) {
-            jzfb.rotator.dst_buf = (void *)virt_to_phys(jzfb.fbdev[4].user.fb_mem);
+            void *dst_buf = jzfb.fbdev[4].user.fb_mem;
+
+            jzfb.rotator.dst_buf = (void *)virt_to_phys(dst_buf);
             rotator_complete_conversion(&jzfb.rotator);
+            jzfb_smp_dma_inv(dst_buf, jzfb.fbdev[4].user.bytes_per_frame);
         }
+        smp_wmb();
+        WRITE_ONCE(jzfb.last_wb_index, 0);
+        jzfb.wb_index = 1;
         lcdc_config_srdma(&jzfb.fbdev[4], &jzfb.frames[0], 0);
         lcdc_config_srdma(&jzfb.fbdev[4], &jzfb.frames[1], 0);
     }
@@ -1118,18 +1275,25 @@ static void jzfb_prepare_initial_frames_locked(struct fbdev_data *preferred_fbde
 
 void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
 {
-    assert(fbdev);
-    assert(fbdev->is_enable);
-    assert(fb_index < fbdev->frame_count);
     int ret = 0;
     void (*post_fn)(void) = NULL;
-
     unsigned int wb_index;
+    struct lcdc_frame *ready_frame = &jzfb.frames[2];
+    struct lcdc_frame *display_frame;
+    bool skip_hw_pan;
+
+    if (!fbdev || !fbdev->is_enable)
+        return;
+
+    if (!fbdev->is_user_setting && fbdev->layer_cfg.layer_enable &&
+        (fbdev->user.frame_count == 0 || fb_index >= fbdev->user.frame_count)) {
+        printk(KERN_ERR "jzfb: pan_display invalid fb_index=%u (frame_count=%u)\n",
+               fb_index, fbdev->user.frame_count);
+        return;
+    }
 
     /* 刷新非cacheline对齐的写穿透cache/内存 */
     fast_iob();
-
-    struct lcdc_frame *ready_frame = &jzfb.frames[2];
 
     mutex_lock(&jzfb.frames_lock);
 
@@ -1153,7 +1317,7 @@ void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
     }
     jzfb.display_count = 0;
 
-    struct lcdc_frame *display_frame = get_display_frame();
+    display_frame = get_display_frame();
     copy_lcdc_frame(display_frame, ready_frame);
 
     mutex_unlock(&jzfb.frames_lock);
@@ -1167,13 +1331,17 @@ void lcdc_pan_display(struct fbdev_data *fbdev, unsigned int fb_index)
             void *dst_buf = jzfb.fbdev[4].user.fb_mem + wb_index * jzfb.fbdev[4].user.bytes_per_frame;
             jzfb.rotator.dst_buf = (void*)virt_to_phys(dst_buf);
             rotator_complete_conversion(&jzfb.rotator);
+            jzfb_smp_dma_inv(dst_buf, jzfb.fbdev[4].user.bytes_per_frame);
         }
+
+        smp_wmb();
+        WRITE_ONCE(jzfb.last_wb_index, (int)wb_index);
 
         lcdc_config_srdma(&jzfb.fbdev[4], display_frame, wb_index);
     }
 
     jzfb.active_hw_frame = display_frame;
-    bool skip_hw_pan = (jzfb.vpg_active != 0) || (jzfb.dsi_standby != 0);
+    skip_hw_pan = (jzfb.vpg_active != 0) || (jzfb.dsi_standby != 0);
 
     if (!skip_hw_pan) {
         if (!is_video_mode(jzfb.pdata))
@@ -1259,13 +1427,16 @@ static int jzfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
 
     /* 0: cachable,write through (cache + cacheline对齐写穿)
      * 1: uncachable,write Acceleration (uncache + 硬件写加速)
-     * 2: uncachable
+     * 2: uncachable (selected when opened with O_DSYNC)
      * 3: cachable
      * pan_display 模式需要调用pan_display 接口,在那里去fast_iob()
      * 把非cacheline 对齐的内存同步一下
      */
     pgprot_val(vma->vm_page_prot) &= ~_CACHE_MASK;
-    pgprot_val(vma->vm_page_prot) |= 0;
+    if (vma->vm_file && (vma->vm_file->f_flags & O_DSYNC))
+        pgprot_val(vma->vm_page_prot) |= _CACHE_UNCACHED;
+    else
+        pgprot_val(vma->vm_page_prot) |= 0;
 
     if (io_remap_pfn_range(vma, vma->vm_start, off >> PAGE_SHIFT,
                            vma->vm_end - vma->vm_start, vma->vm_page_prot))
@@ -1311,16 +1482,60 @@ static int jzfb_ioctl(struct fb_info *info, unsigned int cmd, unsigned long arg)
     struct fbdev_data *fbdev = info->par;
     int ret;
 
+    if (!jzfb.pdata || jzfb.unregistering)
+        return -ENODEV;
+
+    /* Handled before >= 4 reject so SRDMA /dev/fb3 (fbdev[4]) is supported */
+    if (cmd == CMD_get_wb_index) {
+        int idx;
+
+        if (!jzfb.fbdev[4].is_enable || jzfb.fbdev[4].user.frame_count == 0)
+            return -ENODEV;
+        idx = READ_ONCE(jzfb.last_wb_index);
+        if (idx < 0 || idx >= (int)jzfb.fbdev[4].user.frame_count)
+            idx = 0;
+        if (put_user(idx, (int __user *)arg))
+            return -EFAULT;
+        return 0;
+    }
+
+    if (cmd == CMD_sync_cache) {
+        unsigned int frm_idx = 0;
+
+        if (arg && get_user(frm_idx, (unsigned int __user *)arg))
+            return -EFAULT;
+
+        if (fbdev - jzfb.fbdev < 4) {
+            /* CPU-written FB (CCA=0 write-through): sync both cores' 32 KiB L1D */
+            on_each_cpu(jzfb_smp_wback_inv_l1d_all, NULL, 1);
+            return 0;
+        }
+
+        /* SRDMA DMA writeback FB: SMP-invalidate L1D + L2 for requested slot */
+        if (!fbdev->user.fb_mem || fbdev->user.frame_count == 0)
+            return 0;
+        if (frm_idx >= fbdev->user.frame_count)
+            return -EINVAL;
+        jzfb_smp_dma_inv(fbdev->user.fb_mem +
+                         frm_idx * fbdev->user.bytes_per_frame,
+                         fbdev->user.bytes_per_frame);
+        return 0;
+    }
+
     if (fbdev - jzfb.fbdev >= 4) {
-        printk(KERN_ERR "jzfb: srdma fb not support ioctl\n");
-        return -1;
+        printk(KERN_ERR "jzfb: srdma fb not support ioctl 0x%x\n", cmd);
+        return -EINVAL;
     }
 
     switch (cmd) {
     case CMD_set_cfg: {
-        struct lcdc_layer *cfg = (void *)arg;
-        if (!cfg)
+        struct lcdc_layer kcfg;
+        struct lcdc_layer *cfg = &kcfg;
+
+        if (!arg)
             return -EINVAL;
+        if (copy_from_user(&kcfg, (void __user *)arg, sizeof(kcfg)))
+            return -EFAULT;
         if (cfg->layer_order > lcdc_layer_3) {
             printk(KERN_ERR "jzfb: invalid order: %d\n", cfg->layer_order);
             return -EINVAL;
@@ -1398,17 +1613,34 @@ static int jzfb_ioctl(struct fb_info *info, unsigned int cmd, unsigned long arg)
         unlock_frame_and_dev(fbdev);
         return 0;
 
-    case CMD_read_reg:
+    case CMD_read_reg: {
+        unsigned long data[3];
+        int reg, count;
+        void __user *ubuf;
+        char *kbuf;
+
+        if (!arg || copy_from_user(data, (void __user *)arg, sizeof(data)))
+            return -EFAULT;
+        reg = (int)data[0];
+        count = (int)data[1];
+        ubuf = (void __user *)data[2];
+        if (count <= 0 || count > 256 || !ubuf)
+            return -EINVAL;
+
+        kbuf = kmalloc(count, GFP_KERNEL);
+        if (!kbuf)
+            return -ENOMEM;
+
         mutex_lock(&jzfb.lock);
-        unsigned long *data = (unsigned long *)arg;
-        int reg = data[0];
-        int count = data[1];
-        void *buffer = (void *)data[2];
-        ret = slcd_read_data(reg, count, buffer);
+        ret = slcd_read_data(reg, count, kbuf);
         mutex_unlock(&jzfb.lock);
+        if (ret == 0 && copy_to_user(ubuf, kbuf, count))
+            ret = -EFAULT;
+        kfree(kbuf);
         if (ret < 0)
-            return -1;
+            return ret;
         return 0;
+    }
 
     default:
         printk("jzfb: not support this cmd: %x\n", cmd);
@@ -1460,6 +1692,10 @@ static int jzfb_release(struct fb_info *info, int user)
 static int jzfb_blank(int blank_mode, struct fb_info *info)
 {
     struct fbdev_data *fbdev = info->par;
+    bool need_pan = false;
+
+    if (fbdev - jzfb.fbdev >= 4)
+        return -EINVAL;
 
     mutex_lock(&fbdev->dev_lock);
     mutex_lock(&jzfb.lock);
@@ -1477,12 +1713,14 @@ static int jzfb_blank(int blank_mode, struct fb_info *info)
             fbdev->is_power_on = 0;
             fbdev->layer_cfg.layer_enable = 0;
             fbdev->user_cfg.layer_enable = 0;
+            if (jzfb.is_enabled != 0)
+                need_pan = true;
         }
     }
 
     mutex_unlock(&jzfb.lock);
 
-    if (blank_mode != FB_BLANK_UNBLANK && jzfb.is_enabled != 0)
+    if (need_pan)
         lcdc_pan_display(fbdev, 0);
 
     mutex_unlock(&fbdev->dev_lock);
@@ -1517,14 +1755,17 @@ static int jzfb_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
         goto unlock;
     }
 
+    if (!var->yres)
+        goto unlock;
+
     next_frm = var->yoffset / var->yres;
-    if (next_frm >= user->frame_count) {
+    if (!fbdev->is_user_setting && next_frm >= (int)user->frame_count) {
         printk(KERN_ERR "jzfb: yoffset is out of framebuffer: %d\n", var->yoffset);
         goto unlock;
     }
 
     if (!fbdev->is_power_on) {
-        printk(KERN_ERR "jzfb: layer%d is not enabled\n", fbdev - jzfb.fbdev);
+        printk(KERN_ERR "jzfb: layer%d is not enabled\n", (int)(fbdev - jzfb.fbdev));
         ret = -EBUSY;
         goto unlock;
     }
@@ -1583,6 +1824,8 @@ static struct fb_info *alloc_one_fb_locked(struct fbdev_data *fbdev)
     init_video_mode(info, &fbdev->videomode);
     fb_videomode_to_modelist(&fbdev->videomode, 1, &fb->modelist);
     init_fix_info(info, &fb->fix);
+    if (fbdev - jzfb.fbdev >= 4)
+        strlcpy(fb->fix.id, "jzfb-srdma", sizeof(fb->fix.id));
     init_var_info(info, &fb->var);
     fb->fbops = &jzfb_ops;
     fb->flags = FBINFO_DEFAULT;
@@ -1760,6 +2003,9 @@ int jzfb_try_unregister_lcd(struct lcdc_data *pdata)
         jzfb.fbdev[i].fb = NULL;
     }
     jzfb.display_count = 0;
+    jzfb.wb_index = 0;
+    WRITE_ONCE(jzfb.last_wb_index, 0);
+    jzfb.display_mode = COMPOSER_DISPLAY;
     jzfb.vpg_active = 0;
     jzfb.dsi_standby = 0;
     jzfb.active_hw_frame = NULL;

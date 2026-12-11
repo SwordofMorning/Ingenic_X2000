@@ -1,0 +1,4 @@
+#!/bin/sh
+# MS1836-style convenience wrapper for X2000H Mini-Lite UVC control.
+# Delegates directly to /etc/init.d/S85USB uvc <subcommand>.
+exec /etc/init.d/S85USB uvc "$@"

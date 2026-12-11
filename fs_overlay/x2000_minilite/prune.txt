@@ -54,8 +54,10 @@ usr/bin/get_burn_partition_macaddr.sh
 var/lib/bluetooth
 tmp/tmp
 
-# Common Darwin USB script (replaced by x2000_minilite S85USB composite gadget).
+# Common Darwin USB script (replaced by x2000_minilite S85USB composite gadget),
+# plus obsolete S86uvc (UVC supervisor is now encapsulated inside S85USB).
 etc/init.d/S70USB
+etc/init.d/S86uvc
 
 # Vendor interactive factory test shell (disabled in product image).
 etc/init.d/S99factory_test_shell
