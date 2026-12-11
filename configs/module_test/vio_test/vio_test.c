@@ -12,9 +12,9 @@
  *     per docs/board/DVP输出协议.pdf, with fallback scan for legacy row 512 or
  *     vertical timing shifts) and clean separation of 640x512 active IR video.
  *   - Live double-buffered DSI display output (/dev/fb2 960x720 ARGB8888 via
- *     FBIOPAN_DISPLAY + CMD_sync_cache), automatically mirrored to PC by the
- *     running uvc_test daemon (--source auto) whether SRDMA is OFF (/dev/fb2)
- *     or ON (/dev/fb3 composite writeback).
+ *     FBIOPAN_DISPLAY) running on a decoupled asynchronous display thread with
+ *     a 1-slot latest-frame mailbox and MIPS MSA SIMD conversion, automatically
+ *     mirrored to PC by the running uvc_test daemon (--source auto).
  */
 
 #define _GNU_SOURCE
@@ -25,6 +25,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -130,6 +131,10 @@ struct cap_ctx {
 	/* V4L2 mmap ring */
 	struct v4l2_mmap_buf   v4l2_bufs[8];
 	uint32_t               v4l2_nbufs;
+
+	/* Serializes concurrent cap_requeue() between capture and DSI threads */
+	pthread_mutex_t        qbuf_lock;
+	bool                   qbuf_lock_init;
 };
 
 struct cap_frame {
@@ -516,11 +521,15 @@ static int cap_dequeue(struct cap_ctx *cap, struct cap_frame *frm)
 
 static void cap_requeue(struct cap_ctx *cap, struct cap_frame *frm)
 {
+	if (cap->qbuf_lock_init)
+		pthread_mutex_lock(&cap->qbuf_lock);
 	if (cap->backend == BACKEND_VIC) {
 		(void)ioctl(cap->fd, VIC_CMD_QBUF, &frm->vic_fi);
 	} else {
 		(void)ioctl(cap->fd, VIDIOC_QBUF, &frm->v4l2_buf);
 	}
+	if (cap->qbuf_lock_init)
+		pthread_mutex_unlock(&cap->qbuf_lock);
 }
 
 static void cap_stop_stream(struct cap_ctx *cap)
@@ -562,6 +571,208 @@ static void cap_close(struct cap_ctx *cap)
 		close(cap->fd);
 		cap->fd = -1;
 	}
+	if (cap->qbuf_lock_init) {
+		pthread_mutex_destroy(&cap->qbuf_lock);
+		cap->qbuf_lock_init = false;
+	}
+}
+
+/* --------------------------------------------------------------------------
+ * Asynchronous DSI Display Thread & 1-Slot Latest-Frame Mailbox
+ *
+ * Decouples VIC0/V4L2 capture (50.00 Hz) from /dev/fb2 rendering + blocking
+ * FBIOPAN_DISPLAY VSYNC waits. The worker thread renders into the inactive
+ * back-buffer using MSA SIMD and IMMEDIATELY requeues the capture DMA buffer
+ * via cap_requeue() BEFORE FBIOPAN_DISPLAY sleeps on DPU VSYNC. If a newer
+ * capture frame arrives before the worker picks up a pending slot, the older
+ * unrendered slot is superseded and immediately requeued so capture never
+ * stalls or drops DMA buffers even under heavy PC UVC contention.
+ * -------------------------------------------------------------------------- */
+struct dsi_mailbox {
+	pthread_mutex_t      lock;
+	pthread_cond_t       cond;
+
+	struct cap_ctx      *cap;
+	struct dsi_ctx      *dsi;
+
+	bool                 has_frame;
+	bool                 stop;
+
+	/* Pending latest frame owned by mailbox while has_frame == true */
+	struct cap_frame     frm;
+	struct dvp_param_row pr;
+	uint32_t             active_row;
+	uint32_t             active_h;
+	int                  lane;
+	double               osd_fps;
+
+	/* Statistics protected by lock */
+	uint64_t             presented;
+	uint64_t             skipped;
+	uint64_t             render_ns_sum;
+	uint64_t             render_ns_max;
+	uint64_t             render_cnt;
+	uint64_t             flip_ns_sum;
+	uint64_t             flip_ns_max;
+	uint64_t             flip_cnt;
+	uint64_t             first_present_ns;
+	uint64_t             last_present_ns;
+};
+
+static int dsi_mailbox_init(struct dsi_mailbox *mb, struct cap_ctx *cap,
+			    struct dsi_ctx *dsi)
+{
+	memset(mb, 0, sizeof(*mb));
+	mb->cap = cap;
+	mb->dsi = dsi;
+	if (pthread_mutex_init(&mb->lock, NULL) != 0)
+		return -1;
+	if (pthread_cond_init(&mb->cond, NULL) != 0) {
+		pthread_mutex_destroy(&mb->lock);
+		return -1;
+	}
+	return 0;
+}
+
+static void dsi_mailbox_destroy(struct dsi_mailbox *mb)
+{
+	pthread_cond_destroy(&mb->cond);
+	pthread_mutex_destroy(&mb->lock);
+}
+
+static void dsi_mailbox_submit(struct dsi_mailbox *mb,
+			       const struct cap_frame *frm,
+			       const struct dvp_param_row *pr,
+			       uint32_t active_row, uint32_t active_h,
+			       int lane, double osd_fps)
+{
+	bool had_old = false;
+	struct cap_frame old_frm;
+
+	pthread_mutex_lock(&mb->lock);
+	if (mb->has_frame) {
+		old_frm = mb->frm;
+		had_old = true;
+		mb->skipped++;
+	}
+	mb->frm = *frm;
+	mb->pr = *pr;
+	mb->active_row = active_row;
+	mb->active_h = active_h;
+	mb->lane = lane;
+	mb->osd_fps = osd_fps;
+	mb->has_frame = true;
+	pthread_cond_signal(&mb->cond);
+	pthread_mutex_unlock(&mb->lock);
+
+	/* Requeue superseded buffer outside mb->lock to avoid lock nesting */
+	if (had_old)
+		cap_requeue(mb->cap, &old_frm);
+}
+
+static void dsi_mailbox_snapshot(struct dsi_mailbox *mb,
+				 uint64_t *presented_out,
+				 uint64_t *skipped_out)
+{
+	pthread_mutex_lock(&mb->lock);
+	if (presented_out)
+		*presented_out = mb->presented;
+	if (skipped_out)
+		*skipped_out = mb->skipped;
+	pthread_mutex_unlock(&mb->lock);
+}
+
+static void *dsi_worker_fn(void *arg)
+{
+	struct dsi_mailbox *mb = (struct dsi_mailbox *)arg;
+
+	for (;;) {
+		struct cap_frame frm;
+		struct dvp_param_row pr;
+		uint32_t active_row, active_h;
+		int lane;
+		double osd_fps;
+
+		pthread_mutex_lock(&mb->lock);
+		while (!mb->has_frame && !mb->stop)
+			pthread_cond_wait(&mb->cond, &mb->lock);
+		if (g_stop || (!mb->has_frame && mb->stop)) {
+			pthread_mutex_unlock(&mb->lock);
+			break;
+		}
+		frm = mb->frm;
+		pr = mb->pr;
+		active_row = mb->active_row;
+		active_h = mb->active_h;
+		lane = mb->lane;
+		osd_fps = mb->osd_fps;
+		mb->has_frame = false;
+		pthread_mutex_unlock(&mb->lock);
+
+		const uint8_t *img_y = frm.data + (size_t)active_row * mb->cap->stride;
+		const uint8_t *img_uv = NULL;
+		if (mb->cap->layout == DVP_LAYOUT_NV12 || mb->cap->layout == DVP_LAYOUT_NV21) {
+			size_t uv_base_off = (size_t)mb->cap->stride * mb->cap->height;
+			size_t uv_act_off = (size_t)(active_row / 2U) * mb->cap->stride;
+			if (uv_base_off + uv_act_off + (size_t)(active_h / 2U) * mb->cap->stride <= frm.size)
+				img_uv = frm.data + uv_base_off + uv_act_off;
+		}
+
+		/* Step 1: Convert & scale active frame into /dev/fb2 back-buffer */
+		uint32_t next_buf = 0;
+		uint64_t t_ren0 = mono_ns();
+		int rc = dsi_render_backbuf(mb->dsi, img_y, mb->cap->stride,
+					    img_uv, mb->cap->stride,
+					    mb->cap->width, active_h,
+					    mb->cap->layout, lane,
+					    &pr, osd_fps, &next_buf);
+		uint64_t t_ren1 = mono_ns();
+
+		/*
+		 * Step 2: Immediately return the capture DMA buffer to VIC0/V4L2
+		 * BEFORE FBIOPAN_DISPLAY sleeps waiting on DPU VSYNC.
+		 */
+		cap_requeue(mb->cap, &frm);
+
+		if (rc != 0)
+			continue;
+
+		uint64_t ren_ns = t_ren1 - t_ren0;
+		if (g_stop) {
+			pthread_mutex_lock(&mb->lock);
+			mb->render_ns_sum += ren_ns;
+			if (ren_ns > mb->render_ns_max)
+				mb->render_ns_max = ren_ns;
+			mb->render_cnt++;
+			pthread_mutex_unlock(&mb->lock);
+			continue;
+		}
+
+		/* Step 3: Atomic back-buffer flip (waits for DPU VSYNC) */
+		uint64_t t_flp0 = mono_ns();
+		int frc = dsi_flip_backbuf(mb->dsi, next_buf);
+		uint64_t t_flp1 = mono_ns();
+
+		pthread_mutex_lock(&mb->lock);
+		mb->render_ns_sum += ren_ns;
+		if (ren_ns > mb->render_ns_max)
+			mb->render_ns_max = ren_ns;
+		mb->render_cnt++;
+		if (frc == 0) {
+			uint64_t flp_ns = t_flp1 - t_flp0;
+			mb->flip_ns_sum += flp_ns;
+			if (flp_ns > mb->flip_ns_max)
+				mb->flip_ns_max = flp_ns;
+			mb->flip_cnt++;
+			mb->presented++;
+			if (mb->first_present_ns == 0U)
+				mb->first_present_ns = t_flp1;
+			mb->last_present_ns = t_flp1;
+		}
+		pthread_mutex_unlock(&mb->lock);
+	}
+
+	return NULL;
 }
 
 /* --------------------------------------------------------------------------
@@ -831,18 +1042,28 @@ static int parse_args(int argc, char **argv, struct app_opts *o)
 }
 
 static void print_param_line(uint64_t cap_idx, const struct dvp_param_row *pr,
-			     double fps, uint32_t active_row)
+			     double fps, bool dsi_active, double dsi_fps,
+			     uint64_t dsi_skipped, uint32_t active_row)
 {
+	char dsi_tag[64];
+
+	if (dsi_active) {
+		snprintf(dsi_tag, sizeof(dsi_tag), " dsi=%.2f(skip=%" PRIu64 ")",
+			 dsi_fps, dsi_skipped);
+	} else {
+		dsi_tag[0] = '\0';
+	}
+
 	if (!pr->found) {
-		printf("[vio_test] frm=#%" PRIu64 " fps=%.2f param=NOT_FOUND (active_row=%u)\n",
-		       cap_idx, fps, active_row);
+		printf("[vio_test] frm=#%" PRIu64 " fps=%.2f%s param=NOT_FOUND (active_row=%u)\n",
+		       cap_idx, fps, dsi_tag, active_row);
 		return;
 	}
 
-	printf("[vio_test] frm=#%" PRIu64 " fps=%.2f row=%d lane=%d%s pkt=%uB seq=%u "
+	printf("[vio_test] frm=#%" PRIu64 " fps=%.2f%s row=%d lane=%d%s pkt=%uB seq=%u "
 	       "hot=(%u,%u) cold=(%u,%u) opt=%ux%u shutter=%u/%u "
 	       "fpa=%d board=%d nuc=%u/%u blind=%u upd=%u sharp=%" PRIu64 " csum=0x%02x(%s)\n",
-	       cap_idx, fps, pr->row, pr->lane,
+	       cap_idx, fps, dsi_tag, pr->row, pr->lane,
 	       pr->is_test_magic ? "(TEST)" : "",
 	       (unsigned)pr->pkt_format,
 	       pr->frame_seq,
@@ -880,18 +1101,26 @@ int main(int argc, char **argv)
 
 	memset(&cap, 0, sizeof(cap));
 	cap.fd = -1;
+	if (pthread_mutex_init(&cap.qbuf_lock, NULL) == 0)
+		cap.qbuf_lock_init = true;
 	memset(&dsi, 0, sizeof(dsi));
 	dsi.fd = -1;
 
-	if (cap_select_device(&cap, &opts) < 0)
+	if (cap_select_device(&cap, &opts) < 0) {
+		cap_close(&cap);
 		return 1;
+	}
 
 	if (cap.backend == BACKEND_VIC) {
-		if (cap_open_vic(&cap) < 0)
+		if (cap_open_vic(&cap) < 0) {
+			cap_close(&cap);
 			return 1;
+		}
 	} else {
-		if (cap_open_v4l2(&cap, &opts) < 0)
+		if (cap_open_v4l2(&cap, &opts) < 0) {
+			cap_close(&cap);
 			return 1;
+		}
 	}
 
 	char fcc_str[5];
@@ -909,9 +1138,15 @@ int main(int argc, char **argv)
 		if (dsi_open(&dsi, opts.fb_dev, opts.fit, opts.full_range, opts.osd_enable) == 0) {
 			dsi_active = true;
 			if (!opts.quiet) {
-				printf("[vio_test] DSI output: %s (%ux%u %ubpp, %u bufs, %s, fit=%s, osd=%s) -> auto-mirrored by uvc_test\n",
+#if defined(__mips_msa)
+				const char *simd_mode = "msa-simd";
+#else
+				const char *simd_mode = "scalar";
+#endif
+				printf("[vio_test] DSI output: %s (%ux%u %ubpp, %u bufs, %s, %s, async-thread, fit=%s, osd=%s) -> auto-mirrored by uvc_test\n",
 				       dsi.dev_path, dsi.width, dsi.height, dsi.bpp, dsi.num_bufs,
 				       dsi.double_buffered ? "double-buf" : "single-buf",
+				       simd_mode,
 				       (opts.fit == DSI_FIT_ASPECT) ? "aspect" : "stretch",
 				       opts.osd_enable ? "on" : "off");
 			}
@@ -925,6 +1160,24 @@ int main(int argc, char **argv)
 			dsi_close(&dsi, opts.blank_on_exit);
 		cap_close(&cap);
 		return 1;
+	}
+
+	struct dsi_mailbox mb;
+	pthread_t dsi_tid;
+	bool dsi_thread_started = false;
+	if (dsi_active) {
+		if (dsi_mailbox_init(&mb, &cap, &dsi) != 0) {
+			fprintf(stderr, "[vio_test] WARN: failed to init DSI mailbox; continuing headless\n");
+			dsi_close(&dsi, opts.blank_on_exit);
+			dsi_active = false;
+		} else if (pthread_create(&dsi_tid, NULL, dsi_worker_fn, &mb) != 0) {
+			fprintf(stderr, "[vio_test] WARN: failed to start DSI thread; continuing headless\n");
+			dsi_mailbox_destroy(&mb);
+			dsi_close(&dsi, opts.blank_on_exit);
+			dsi_active = false;
+		} else {
+			dsi_thread_started = true;
+		}
 	}
 
 	/* Run statistics */
@@ -952,7 +1205,18 @@ int main(int argc, char **argv)
 	double   dt_max_ms = 0.0;
 	double   dt_sum_ms = 0.0;
 	uint64_t dt_cnt = 0;
-	double   cur_fps = 0.0;
+
+	/* Rolling ~1-second windowed instantaneous FPS (capture + DSI) */
+	uint64_t win_start_ns = 0;
+	uint64_t win_cap_base = 0;
+	uint64_t win_dsi_base = 0;
+	double   win_cap_fps = 0.0;
+	double   win_dsi_fps = 0.0;
+	double   disp_cap_fps = 0.0;
+	double   disp_dsi_fps = 0.0;
+	uint64_t cur_dsi_presented = 0;
+	uint64_t cur_dsi_skipped = 0;
+
 	struct dvp_param_row last_pr;
 	memset(&last_pr, 0, sizeof(last_pr));
 	last_pr.row = -1;
@@ -985,6 +1249,9 @@ int main(int argc, char **argv)
 		uint64_t now_ns = mono_ns();
 		if (frames_ok == 0U) {
 			t_first_frm_ns = now_ns;
+			win_start_ns = now_ns;
+			win_cap_base = 1U;
+			win_dsi_base = 0U;
 		} else {
 			double dt_ms = (double)(now_ns - t_prev_frm_ns) / 1e6;
 			if (dt_ms < dt_min_ms)
@@ -993,12 +1260,32 @@ int main(int argc, char **argv)
 				dt_max_ms = dt_ms;
 			dt_sum_ms += dt_ms;
 			dt_cnt++;
-			double span_s = (double)(now_ns - t_first_frm_ns) / 1e9;
-			if (span_s > 0.001)
-				cur_fps = (double)frames_ok / span_s;
 		}
 		t_prev_frm_ns = now_ns;
 		frames_ok++;
+
+		if (frames_ok > 1U) {
+			uint64_t win_ns = now_ns - win_start_ns;
+			if (win_ns >= 950000000ULL) {
+				double win_s = (double)win_ns / 1e9;
+				if (dsi_thread_started)
+					dsi_mailbox_snapshot(&mb, &cur_dsi_presented, &cur_dsi_skipped);
+				win_cap_fps = (double)(frames_ok - win_cap_base) / win_s;
+				win_dsi_fps = (double)(cur_dsi_presented - win_dsi_base) / win_s;
+				win_start_ns = now_ns;
+				win_cap_base = frames_ok;
+				win_dsi_base = cur_dsi_presented;
+				disp_cap_fps = win_cap_fps;
+				disp_dsi_fps = win_dsi_fps;
+			} else if (win_cap_fps == 0.0 && win_ns > 1000000ULL) {
+				/* Early warmup estimate before the first ~1s window closes */
+				double win_s = (double)win_ns / 1e9;
+				if (dsi_thread_started)
+					dsi_mailbox_snapshot(&mb, &cur_dsi_presented, &cur_dsi_skipped);
+				disp_cap_fps = (double)(frames_ok - win_cap_base) / win_s;
+				disp_dsi_fps = (double)(cur_dsi_presented - win_dsi_base) / win_s;
+			}
+		}
 
 		/* 1) Hexdump first frame parameter rows if requested */
 		if (opts.hexdump_param && !dumped_hex) {
@@ -1007,7 +1294,7 @@ int main(int argc, char **argv)
 			dumped_hex = true;
 		}
 
-		/* 2) Extract & validate 67-byte embedded FPGA private data */
+		/* 2) Extract & validate embedded FPGA private data */
 		struct dvp_param_row pr;
 		bool found = dvp_param_extract(frm.data, cap.width, cap.height,
 					       cap.stride, cap.layout,
@@ -1039,17 +1326,7 @@ int main(int argc, char **argv)
 			param_missed++;
 		}
 
-		/* 3) Separate active 640x512 IR image pointers (stripped of 4 parameter rows) */
-		const uint8_t *img_y = frm.data + (size_t)active_row * cap.stride;
-		const uint8_t *img_uv = NULL;
-		if (cap.layout == DVP_LAYOUT_NV12 || cap.layout == DVP_LAYOUT_NV21) {
-			size_t uv_base_off = (size_t)cap.stride * cap.height;
-			size_t uv_act_off = (size_t)(active_row / 2U) * cap.stride;
-			if (uv_base_off + uv_act_off + (size_t)(active_h / 2U) * cap.stride <= frm.size)
-				img_uv = frm.data + uv_base_off + uv_act_off;
-		}
-
-		/* 4) Optional file dumps on frame 1 */
+		/* 3) Optional file dumps on frame 1 (completed before handing buffer to DSI thread) */
 		if (opts.dump_raw_path[0] && !dumped_raw) {
 			size_t raw_bytes = (cap.frame_size > 0 && cap.frame_size <= frm.size) ?
 					   cap.frame_size : frm.size;
@@ -1073,6 +1350,14 @@ int main(int argc, char **argv)
 			dumped_param = true;
 		}
 		if (opts.dump_img_path[0] && !dumped_img) {
+			const uint8_t *img_y = frm.data + (size_t)active_row * cap.stride;
+			const uint8_t *img_uv = NULL;
+			if (cap.layout == DVP_LAYOUT_NV12 || cap.layout == DVP_LAYOUT_NV21) {
+				size_t uv_base_off = (size_t)cap.stride * cap.height;
+				size_t uv_act_off = (size_t)(active_row / 2U) * cap.stride;
+				if (uv_base_off + uv_act_off + (size_t)(active_h / 2U) * cap.stride <= frm.size)
+					img_uv = frm.data + uv_base_off + uv_act_off;
+			}
 			FILE *fp = fopen(opts.dump_img_path, "wb");
 			if (fp) {
 				size_t y_bytes = (size_t)active_h * cap.stride;
@@ -1090,19 +1375,22 @@ int main(int argc, char **argv)
 			dumped_img = true;
 		}
 
-		/* 5) Live DSI /dev/fb2 output (auto-mirrored to PC by uvc_test) */
-		if (dsi_active) {
+		/* 4) Hand frame to asynchronous DSI worker (or requeue immediately if headless) */
+		if (dsi_thread_started) {
 			int lane = found ? pr.lane : ((cap.layout == DVP_LAYOUT_YUYV) ? 0 : 1);
-			(void)dsi_present_frame(&dsi, img_y, cap.stride,
-						img_uv, cap.stride,
-						cap.width, active_h,
-						cap.layout, lane,
-						&pr, cur_fps);
+			dsi_mailbox_submit(&mb, &frm, &pr, active_row, active_h,
+					   lane, disp_cap_fps);
+		} else {
+			cap_requeue(&cap, &frm);
 		}
 
-		/* 6) Periodic telemetry print */
+		/* 5) Periodic telemetry print (instantaneous windowed FPS) */
 		if (!opts.quiet && (frames_ok == 1U || (frames_ok % opts.print_every) == 0U)) {
-			print_param_line(frames_ok, &pr, cur_fps, active_row);
+			if (dsi_thread_started)
+				dsi_mailbox_snapshot(&mb, &cur_dsi_presented, &cur_dsi_skipped);
+			print_param_line(frames_ok, &pr, disp_cap_fps,
+					 dsi_thread_started, disp_dsi_fps,
+					 cur_dsi_skipped, active_row);
 			if (frames_ok == 1U && found &&
 			    (cap.layout == DVP_LAYOUT_UYVY || cap.layout == DVP_LAYOUT_YUYV)) {
 				printf("[vio_test] Wire check: lane=%d (%s), chroma[0..3]=%02x %02x %02x %02x (all_80=%s)\n",
@@ -1114,8 +1402,47 @@ int main(int argc, char **argv)
 				       pr.chroma_all_80 ? "yes" : "no");
 			}
 		}
+	}
 
-		cap_requeue(&cap, &frm);
+	/*
+	 * Race-free shutdown: join DSI thread FIRST so no DMA buffer is accessed
+	 * or requeued after CMD_stream_off / munmap, then requeue any leftover
+	 * mailbox slot before stopping VIC0/V4L2 stream.
+	 */
+	uint64_t dsi_presented = 0;
+	uint64_t dsi_skipped = 0;
+	double   avg_dsi_fps = 0.0;
+	double   render_avg_ms = 0.0;
+	double   render_max_ms = 0.0;
+	double   flip_avg_ms = 0.0;
+
+	if (dsi_thread_started) {
+		pthread_mutex_lock(&mb.lock);
+		mb.stop = true;
+		pthread_cond_broadcast(&mb.cond);
+		pthread_mutex_unlock(&mb.lock);
+
+		(void)pthread_join(dsi_tid, NULL);
+
+		if (mb.has_frame) {
+			cap_requeue(&cap, &mb.frm);
+			mb.has_frame = false;
+		}
+
+		dsi_presented = mb.presented;
+		dsi_skipped = mb.skipped;
+		if (mb.presented > 1U && mb.last_present_ns > mb.first_present_ns) {
+			double dsi_span_s = (double)(mb.last_present_ns - mb.first_present_ns) / 1e9;
+			if (dsi_span_s > 0.001)
+				avg_dsi_fps = (double)(mb.presented - 1U) / dsi_span_s;
+		}
+		if (mb.render_cnt > 0U)
+			render_avg_ms = (double)mb.render_ns_sum / (double)mb.render_cnt / 1e6;
+		render_max_ms = (double)mb.render_ns_max / 1e6;
+		if (mb.flip_cnt > 0U)
+			flip_avg_ms = (double)mb.flip_ns_sum / (double)mb.flip_cnt / 1e6;
+
+		dsi_mailbox_destroy(&mb);
 	}
 
 	uint64_t t_stop_begin_ns = mono_ns();
@@ -1144,12 +1471,16 @@ int main(int argc, char **argv)
 		       "\"param_found\":%" PRIu64 ",\"param_missed\":%" PRIu64 ","
 		       "\"param_row\":%d,\"param_lane\":%d,"
 		       "\"seq_first\":%u,\"seq_last\":%u,\"seq_gaps\":%" PRIu64 ",\"seq_repeats\":%" PRIu64 ","
-		       "\"hot_bounds_err\":%" PRIu64 ",\"dsi_frames\":%" PRIu64 ",\"stop_ms\":%.2f}\n",
+		       "\"hot_bounds_err\":%" PRIu64 ",\"dsi_frames\":%" PRIu64 ",\"dsi_skipped\":%" PRIu64 ","
+		       "\"dsi_fps\":%.2f,\"render_avg_ms\":%.2f,\"render_max_ms\":%.2f,"
+		       "\"flip_avg_ms\":%.2f,\"stop_ms\":%.2f}\n",
 		       cap.dev_path, cap.width, cap.height, dvp_layout_name(cap.layout),
 		       frames_ok, timeouts, avg_fps, dt_min_ms, avg_dt_ms, dt_max_ms,
 		       param_found, param_missed, last_param_row, last_param_lane,
 		       first_seq, last_seq, seq_gaps, seq_repeats,
-		       hot_bounds_err, dsi.frames_presented, stop_ms);
+		       hot_bounds_err, dsi_presented, dsi_skipped,
+		       avg_dsi_fps, render_avg_ms, render_max_ms,
+		       flip_avg_ms, stop_ms);
 	} else {
 		printf("[vio_test] Summary: frames=%" PRIu64 " timeouts=%" PRIu64 " fps=%.2f "
 		       "dt(min/avg/max)=%.2f/%.2f/%.2f ms stop=%.2f ms\n",
@@ -1159,8 +1490,11 @@ int main(int argc, char **argv)
 		       param_found, frames_ok, last_param_row, last_param_lane,
 		       first_seq, last_seq, seq_gaps, seq_repeats, hot_bounds_err);
 		if (dsi_active) {
-			printf("[vio_test] DSI: presented=%" PRIu64 " frames -> %s (%ux%u, fit=%s)\n",
-			       dsi.frames_presented, dsi.dev_path, dsi.width, dsi.height,
+			printf("[vio_test] DSI: presented=%" PRIu64 " skipped=%" PRIu64 " dsi_fps=%.2f "
+			       "render(avg/max)=%.2f/%.2f ms flip_avg=%.2f ms -> %s (%ux%u, fit=%s)\n",
+			       dsi_presented, dsi_skipped, avg_dsi_fps,
+			       render_avg_ms, render_max_ms, flip_avg_ms,
+			       dsi.dev_path, dsi.width, dsi.height,
 			       (opts.fit == DSI_FIT_ASPECT) ? "aspect" : "stretch");
 		}
 	}

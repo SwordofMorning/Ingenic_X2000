@@ -19,7 +19,7 @@ BASE_CFLAGS   := -EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa -D_FILE_OF
 CFLAGS        ?= $(BASE_CFLAGS)
 EXTRA_CFLAGS  ?=
 LDFLAGS       ?=
-LDLIBS        := -lm -lrt
+LDLIBS        := -lpthread -lm -lrt
 
 SYSROOT_CFLAGS  :=
 SYSROOT_LDFLAGS :=

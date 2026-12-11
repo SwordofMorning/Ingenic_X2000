@@ -9,11 +9,12 @@
 
 /*
  * Direct /dev/fb2 double-buffered DSI renderer for X2000H Mini-Lite (960x720 ARGB8888):
- *   - Draws stripped 640x512 active IR image onto /dev/fb2 back-buffer and atomically
- *     flips via FBIOPAN_DISPLAY + CMD_sync_cache (SMP dual-core coherent).
- *   - Automatically mirrored to PC by running uvc_test (--source auto) whether
- *     SRDMA_DISPLAY is OFF (uvc_test mirrors /dev/fb2) or ON (DPU composites /dev/fb2
- *     into /dev/fb3 SRDMA writeback).
+ *   - Uses MIPS 128-bit MSA SIMD (-mmsa) with automatic UV==0x80 grayscale fast path
+ *     and full-color BT.601 NV12/NV21 -> BGRA8888 vector path (~2-4 ms/frame).
+ *   - Split into dsi_render_backbuf() + dsi_flip_backbuf() so the caller can return
+ *     the VIC0 DMA buffer via CMD_qbuf BEFORE FBIOPAN_DISPLAY sleeps on DPU VSYNC.
+ *   - Skips redundant post-pan CMD_sync_cache (jzfb runs fast_iob() before DPU scanout
+ *     and uvc_test runs CMD_sync_cache right before reading /dev/fb2).
  */
 
 enum dsi_fit_mode {
@@ -53,7 +54,10 @@ struct dsi_ctx {
 	uint16_t src_x_lut[2048];
 	uint16_t src_y_lut[2048];
 
-	/* Precomputed BT.601 YUV->RGB integer LUTs */
+	/* L1D-resident intermediate 1:1 row buffer for general aspect/non-2:3 widths */
+	uint32_t row_tmp[2048];
+
+	/* Precomputed BT.601 YUV->RGB integer LUTs (scalar fallback & limited range) */
 	int16_t  y_lut[256];
 	int16_t  rv_lut[256];
 	int16_t  gu_lut[256];
@@ -70,12 +74,25 @@ int dsi_open(struct dsi_ctx *ctx, const char *fb_dev, enum dsi_fit_mode fit,
 void dsi_close(struct dsi_ctx *ctx, bool blank_on_exit);
 
 /*
- * Render active 640x512 camera frame (already stripped of parameter rows)
- * into the inactive /dev/fb2 buffer, flip with FBIOPAN_DISPLAY, and sync SMP cache.
- *   y_ptr   : pointer to row 0 of active image (packed buffer for UYVY/YUYV, Y plane for NV12/NV21/GREY8)
- *   uv_ptr  : pointer to row 0 of active UV plane for NV12/NV21 (NULL for packed/GREY8)
- *   lane    : for packed 16bpp, 1 = UYVY (Y at odd byte), 0 = YUYV (Y at even byte)
+ * Step 1: Convert & scale active camera image into the inactive /dev/fb2 back-buffer.
+ * Returns 0 on success and stores the rendered buffer index in *next_buf_out.
+ * Caller should immediately requeue the capture DMA buffer after this returns,
+ * BEFORE calling dsi_flip_backbuf().
  */
+int dsi_render_backbuf(struct dsi_ctx *ctx,
+		       const uint8_t *y_ptr, uint32_t y_stride,
+		       const uint8_t *uv_ptr, uint32_t uv_stride,
+		       uint32_t src_w, uint32_t src_h,
+		       enum dvp_pix_layout layout, int lane,
+		       const struct dvp_param_row *pr, double fps,
+		       uint32_t *next_buf_out);
+
+/*
+ * Step 2: Atomically flip the rendered back-buffer via FBIOPAN_DISPLAY (waits for VSYNC).
+ */
+int dsi_flip_backbuf(struct dsi_ctx *ctx, uint32_t next_buf);
+
+/* Convenience wrapper: render + flip. */
 int dsi_present_frame(struct dsi_ctx *ctx,
 		      const uint8_t *y_ptr, uint32_t y_stride,
 		      const uint8_t *uv_ptr, uint32_t uv_stride,

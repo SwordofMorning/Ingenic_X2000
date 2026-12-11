@@ -10,8 +10,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef CMD_sync_cache
-#define CMD_sync_cache _IOW('i', 85, unsigned int)
+#if defined(__mips_msa)
+#include <msa.h>
 #endif
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -135,7 +135,255 @@ static inline uint32_t yuv_to_px32(const struct dsi_ctx *ctx,
 	return pack_px32(ctx, r, g, b);
 }
 
-/* Minimal 5x7 uppercase/digit/symbol font for optional --osd telemetry bar */
+/* --------------------------------------------------------------------------
+ * MIPS 128-bit MSA SIMD Row Kernels (BGRA8888: [B, G, R, 0xFF] in LE memory)
+ * -------------------------------------------------------------------------- */
+#if defined(__mips_msa)
+
+static inline bool msa_uv_row_is_all_80(const uint8_t *uv_row, uint32_t len)
+{
+	const v16u8 k80 = (v16u8)__msa_fill_b((int8_t)-128);
+	v16u8 acc = (v16u8)__msa_ldi_b(0);
+	uint32_t x = 0;
+
+	for (; x + 16U <= len; x += 16U) {
+		v16u8 v = (v16u8)__msa_ld_b((void *)(uintptr_t)(uv_row + x), 0);
+		acc = __msa_or_v(acc, __msa_xor_v(v, k80));
+	}
+	if (!__msa_test_bz_v(acc))
+		return false;
+	for (; x < len; x++) {
+		if (uv_row[x] != 0x80U)
+			return false;
+	}
+	return true;
+}
+
+/* Expand 16 grayscale Y bytes -> 16 BGRA8888 pixels (64 bytes) */
+static inline void msa_store_gray16_bgra(v16i8 vy, v16i8 vff, uint8_t *dst)
+{
+	v16i8 yy_lo = __msa_ilvr_b(vy, vy);
+	v16i8 yf_lo = __msa_ilvr_b(vff, vy);
+	v16i8 p0    = (v16i8)__msa_ilvr_h((v8i16)yf_lo, (v8i16)yy_lo);
+	v16i8 p1    = (v16i8)__msa_ilvl_h((v8i16)yf_lo, (v8i16)yy_lo);
+
+	v16i8 yy_hi = __msa_ilvl_b(vy, vy);
+	v16i8 yf_hi = __msa_ilvl_b(vff, vy);
+	v16i8 p2    = (v16i8)__msa_ilvr_h((v8i16)yf_hi, (v8i16)yy_hi);
+	v16i8 p3    = (v16i8)__msa_ilvl_h((v8i16)yf_hi, (v8i16)yy_hi);
+
+	__msa_st_b(p0, dst +  0, 0);
+	__msa_st_b(p1, dst + 16, 0);
+	__msa_st_b(p2, dst + 32, 0);
+	__msa_st_b(p3, dst + 48, 0);
+}
+
+/* Expand low 8 grayscale Y bytes -> 8 BGRA8888 pixels (32 bytes) */
+static inline void msa_store_gray8_bgra(v16i8 vy, v16i8 vff, uint8_t *dst)
+{
+	v16i8 yy_lo = __msa_ilvr_b(vy, vy);
+	v16i8 yf_lo = __msa_ilvr_b(vff, vy);
+	v16i8 p0    = (v16i8)__msa_ilvr_h((v8i16)yf_lo, (v8i16)yy_lo);
+	v16i8 p1    = (v16i8)__msa_ilvl_h((v8i16)yf_lo, (v8i16)yy_lo);
+
+	__msa_st_b(p0, dst +  0, 0);
+	__msa_st_b(p1, dst + 16, 0);
+}
+
+/* Exact 2:3 horizontal stretch (e.g. 640 -> 960): 16 Y -> 24 BGRA8888 pixels (96 B) */
+static void msa_row_gray_2to3_bgra(const uint8_t *y_row, uint32_t src_w,
+				   uint32_t *dst)
+{
+	const v16i8 vff  = __msa_ldi_b(-1);
+	const v16i8 idx0 = (v16i8){ 0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 8, 9, 10 };
+	const v16i8 idx1 = (v16i8){ 10, 11, 12, 12, 13, 14, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+	uint8_t *out = (uint8_t *)dst;
+	uint32_t sx = 0;
+
+	for (; sx + 16U <= src_w; sx += 16U) {
+		v16i8 vy = __msa_ld_b((void *)(uintptr_t)(y_row + sx), 0);
+		v16i8 y0 = __msa_vshf_b(idx0, vy, vy);
+		v16i8 y1 = __msa_vshf_b(idx1, vy, vy);
+
+		msa_store_gray16_bgra(y0, vff, out);
+		msa_store_gray8_bgra(y1, vff, out + 64);
+		out += 96;
+	}
+
+	uint32_t *tail = (uint32_t *)out;
+	for (; sx + 1U < src_w; sx += 2U) {
+		uint32_t y0 = y_row[sx];
+		uint32_t y1 = y_row[sx + 1U];
+		uint32_t p0 = 0xFF000000U | (y0 << 16) | (y0 << 8) | y0;
+		uint32_t p1 = 0xFF000000U | (y1 << 16) | (y1 << 8) | y1;
+		*tail++ = p0;
+		*tail++ = p0;
+		*tail++ = p1;
+	}
+}
+
+/* 1:1 grayscale row conversion: 16 Y -> 16 BGRA8888 pixels (64 B) */
+static void msa_row_gray_1to1_bgra(const uint8_t *y_row, uint32_t src_w,
+				   uint32_t *dst)
+{
+	const v16i8 vff = __msa_ldi_b(-1);
+	uint8_t *out = (uint8_t *)dst;
+	uint32_t sx = 0;
+
+	for (; sx + 16U <= src_w; sx += 16U) {
+		v16i8 vy = __msa_ld_b((void *)(uintptr_t)(y_row + sx), 0);
+		msa_store_gray16_bgra(vy, vff, out);
+		out += 64;
+	}
+	uint32_t *tail = (uint32_t *)out;
+	for (; sx < src_w; sx++) {
+		uint32_t yv = y_row[sx];
+		*tail++ = 0xFF000000U | (yv << 16) | (yv << 8) | yv;
+	}
+}
+
+/*
+ * Full-Range BT.601 YUV -> BGRA8888 for 8 pixels (all signed 16-bit products <= 29056 < 32767):
+ *   R = clamp(Y + ((179 * dv + 64) >> 7))
+ *   G = clamp(Y - (( 44 * du + 91 * dv + 64) >> 7))
+ *   B = clamp(Y + ((227 * du + 64) >> 7))
+ */
+static inline void msa_yuv8_full_to_bgra(v8i16 y, v8i16 du, v8i16 dv,
+					 v8i16 k_rv, v8i16 k_gu, v8i16 k_gv,
+					 v8i16 k_bu, v8i16 k_64,
+					 v8i16 vzero, v8i16 v255, v16i8 vff,
+					 uint8_t *dst)
+{
+	v8i16 rv  = __msa_srai_h(__msa_addv_h(__msa_mulv_h(dv, k_rv), k_64), 7);
+	v8i16 guv = __msa_srai_h(__msa_addv_h(__msa_addv_h(__msa_mulv_h(du, k_gu),
+							   __msa_mulv_h(dv, k_gv)),
+					      k_64), 7);
+	v8i16 bu  = __msa_srai_h(__msa_addv_h(__msa_mulv_h(du, k_bu), k_64), 7);
+
+	v8i16 r16 = __msa_min_s_h(__msa_max_s_h(__msa_addv_h(y, rv), vzero), v255);
+	v8i16 g16 = __msa_min_s_h(__msa_max_s_h(__msa_subv_h(y, guv), vzero), v255);
+	v8i16 b16 = __msa_min_s_h(__msa_max_s_h(__msa_addv_h(y, bu), vzero), v255);
+
+	/* Pack low 8 bytes from each 16-bit lane (little-endian even bytes) */
+	v16i8 r8 = __msa_pckev_b((v16i8)r16, (v16i8)r16);
+	v16i8 g8 = __msa_pckev_b((v16i8)g16, (v16i8)g16);
+	v16i8 b8 = __msa_pckev_b((v16i8)b16, (v16i8)b16);
+
+	v16i8 bg = __msa_ilvr_b(g8, b8);
+	v16i8 ra = __msa_ilvr_b(vff, r8);
+	v16i8 p0 = (v16i8)__msa_ilvr_h((v8i16)ra, (v8i16)bg);
+	v16i8 p1 = (v16i8)__msa_ilvl_h((v8i16)ra, (v8i16)bg);
+
+	__msa_st_b(p0, dst +  0, 0);
+	__msa_st_b(p1, dst + 16, 0);
+}
+
+/* Full-color NV12/NV21 2:3 stretch (e.g. 640 -> 960): 16 Y + 16 UV -> 24 BGRA8888 (96 B) */
+static void msa_row_nv12_full_2to3_bgra(const uint8_t *y_row,
+					const uint8_t *uv_row,
+					uint32_t src_w, bool swap_uv,
+					uint32_t *dst)
+{
+	const v16i8 vzero_b = __msa_ldi_b(0);
+	const v16i8 vff     = __msa_ldi_b(-1);
+	const v8i16 vzero   = __msa_ldi_h(0);
+	const v8i16 v255    = __msa_fill_h(255);
+	const v8i16 k_128   = __msa_fill_h(128);
+	const v8i16 k_64    = __msa_fill_h(64);
+	const v8i16 k_rv    = __msa_fill_h(179);
+	const v8i16 k_gu    = __msa_fill_h(44);
+	const v8i16 k_gv    = __msa_fill_h(91);
+	const v8i16 k_bu    = __msa_fill_h(227);
+
+	/* 2:3 pixel map: 16 src pixels -> 24 dst pixels (three 8-pixel groups) */
+	const v16i8 y_idx0  = (v16i8){ 0, 0, 1, 2, 2, 3, 4, 4,   0, 0, 0, 0, 0, 0, 0, 0 };
+	const v16i8 y_idx1  = (v16i8){ 5, 6, 6, 7, 8, 8, 9, 10,  0, 0, 0, 0, 0, 0, 0, 0 };
+	const v16i8 y_idx2  = (v16i8){ 10, 11, 12, 12, 13, 14, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0 };
+	/* Chroma pair index (sx >> 1): each pair covers 3 consecutive output pixels */
+	const v16i8 c_idx0  = (v16i8){ 0, 0, 0, 1, 1, 1, 2, 2,   0, 0, 0, 0, 0, 0, 0, 0 };
+	const v16i8 c_idx1  = (v16i8){ 2, 3, 3, 3, 4, 4, 4, 5,   0, 0, 0, 0, 0, 0, 0, 0 };
+	const v16i8 c_idx2  = (v16i8){ 5, 5, 6, 6, 6, 7, 7, 7,   0, 0, 0, 0, 0, 0, 0, 0 };
+
+	uint8_t *out = (uint8_t *)dst;
+	uint32_t sx = 0;
+
+	for (; sx + 16U <= src_w; sx += 16U) {
+		v16i8 vy  = __msa_ld_b((void *)(uintptr_t)(y_row + sx), 0);
+		v16i8 vuv = __msa_ld_b((void *)(uintptr_t)(uv_row + sx), 0);
+		v16i8 vu8 = swap_uv ? __msa_pckod_b(vuv, vuv) : __msa_pckev_b(vuv, vuv);
+		v16i8 vv8 = swap_uv ? __msa_pckev_b(vuv, vuv) : __msa_pckod_b(vuv, vuv);
+
+		/* Group 0: dst pixels 0..7 */
+		v8i16 y0  = (v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(y_idx0, vy, vy));
+		v8i16 du0 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx0, vu8, vu8)), k_128);
+		v8i16 dv0 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx0, vv8, vv8)), k_128);
+		msa_yuv8_full_to_bgra(y0, du0, dv0, k_rv, k_gu, k_gv, k_bu, k_64, vzero, v255, vff, out + 0);
+
+		/* Group 1: dst pixels 8..15 */
+		v8i16 y1  = (v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(y_idx1, vy, vy));
+		v8i16 du1 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx1, vu8, vu8)), k_128);
+		v8i16 dv1 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx1, vv8, vv8)), k_128);
+		msa_yuv8_full_to_bgra(y1, du1, dv1, k_rv, k_gu, k_gv, k_bu, k_64, vzero, v255, vff, out + 32);
+
+		/* Group 2: dst pixels 16..23 */
+		v8i16 y2  = (v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(y_idx2, vy, vy));
+		v8i16 du2 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx2, vu8, vu8)), k_128);
+		v8i16 dv2 = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, __msa_vshf_b(c_idx2, vv8, vv8)), k_128);
+		msa_yuv8_full_to_bgra(y2, du2, dv2, k_rv, k_gu, k_gv, k_bu, k_64, vzero, v255, vff, out + 64);
+
+		out += 96;
+	}
+}
+
+/* Full-color NV12/NV21 1:1 conversion (for aspect/general widths via row_tmp) */
+static void msa_row_nv12_full_1to1_bgra(const uint8_t *y_row,
+					const uint8_t *uv_row,
+					uint32_t src_w, bool swap_uv,
+					uint32_t *dst)
+{
+	const v16i8 vzero_b = __msa_ldi_b(0);
+	const v16i8 vff     = __msa_ldi_b(-1);
+	const v8i16 vzero   = __msa_ldi_h(0);
+	const v8i16 v255    = __msa_fill_h(255);
+	const v8i16 k_128   = __msa_fill_h(128);
+	const v8i16 k_64    = __msa_fill_h(64);
+	const v8i16 k_rv    = __msa_fill_h(179);
+	const v8i16 k_gu    = __msa_fill_h(44);
+	const v8i16 k_gv    = __msa_fill_h(91);
+	const v8i16 k_bu    = __msa_fill_h(227);
+
+	uint8_t *out = (uint8_t *)dst;
+	uint32_t sx = 0;
+
+	for (; sx + 16U <= src_w; sx += 16U) {
+		v16i8 vy  = __msa_ld_b((void *)(uintptr_t)(y_row + sx), 0);
+		v16i8 vuv = __msa_ld_b((void *)(uintptr_t)(uv_row + sx), 0);
+		v16i8 vu8 = swap_uv ? __msa_pckod_b(vuv, vuv) : __msa_pckev_b(vuv, vuv);
+		v16i8 vv8 = swap_uv ? __msa_pckev_b(vuv, vuv) : __msa_pckod_b(vuv, vuv);
+		/* Duplicate each chroma sample twice for adjacent pairs [0,0,1,1,...,7,7] */
+		v16i8 vu16 = __msa_ilvr_b(vu8, vu8);
+		v16i8 vv16 = __msa_ilvr_b(vv8, vv8);
+
+		v8i16 y_lo  = (v8i16)__msa_ilvr_b(vzero_b, vy);
+		v8i16 du_lo = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, vu16), k_128);
+		v8i16 dv_lo = __msa_subv_h((v8i16)__msa_ilvr_b(vzero_b, vv16), k_128);
+		msa_yuv8_full_to_bgra(y_lo, du_lo, dv_lo, k_rv, k_gu, k_gv, k_bu, k_64, vzero, v255, vff, out + 0);
+
+		v8i16 y_hi  = (v8i16)__msa_ilvl_b(vzero_b, vy);
+		v8i16 du_hi = __msa_subv_h((v8i16)__msa_ilvl_b(vzero_b, vu16), k_128);
+		v8i16 dv_hi = __msa_subv_h((v8i16)__msa_ilvl_b(vzero_b, vv16), k_128);
+		msa_yuv8_full_to_bgra(y_hi, du_hi, dv_hi, k_rv, k_gu, k_gv, k_bu, k_64, vzero, v255, vff, out + 32);
+
+		out += 64;
+	}
+}
+
+#endif /* __mips_msa */
+
+/* --------------------------------------------------------------------------
+ * Minimal 5x7 uppercase/digit/symbol font & optional --osd telemetry bar
+ * -------------------------------------------------------------------------- */
 static void glyph_5x7(char ch, uint8_t rows[7])
 {
 	static const uint8_t space[7] = { 0, 0, 0, 0, 0, 0, 0 };
@@ -379,12 +627,13 @@ void dsi_close(struct dsi_ctx *ctx, bool blank_on_exit)
 	}
 }
 
-int dsi_present_frame(struct dsi_ctx *ctx,
-		      const uint8_t *y_ptr, uint32_t y_stride,
-		      const uint8_t *uv_ptr, uint32_t uv_stride,
-		      uint32_t src_w, uint32_t src_h,
-		      enum dvp_pix_layout layout, int lane,
-		      const struct dvp_param_row *pr, double fps)
+int dsi_render_backbuf(struct dsi_ctx *ctx,
+		       const uint8_t *y_ptr, uint32_t y_stride,
+		       const uint8_t *uv_ptr, uint32_t uv_stride,
+		       uint32_t src_w, uint32_t src_h,
+		       enum dvp_pix_layout layout, int lane,
+		       const struct dvp_param_row *pr, double fps,
+		       uint32_t *next_buf_out)
 {
 	if (!ctx || ctx->fd < 0 || !ctx->map || !y_ptr || src_w == 0 || src_h == 0)
 		return -1;
@@ -394,6 +643,15 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 	uint32_t next_buf = ctx->double_buffered ? (ctx->cur_buf ^ 1U) : 0U;
 	uint8_t *fb_base = ctx->map + (size_t)next_buf * ctx->frame_bytes;
 	uint32_t dst_row_bytes = ctx->dst_w * 4U;
+
+#if defined(__mips_msa)
+	const bool msa_eligible = ctx->std_bgra32 && ctx->full_range &&
+				  (src_w <= 2048U) && ((src_w & 15U) == 0U);
+	const bool exact_2to3   = msa_eligible && (src_w * 3U == ctx->dst_w * 2U);
+	const bool exact_1to1   = msa_eligible && (src_w == ctx->dst_w);
+	int cached_uv_sy = -1;
+	bool cached_uv_gray = false;
+#endif
 
 	int prev_sy = -1;
 	uint8_t *prev_dst = NULL;
@@ -414,6 +672,42 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 			const uint8_t *uv_row = uv_ptr ? (uv_ptr + (size_t)(sy >> 1) * uv_stride) : NULL;
 			bool swap_uv = (layout == DVP_LAYOUT_NV21);
 
+#if defined(__mips_msa)
+			if (msa_eligible) {
+				bool is_gray = true;
+				if (uv_row) {
+					int uv_sy = (int)(sy >> 1);
+					if (uv_sy != cached_uv_sy) {
+						cached_uv_gray = msa_uv_row_is_all_80(uv_row, src_w);
+						cached_uv_sy = uv_sy;
+					}
+					is_gray = cached_uv_gray;
+				}
+
+				if (exact_2to3) {
+					if (is_gray)
+						msa_row_gray_2to3_bgra(y_row, src_w, dst);
+					else
+						msa_row_nv12_full_2to3_bgra(y_row, uv_row, src_w, swap_uv, dst);
+				} else if (exact_1to1) {
+					if (is_gray)
+						msa_row_gray_1to1_bgra(y_row, src_w, dst);
+					else
+						msa_row_nv12_full_1to1_bgra(y_row, uv_row, src_w, swap_uv, dst);
+				} else {
+					/* MSA 1:1 into L1D-resident row_tmp, then fast LUT expand */
+					if (is_gray)
+						msa_row_gray_1to1_bgra(y_row, src_w, ctx->row_tmp);
+					else
+						msa_row_nv12_full_1to1_bgra(y_row, uv_row, src_w, swap_uv, ctx->row_tmp);
+					for (uint32_t dx = 0; dx < ctx->dst_w; dx++)
+						dst[dx] = ctx->row_tmp[ctx->src_x_lut[dx]];
+				}
+				prev_sy = (int)sy;
+				prev_dst = (uint8_t *)dst;
+				continue;
+			}
+#endif
 			if (uv_row) {
 				for (uint32_t dx = 0; dx < ctx->dst_w; dx++) {
 					uint32_t sx = ctx->src_x_lut[dx];
@@ -430,10 +724,6 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 			}
 		} else if (layout == DVP_LAYOUT_UYVY || layout == DVP_LAYOUT_YUYV) {
 			const uint8_t *p_row = y_ptr + (size_t)sy * y_stride;
-			/*
-			 * lane == 1: wire UYVY [U0, Y0, V0, Y1] -> U at 4*k+0, V at 4*k+2, Y at 2*sx+1
-			 * lane == 0: wire YUYV [Y0, U0, Y1, V0] -> U at 4*k+1, V at 4*k+3, Y at 2*sx+0
-			 */
 			uint32_t y_off = (lane == 0) ? 0U : 1U;
 			uint32_t u_off = (lane == 0) ? 1U : 0U;
 			uint32_t v_off = (lane == 0) ? 3U : 2U;
@@ -449,6 +739,26 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 		} else {
 			/* GREY8 */
 			const uint8_t *y_row = y_ptr + (size_t)sy * y_stride;
+#if defined(__mips_msa)
+			if (exact_2to3) {
+				msa_row_gray_2to3_bgra(y_row, src_w, dst);
+				prev_sy = (int)sy;
+				prev_dst = (uint8_t *)dst;
+				continue;
+			} else if (exact_1to1) {
+				msa_row_gray_1to1_bgra(y_row, src_w, dst);
+				prev_sy = (int)sy;
+				prev_dst = (uint8_t *)dst;
+				continue;
+			} else if (msa_eligible) {
+				msa_row_gray_1to1_bgra(y_row, src_w, ctx->row_tmp);
+				for (uint32_t dx = 0; dx < ctx->dst_w; dx++)
+					dst[dx] = ctx->row_tmp[ctx->src_x_lut[dx]];
+				prev_sy = (int)sy;
+				prev_dst = (uint8_t *)dst;
+				continue;
+			}
+#endif
 			for (uint32_t dx = 0; dx < ctx->dst_w; dx++) {
 				uint8_t yv = y_row[ctx->src_x_lut[dx]];
 				dst[dx] = pack_px32(ctx, yv, yv, yv);
@@ -461,6 +771,16 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 
 	if (ctx->osd_enable)
 		draw_osd(ctx, fb_base, src_w, src_h, pr, fps);
+
+	if (next_buf_out)
+		*next_buf_out = next_buf;
+	return 0;
+}
+
+int dsi_flip_backbuf(struct dsi_ctx *ctx, uint32_t next_buf)
+{
+	if (!ctx || ctx->fd < 0)
+		return -1;
 
 	if (ctx->double_buffered) {
 		struct fb_var_screeninfo v = ctx->var;
@@ -475,10 +795,28 @@ int dsi_present_frame(struct dsi_ctx *ctx,
 		ctx->cur_buf = next_buf;
 	}
 
-	/* Flush dual-core XBurst2 L1D so both DPU and uvc_test see fresh pixels immediately */
-	unsigned int frm_idx = ctx->cur_buf;
-	(void)xioctl(ctx->fd, CMD_sync_cache, &frm_idx);
-
+	/*
+	 * No redundant post-pan CMD_sync_cache here:
+	 *  - jzfb_pan_display() already runs fast_iob() on CCA=0 write-through DDR
+	 *    before DPU scanout;
+	 *  - uvc_test already calls CMD_sync_cache right before reading /dev/fb2
+	 *    when UVC is actively streaming (avoiding 50/sec wasted dual-core L1D flushes).
+	 */
 	ctx->frames_presented++;
 	return 0;
+}
+
+int dsi_present_frame(struct dsi_ctx *ctx,
+		      const uint8_t *y_ptr, uint32_t y_stride,
+		      const uint8_t *uv_ptr, uint32_t uv_stride,
+		      uint32_t src_w, uint32_t src_h,
+		      enum dvp_pix_layout layout, int lane,
+		      const struct dvp_param_row *pr, double fps)
+{
+	uint32_t next_buf = 0;
+
+	if (dsi_render_backbuf(ctx, y_ptr, y_stride, uv_ptr, uv_stride,
+			       src_w, src_h, layout, lane, pr, fps, &next_buf) < 0)
+		return -1;
+	return dsi_flip_backbuf(ctx, next_buf);
 }
