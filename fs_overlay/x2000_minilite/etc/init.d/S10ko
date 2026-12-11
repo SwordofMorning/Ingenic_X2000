@@ -31,7 +31,7 @@ SEEYA_MODE_SYSFS="/sys/devices/platform/seeya049/mode"
 MIXER_SRDMA_PARAM="/sys/module/soc_fb_layer_mixer/parameters/fb_is_srdma"
 SOC_FB_PARAM_DIR="/sys/module/soc_fb/parameters"
 
-TRACKED_DRIVERS="bq25798_charger icm20948 utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb lcd_sy049wdm01 soc_camera"
+TRACKED_DRIVERS="bq25798_charger icm20948 utils rmem_manager soc_rotator soc_fb_layer_mixer soc_fb lcd_sy049wdm01 soc_camera sensor_planck640_dvp"
 
 find_ko()
 {
@@ -269,7 +269,14 @@ do_load_media()
         vic1_is_enable=0 \
         cim_is_enable=0
 
-    # 6. Stage 2 OLED panel driver
+    # 6. Planck640 free-running 8-bit DVP IR core sensor sub-driver (640x516: 4 param + 512 active)
+    load_mod sensor_planck640_dvp.ko \
+        cam_bus_num=0 \
+        width=640 \
+        height=516 \
+        "dma_mode=${PLANCK640_DMA_MODE:-6}"
+
+    # 7. Stage 2 OLED panel driver
     do_load_sy049
 
     echo "[S10ko] media drivers ready"
@@ -415,7 +422,7 @@ do_stop()
     local mod
     stop_dsi_test_if_running
     # Unload loadable modules in reverse dependency order (built-ins are skipped by is_loaded)
-    for mod in icm20948 bq25798_charger lcd_sy049wdm01 soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager utils; do
+    for mod in icm20948 bq25798_charger lcd_sy049wdm01 sensor_planck640_dvp soc_camera soc_fb soc_fb_layer_mixer soc_rotator rmem_manager utils; do
         if is_loaded "$mod"; then
             rmmod "$mod" 2>/dev/null || true
         fi

@@ -1,0 +1,22 @@
+menuconfig MD_X2000_SENSOR_PLANCK640_DVP
+	bool "sensor planck640 (dvp,8bit yuv422,free-running IR core)"
+	select MD_X2000_510_CAMERA_VIC
+	depends on MD_SOC_X2000_BASE
+
+config MD_X2000_PLANCK640_DVP_CAM_BUSNUM
+	int "cam bus num (0=VIC0, 2=CIM)"
+	default 0
+
+config MD_X2000_PLANCK640_DVP_WIDTH
+	int "active frame width"
+	default 640
+
+config MD_X2000_PLANCK640_DVP_HEIGHT
+	int "active frame height (4 param + 512 video)"
+	default 516
+
+config MD_X2000_PLANCK640_DVP_DMA_MODE
+	int "DMA output mode (3=YUV422 raw, 6=NV12)"
+	default 6
+
+endmenu
