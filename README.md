@@ -73,7 +73,7 @@ phase 4/4  同步内核 =m 模块、编译 module_test、应用 fs_overlay/（�
 全程不写 `/opt`、不需要 root。`MANIFEST.sha256` 记录 sha256 与文件数，`toolchain check` 会核对。
 
 **Buildroot 离线补充源码缓存（`configs/dl_cache/`，已纳入 Git LFS）**：
-- `vendor/buildroot/buildroot/dl/` 未包含的 3 个离线构建必需源码包（`e2fsprogs-1.45.5.tar.gz`、`hostapd-2.9.tar.gz`、`iw-5.3.tar.xz`，合计约 `9.84 MiB`）存放在 `configs/dl_cache/` 并由 Git LFS 跟踪，全新离线克隆无需外网或外部兄弟仓库即可完成完整构建。
+- `vendor/buildroot/buildroot/dl/` 未包含的 **8 个**离线构建必需源码包（`dosfstools-4.1`、`e2fsprogs-1.45.5`、`gptfdisk-1.0.4`、`haveged-1.9.8`、`hostapd-2.9`、`iw-5.3`、`mmc-utils`、`popt-1.16`）已全部存放在 `configs/dl_cache/` 并由 Git LFS 跟踪，全新离线克隆无需外网或外部兄弟仓库即可完成完整构建。
 - 如需额外覆盖/扩展离线源码包，可通过环境变量 `BR2_DL_CACHE=/path/to/dl`（或本地未跟踪的 `dl_cache/` 目录）注入沙箱。
 
 ## 4. 目录结构
@@ -84,7 +84,7 @@ products/            产品真源（darwin_v211.conf / x2000_minilite.conf）
 configs/             分层覆盖（build, kernel, uboot, module_driver, third_party, module_test, dl_cache）
 fs_overlay/          产品根文件系统层（common + darwin_v211 / x2000_minilite，含 prune.txt）
 device/              烧录说明与 NAND 分区口径
-doc/.Markdown/       厂商文档（Markdown 版，1886 个文件；PDF 未导入）
+vendor/doc/.Markdown/ 厂商文档（Markdown 版，1886 个文件；PDF 未导入）
 docs/                项目文档、原理图与移植手册（docs/target/TODO_X2000_MINILITE_PORTING.md）
 scripts/             prune_vendor.sh + pack_images.sh（fakeroot 多介质镜像打包）
 toolchains/          [不进 git] 交叉工具链压缩包与解压结果
@@ -120,9 +120,9 @@ products/<product>.conf             ← 产品真源（darwin_v211.conf / x2000_
 
 ## 7. 当前状态与已知事项
 
-- 已打通：`toolchain check/setup` → `all` → `release`，产出 `u-boot-spl-pad.bin` / `xImage` / `rootfs.squashfs`。
-- 已按 X2000H 修正：**`CONFIG_HIGHMEM=y`**（否则 512 MB 只能用 128 MB）、u-boot **`LPJ="11935744"`**。
-- 无线（WiFi/BT）已包含在配置内：CYW43438（bcmdhd SDIO）+ `wireless/bcm` 脚本与固件 + `wpa_supplicant`/`bluez`。
-- OTA：保留源码但**未启用**（`OTA=n`），交付物不含 OTA 包。
-- 尚未上板验证：`device/README.md` 第 4 节列了上电自查命令，第一次上板后请把 `cat /proc/mtd`、
-  `cat /proc/meminfo` 的结果回填到 `device/NAND_LAYOUT.md`。
+- **`x2000_minilite`（默认产品，64 GB eMMC，已上板实测验证）**：
+  - 已打通：`toolchain check/setup` → `all` → `release`，产出 `u-boot-with-spl-mbr-gpt.bin`、`xImage`（`CONFIG_HIGHMEM=y` + `CONFIG_MD_BUILTIN=y` 内建核心与显示驱动）、`logo.img`、`misc.bin`、`rootfs.ext4`（128M 可写 `rw,noatime`）、`app.ext4` / `resource.ext4`（32M 紧凑镜像，首启 `S20mount` 自动 `resize2fs` 扩容至 256M）与 `manufacturer.ext4`（16M）。
+  - 核心能力已验证：15 分区 GPT + 自研 3 域 A/B `xota`（`OTA=n` 禁用原厂 `ota_updater`）、U-Boot Mini-BIOS 与低电保护、调试串口 **`UART3`（`PC25/26`，`uart3_pc`，`115200 8N1`）**、SeeYA `SY049WDM01` OLED（2-Lane MIPI-DSI 锁定 `960p50` + `rcS` 早期 Logo）、`Planck640` 8-bit DVP（`VIC0` 旁路 `/dev/vic0` + `vio_test`）、`Helix`/`Felix` VPU、USB 复合设备默认 **`rndis_uvc`**（RNDIS `192.168.8.168/24` + UVC 960p `/dev/video0` + `uvc_ctl`）、OpenSSH 8.1p1（`root` / `cdjp123`，主机密钥持久化于 `/manufacturer/ssh/`）、`AIC8800D80` 双频 WiFi（`MSC1`，默认 0V 断电，BT 禁用）、`BQ25798` + 双路 SADC、`ICM-20948` IMU、4 键 `gpio_keys` 与 10 套 `configs/module_test/` CLI 工具。
+  - 修改内建显示/RMEM/Rotator 源码后须执行 `./build.sh -p x2000_minilite kernel` 更新 `xImage`。
+- **`darwin_v211`（EVB SPI-NAND 备选产品，`-p darwin_v211`）**：
+  - 已打通：`toolchain check/setup` → `all` → `release`，产出 `u-boot-spl-pad.bin` / `xImage` / `rootfs.ubi` / `rootfs.squashfs`，已开启 `CONFIG_HIGHMEM=y` 与 `LPJ="11935744"`，包含 `CYW43438`（`bcmdhd` SDIO + `wpa_supplicant`/`bluez`）与 `S70USB`（MTP + CDC-NCM `169.254.9.168`），详见 `device/README.md` 第 0–7 节与 `device/NAND_LAYOUT.md`。

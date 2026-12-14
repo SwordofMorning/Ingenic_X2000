@@ -12,9 +12,9 @@
  #     remain loadable `.ko` modules (`=m`), deferred by default on boot unless
  #     `/manufacturer/enable_boot_ko` exists or `STAGE1_BOOT_LOAD_KO=1`.
  #   - WiFi modules (`aic8800_bsp.ko` / `aic8800_fdrv.ko`) are managed by `S60WiFi`.
- #   - `switch-srdma {on|off|status}` toggles DPU `SRDMA_DISPLAY` (`/dev/fb4`
- #     writeback for Stage 3 `TASK-08/09`) live via sysfs + `/sys/devices/platform/seeya049/mode`
- #     without rebooting.
+ #   - `switch-srdma {on|off|status}` toggles DPU `SRDMA_DISPLAY` (`/dev/fb3`
+ #     writeback when `layer3_enable=0`, internal `fbdev[4]`) live via sysfs
+ #     + `/sys/devices/platform/seeya049/mode` without rebooting.
  #
  # Usage: S10ko {start|stop|restart|status|load-periph|load-core|load-display|load-media|load-all|switch-srdma}
  #

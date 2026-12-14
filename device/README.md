@@ -135,7 +135,7 @@ cat /etc/init.d/S4*wifi*         # 无线启动脚本
 
 | 文件 | GPT 分区 / 偏移 | 镜像大小 | 说明 |
 |------|-----------------|----------|------|
-| `vot_x2000h_minilite.cfg` | — | ~3 KB | Windows Cloner `2.5.43` 专用配置（CRLF，12 条 `policy` 与 `partitions.tab` 100% 对齐，`LPDDR3_NK6CL256M16DKX-H1` 512 MB，`ops="6,2,0"` 写 eMMC UDA） |
+| `vot_x2000h_minilite.cfg` | — | ~3 KB | Windows Cloner `2.5.43` 专用配置（CRLF，12 条 `policy` 与 `partitions.tab` 100% 对齐，`LPDDR3_NK6CL256M16DKX-H1` 512 MB，`uart3_pc` `115200`，`ops="6,2,0"` 写 eMMC UDA） |
 | `u-boot-with-spl-mbr-gpt.bin` | `0x0`（MBR+GPT+`xboot`） | ~287 KB | 含 Protective MBR、15 分区主 GPT、SPL（早启解锁 `BQ25798 REG10=0xA8` `12V VAC_OVP`）与 U-Boot |
 | `logo.img` | `logo`（`0x1000000`） | 2 MB | 开机 Logo（零填充至 2 MB） |
 | `misc.bin` | `misc`（`0x1800000`） | 64 KB | 3 域 A/B 启动控制块（出厂默认 Slot A 就绪） |
@@ -178,7 +178,7 @@ cat /etc/init.d/S4*wifi*         # 无线启动脚本
 | **Pin 3** | `GND`（与固定焊盘 `5=P1`、`6=P2` 共地） | 信号地 | 接 USB-TTL **`GND`** |
 | **Pin 4** | `3V3`（受 `PWR_SEQ0` 控制的系统 `3.3V`） | 板载电源输出 | **悬空 NC（严禁接 USB-TTL 的 VCC！）** |
 
-- **免串口快速验活**：正常开机进入 Linux 后将 USB Type-C（`JP1`，不按 `SW2`）直插电脑，主机会枚举出 **`VOT X2000 Board`**（MTP 存储 + `CDC-NCM` 网卡 `169.254.9.168`，可直接 `ssh root@169.254.9.168`，口令 `cdjp123`）。
+- **免串口快速验活**：正常开机进入 Linux 后将 USB Type-C（`JP1`，不按 `SW2`）直插电脑，默认以 **`rndis_uvc`** 复合模式枚举出 **`Mini-Lite`**（`VID=0x1D6B, PID=0x0141`：RNDIS 虚拟网卡 `usb0` **`192.168.8.168/24`**，主机通过 `udhcpd` 自动获取 `192.168.8.20–100` + UVC 960×720 摄像头 `/dev/video0`），可直接 `ssh root@192.168.8.168`（口令 `cdjp123`）。如需切换至 MTP / ADB / CDC-NCM（`192.168.9.168/24`）/ CDC-ACM 等模式，使用 `/etc/init.d/S85USB` 或 `/usr/bin/uvc_ctl`。
 
 
 

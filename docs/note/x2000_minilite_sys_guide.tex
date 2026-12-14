@@ -1,0 +1,2809 @@
+% !TEX program = xelatex
+
+\PassOptionsToPackage{AutoFakeBold=2.2}{xeCJK}
+\PassOptionsToPackage{table}{xcolor}
+\documentclass[UTF8]{ctexart}
+\usepackage{geometry}
+\usepackage{subcaption}
+\usepackage{textcomp}
+\usepackage[nottoc]{tocbibind}
+\usepackage{fancyhdr}
+\usepackage{graphicx}
+\usepackage{titling}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage{chemformula}
+\usepackage{unicode-math}
+\usepackage{appendix}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{adjustbox}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, shapes.geometric, patterns, fit, backgrounds}
+\usepackage{hyperref}
+
+% -------------------------------------------------------------------------------------
+% Paper & OpenType Font Define (Pure XeLaTeX OpenType, compatible with TeX Live 2024)
+% -------------------------------------------------------------------------------------
+
+\setmainfont{texgyretermes}[
+    Extension      = .otf,
+    UprightFont    = *-regular,
+    BoldFont       = *-bold,
+    ItalicFont     = *-italic,
+    BoldItalicFont = *-bolditalic
+]
+
+\setmathfont{texgyretermes-math.otf}
+
+\setmonofont{texgyrecursor}[
+    Extension      = .otf,
+    UprightFont    = *-regular,
+    BoldFont       = *-bold,
+    ItalicFont     = *-italic,
+    BoldItalicFont = *-bolditalic,
+    Scale          = 0.92
+]
+
+\pdfstringdefDisableCommands{%
+    \def\text#1{#1}%
+    \def\code#1{#1}%
+    \def\biosui#1{#1}%
+    \def\textbf#1{#1}%
+}
+
+\hypersetup{
+    colorlinks,
+    linktoc=all,
+    citecolor=black,
+    filecolor=black,
+    linkcolor=black,
+    urlcolor=cyan
+}
+
+\geometry{a4paper,left=2cm,right=2cm,top=3cm,bottom=3cm}
+
+\AtBeginDocument{\fangsong}
+\emergencystretch=3em
+\setlength{\fboxsep}{1.5pt}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% 行内高亮
+\lstdefinestyle{inlinecode}{
+    basicstyle=\ttfamily\small,
+    backgroundcolor=\colorbox{gray!10},
+    extendedchars=false,
+    columns=flexible,
+    keepspaces=true,
+    escapeinside={(*@}{@*)},
+    breaklines=true,
+    frame=none
+}
+
+\newcommand{\code}[1]{\colorbox{gray!10}{\lstinline[style=inlinecode]|#1|}}
+\DeclareRobustCommand{\biosui}[1]{\colorbox{gray!10}{\texttt{\small #1}}}
+\newcommand{\rhash}{\texttt{\small\#}}
+\newcommand{\rowsep}{\arrayrulecolor{black!28}\specialrule{0.32pt}{1.85pt}{1.85pt}\arrayrulecolor{black}}
+
+% 行间高亮
+\lstdefinestyle{codeblock}{
+    basicstyle=\ttfamily\small,
+    commentstyle=\ttfamily\small\color{teal!65!black},
+    backgroundcolor=\color{gray!10},
+    extendedchars=false,
+    columns=flexible,
+    keepspaces=true,
+    escapeinside={(*@}{@*)},
+    frame=single,
+    frameround=tttt,
+    framerule=0.5pt,
+    rulecolor=\color{gray!50},
+    breaklines=true,
+    breakatwhitespace=false,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    stepnumber=1,
+    numbersep=8pt,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=4,
+    xleftmargin=15pt,
+    xrightmargin=5pt,
+    aboveskip=10pt,
+    belowskip=10pt
+}
+
+\lstset{style=codeblock}
+
+% 将 \paragraph 改为独立成行标题
+\ctexset{
+  paragraph = {
+    runin       = false,
+    format      = \normalsize\bfseries,
+    indent      = 0pt,
+    beforeskip  = 2.0ex plus 0.5ex minus 0.2ex,
+    afterskip   = 0.8ex plus 0.2ex,
+    afterindent = true
+  }
+}
+
+% -------------------------------------------------------------------------------------
+% Begin Document
+% -------------------------------------------------------------------------------------
+
+\begin{document}
+
+% -------------------------------------------------------------------------------------
+% Custom Title Page
+% -------------------------------------------------------------------------------------
+\pagenumbering{Alph}
+\pagestyle{empty}
+
+\begin{center}
+    \vspace*{2cm}
+    {\Huge \textbf{X2000H Mini-Lite 系统指南}}
+    \vspace{2cm}
+\end{center}
+
+\section*{文档版本}
+
+\begin{center}
+    \begin{tabular}{|*{5}{c|}} \hline
+        编写日期 & 版本编号 & 编写 & 校对 & 修改说明 \\ \hline
+        2026-12-14 & 1.0 & 肖劲涛 & -- & 初始版本\\ \hline
+    \end{tabular}
+\end{center}
+
+\vspace{1cm}
+
+\section*{软件版本}
+
+\begin{center}
+    \begin{tabular}{|*{5}{c|}} \hline
+        类型 & 发布日期 & Commit ID & 发布人员 & Tag|Branch \\ \hline
+        整体系统 & 2026-12-14 & - & 肖劲涛 & master (x2000\_minilite) \\ \hline
+        U-Boot / SPL & 2026-12-14 & - & 肖劲涛 & uboot-x2000 (2013.07) \\ \hline
+        Kernel & 2026-12-14 & - & 肖劲涛 & linux-5.10.186 \\ \hline
+        Buildroot & 2026-12-14 & - & 肖劲涛 & buildroot-2020.02.1 \\ \hline
+        Overlay \& CLI & 2026-12-14 & - & 肖劲涛 & configs / fs\_overlay \\ \hline
+    \end{tabular}
+\end{center}
+
+\vspace{\fill}
+
+\begin{center}
+    {\large \today}
+\end{center}
+
+\thispagestyle{empty}
+
+% -------------------------------------------------------------------------------------
+% Header Page 正文前内容
+% -------------------------------------------------------------------------------------
+\newpage
+\pagestyle{plain}
+\pagenumbering{Roman}
+
+\pagestyle{fancy}
+
+\setlength{\headheight}{13pt}
+\setlength{\headsep}{40pt}
+\setlength{\footskip}{40pt}
+
+\renewcommand\headrulewidth{.5pt}
+\fancyhead{}
+\fancyhead[C]{X2000H Mini-Lite 系统指南}
+
+\renewcommand\footrulewidth{.5pt}
+\fancyfoot{}
+\fancyfoot[C]{\thepage}
+
+% -------------------------------------------------------------------------------------
+% Repository & Structure (Fits cleanly on Roman Page I)
+% -------------------------------------------------------------------------------------
+
+\section*{仓库与目录结构}
+
+\text{X2000H Mini-Lite}项目基于君正\text{Ingenic X2000H}平台构建（主板 \code{A-PCB-MB-TSIN01}，内置\text{512 MiB LPDDR3}与外挂\text{64 GB eMMC}），采用单仓库只读基线与隔离构建目录组织，核心目录如下：
+
+\begin{enumerate}
+    \item \code{build.sh}：顶层构建、配置同步与镜像打包脚本
+    \item \code{products/}：板级产品配置文件目录（默认产品 \code{x2000_minilite.conf}，同时保留评估板 \code{darwin_v211.conf}）
+    \item \code{vendor/}：君正\text{Darwin 5.10 SDK}只读基线目录（含\text{U-Boot}、\text{Linux 5.10.186}、\text{Buildroot}与原厂驱动）
+    \item \code{configs/}：板级定制代码与补丁层（含分区表、设备树、外设驱动、\code{module_test}测试工具、\code{xota}及离线源码缓存）
+    \item \code{fs_overlay/}：根文件系统覆盖层（含 \code{/etc/init.d/} 启动脚本、裁剪清单、\text{WiFi}固件与开机画面 \code{logo.jpg}）
+    \item \code{scripts/}：构建辅助脚本目录（含基线裁剪脚本 \code{prune_vendor.sh} 与镜像打包脚本 \code{pack_images.sh}）
+    \item \code{device/}：烧录配置目录，内含\text{Cloner}烧录配置文件 \code{vot_x2000h_minilite.cfg} 与介质布局说明
+    \item \code{toolchains/}：本地交叉编译工具链存放目录（含 \code{mips-gcc720-glibc229} 与 \code{mips-gcc930-glibc228}）
+    \item \code{build/}：编译输出目录，发布镜像归集于 \code{build/release/x2000_minilite/}
+    \item \code{docs/}：系统文档库，按 \code{docs/note/}（系统指南）、\code{docs/board/}（原理图与器件手册）及 \code{docs/target/} 归档
+\end{enumerate}
+
+\section*{文档结构}
+
+第一章讲述宿主机编译环境准备、顶层构建脚本用法、发布镜像组成以及\text{USB}固件烧录与首次上电调试流程，适用于系统发布与产线烧录人员。
+
+第二章讲述开机启动流程、\code{/etc/init.d/}初始化脚本以及串口、\text{USB}、\text{WiFi}、显示屏、视频采集编解码、电源与传感器等功能模块的接口与调试方法，适用于系统维护与应用开发人员。
+
+第三章讲述\text{eMMC 15}分区布局与\text{512 MiB}内存映射、三域组合式\text{A/B}冗余机制、\code{xota}在线升级工具以及稀疏镜像与恢复分区的制作方法，适用于系统发布与应用开发人员。
+
+第四章讲述\text{U-Boot Mini-BIOS}的开机低电保护、按键与虚拟串口进入方式、五项功能页签说明以及现场常见故障排查流程，适用于整机调试、产线测试与现场维护人员。
+
+\newpage
+
+% -------------------------------------------------------------------------------------
+% TABLE OF CONTENTS
+% -------------------------------------------------------------------------------------
+\renewcommand{\contentsname}{目录}
+\tableofcontents
+\newpage
+
+% -------------------------------------------------------------------------------------
+% Main Body 正文内容
+% -------------------------------------------------------------------------------------
+\pagenumbering{arabic}
+
+% -------------------------------------------------------------------------------------
+% Section 1 : 基础编译与烧录
+% -------------------------------------------------------------------------------------
+
+\section{基础编译与烧录}
+
+\subsection{编译环境准备}
+
+工程已在 \text{Ubuntu 18.04 / 20.04 LTS} 宿主机验证（推荐 \text{Ubuntu 18.04}），采用全相对路径与离线源码缓存设计，构建过程无需外网连接与 \text{root} 权限。首次编译前需完成以下准备：
+
+\begin{enumerate}
+    \item \textbf{宿主机依赖包}：安装 \code{python2}、\code{python3}、\code{rsync}、\code{fakeroot}、\code{e2fsprogs}（提供 \code{mkfs.ext4}）、\code{openssl}、\code{flock} 与 \code{git-lfs}。
+    \item \textbf{拉取 \text{Git LFS} 离线包}：\code{configs/dl_cache/} 中的离线源码包与无线固件由 \text{Git LFS} 托管，克隆仓库后需拉取大文件对象：
+\begin{lstlisting}[language=sh]
+git lfs install
+git lfs pull
+\end{lstlisting}
+    若局域网内 \text{GitLab} 未配置 \text{LFS} 直连转发，可按需开启本地端口转发后拉取：
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 开启本地 LFS 端口转发}@*)
+socat TCP-LISTEN:12123,fork,reuseaddr TCP:10.42.0.252:12123 &
+(*@\textcolor{teal!65!black}{\# 拉取完成后关闭转发}@*)
+pkill -f "socat.*12123"
+\end{lstlisting}
+    \item \textbf{部署交叉编译工具链}：工程按阶段使用两套 \text{MIPS} 工具链（表~\ref{tab:toolchains}）。将两份压缩包放入仓库根目录下 \code{toolchains/}（该目录不纳入 \text{Git}），随后执行 \code{./build.sh toolchain} 完成 \text{SHA-256} 校验与解压：
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{\text{X2000H Mini-Lite} 交叉编译工具链分工表}
+\label{tab:toolchains}
+\footnotesize
+\renewcommand{\arraystretch}{1.20}
+\begin{tabularx}{\textwidth}{@{}l c c Y@{}}
+\toprule
+\textbf{工具链归档包} & \textbf{大小} & \textbf{GCC 版本} & \textbf{编译范围与核心 ABI 参数} \\
+\midrule
+\texttt{mips-gcc720-glibc229.tar.xz} & \text{228MB} & \text{7.2.0} & 用于编译 \text{U-Boot / SPL}（全部 \text{X2000} 板级配置） \\
+\rowsep
+\texttt{mips-gcc930-glibc228.tar.xz} & \text{1.5GB} & \text{9.3.0} & 用于编译 \text{Linux 5.10.186} 内核、驱动模块、\text{Buildroot} 及 \texttt{module\_test}（参数：\texttt{-EL -march=mips32r5 -mabi=32 -mnan=2008 -mfp64 -mmsa}） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 校验 toolchains/MANIFEST.sha256 摘要与编译器版本}@*)
+./build.sh toolchain check
+(*@\textcolor{teal!65!black}{\# 2. 解压至 toolchains/<name>/（构建时自动在沙箱内建立相对软链）}@*)
+./build.sh toolchain setup
+(*@\textcolor{teal!65!black}{\# 3. 检查产品配置、基线完整性、LFS 缓存、工具链与宿主环境}@*)
+./build.sh check
+\end{lstlisting}
+
+\code{configs/dl_cache/} 内置了原厂缺失的 \text{8} 个 \text{Buildroot} 离线源码包（\code{e2fsprogs-1.45.5}、\code{hostapd-2.9}、\code{iw-5.3}、\code{dosfstools-4.1}、\code{gptfdisk-1.0.4}、\code{popt-1.16}、\code{mmc-utils} 与 \code{haveged-1.9.8}）。如需引入外部离线包目录，可通过环境变量 \code{BR2_DL_CACHE=/path/to/dl} 指定。
+
+\subsection{顶层编译脚本}
+
+工程基于君正 \text{Darwin 5.10} 基线（标签 \code{vendor/20240407}）构建，遵循三项目录隔离规则：
+
+\begin{enumerate}
+    \item \textbf{\biosui{vendor/} 基线只读}：原厂代码位于 \code{vendor/}（校验清单存于 \code{vendor/meta/files.sha256}），不直接修改；板级配置、驱动补丁、\text{U-Boot} 扩展与自研工具统一存放在 \code{products/}、\code{configs/} 与 \code{fs_overlay/}。
+    \item \textbf{独立构建目录}：编译过程均在 \code{build/<product>/} 内完成（默认产品 \code{x2000_minilite}，可通过 \code{-p darwin_v211} 切换评估板目标），\code{build.sh} 使用 \code{flock} 文件锁保护并发调用，不向源码目录写入中间产物。
+    \item \textbf{分层覆盖与回退同步}：\code{products/x2000_minilite.conf} 定义主配置 \code{x2000_minilite_emmc_defconfig}、内核 \code{x2000_mb_tsin01_emmc_defconfig}、\text{U-Boot} \code{x2000_mb_tsin01_xImage_mmc0} 与 \text{Buildroot} 配置。\code{sync} 阶段按 \code{common} $\rightarrow$ \code{x2000_minilite} 顺序叠加 \code{configs/} 至构建目录并记录清单，删除覆盖文件后下次同步会自动从 \code{vendor/} 恢复原文件。
+\end{enumerate}
+
+在仓库根目录下通过 \code{./build.sh [-p <product>] [-j N] <target>} 执行完整或单模块构建，常用命令如下，完整目标说明见表~\ref{tab:build_targets}：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 全量构建（依次完成配置、U-Boot、Buildroot、内核、应用及镜像打包）}@*)
+./build.sh all
+
+(*@\textcolor{teal!65!black}{\# 2. 归集可烧录镜像、烧录配置与 MD5 清单至 build/release/x2000\_minilite/}@*)
+./build.sh release
+
+(*@\textcolor{teal!65!black}{\# 3. 常用单模块迭代编译}@*)
+./build.sh uboot                  (*@\textcolor{teal!65!black}{\# 重编 U-Boot/SPL（含 partitions.tab 分区表拼装）}@*)
+./build.sh kernel                 (*@\textcolor{teal!65!black}{\# 重编内核 xImage（含内建显示与核心驱动）}@*)
+./build.sh module_driver          (*@\textcolor{teal!65!black}{\# 重编 4 个外置 .ko 驱动模块}@*)
+./build.sh module_test            (*@\textcolor{teal!65!black}{\# 编译 10 个测试工具与 misc.bin（可指定单个工具名）}@*)
+./build.sh fs                     (*@\textcolor{teal!65!black}{\# 同步覆盖层并重打包 ext4 分区镜像与开机图}@*)
+\end{lstlisting}
+
+\begin{table}[H]
+\centering
+\caption{\texttt{./build.sh} 构建目标与环境变量说明表}
+\label{tab:build_targets}
+\footnotesize
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}l Y@{}}
+\toprule
+\textbf{命令 / 环境变量} & \textbf{功能与产物说明} \\
+\midrule
+\texttt{./build.sh env} & 打印当前产品配置四元组、存储介质、镜像尺寸、工具链与输出路径 \\
+\rowsep
+\texttt{./build.sh check} & 检查产品配置、\texttt{vendor/} 基线、\texttt{dl\_cache/} 校验和、双工具链及宿主依赖 \\
+\rowsep
+\texttt{./build.sh sync} / \texttt{config} & 同步 \texttt{vendor/} 并叠加 \texttt{configs/}；\texttt{config} 刷新 \texttt{.config.in} 并执行 \texttt{olddefconfig} \\
+\rowsep
+\texttt{./build.sh all} & 执行五阶段完整构建：写配置戳 $\rightarrow$ 编译 \text{U-Boot} 与首遍 \text{Buildroot} $\rightarrow$ 编译内核 \texttt{xImage} $\rightarrow$ 编译用户态组件与终态 \text{Buildroot} $\rightarrow$ 编译 \texttt{module\_test}、合并 \texttt{fs\_overlay/} 并打包镜像 \\
+\rowsep
+\texttt{./build.sh uboot} & 使用 \texttt{gcc720} 编译 \texttt{u-boot-with-spl-mbr-gpt.bin}；修改 \texttt{partitions.tab} 后需执行此项 \\
+\rowsep
+\texttt{./build.sh kernel} & 使用 \texttt{gcc930} 编译 \texttt{xImage} 与内核模块；\textbf{修改内建显示或核心驱动后需执行此项} \\
+\rowsep
+\texttt{./build.sh buildroot} / \texttt{apps} & 单独编译 \text{Buildroot} 或厂商用户态组件；完成后需执行 \texttt{./build.sh fs} 更新镜像 \\
+\rowsep
+\texttt{./build.sh module\_driver} & 重编外置驱动模块：\texttt{aic8800\_bsp.ko}、\texttt{aic8800\_fdrv.ko}、\texttt{soc\_camera.ko}、\texttt{sensor\_planck640\_dvp.ko} \\
+\rowsep
+\texttt{./build.sh module\_test [tool]} & 编译 \texttt{configs/module\_test/} 下全部 \text{10} 个（或指定单个）命令行工具并安装至 \texttt{/usr/bin/}（软链至 \texttt{/root/test/}），同时通过 \texttt{misc\_gen} 生成 \texttt{misc.bin} \\
+\rowsep
+\texttt{./build.sh fs} & 刷新外置模块、\texttt{module\_test} 与 \texttt{fs\_overlay/}，重新打包 \texttt{rootfs/app/resource/manufacturer.ext4} 与 \texttt{logo.img} \\
+\rowsep
+\texttt{./build.sh release} & 重建 \texttt{build/release/x2000\_minilite/}，归集烧录镜像、配置文件与 \texttt{md5sum.txt} \\
+\rowsep
+\texttt{./build.sh clean [all]} & 删除当前产品（或全部 \texttt{build/}）构建目录，不影响 \texttt{vendor/} 与 \texttt{toolchains/} \\
+\rowsep
+\texttt{MISC\_DUAL\_SLOT\_READY=1} & 默认为 \texttt{0}（仅 \text{Slot A} 就绪）；设为 \texttt{1} 时生成主备双槽同时就绪的 \texttt{misc.bin}，配合产线双槽烧录使用 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent \textbf{说明（内建驱动重编规则）}：为缩短开机出图时间，构建脚本会将 \code{configs/module_driver/x2000_minilite/} 中的显示与内存驱动（\code{utils}、\code{rmem_manager}、\code{soc_rotator}、\code{soc_fb_layer_mixer}、\code{soc_fb} 与 \code{lcd_sy049wdm01}）同步至内核树并以 \code{CONFIG_MD_BUILTIN=y} 静态编入 \code{xImage}。修改上述驱动源码后需执行 \code{./build.sh kernel} 更新内核镜像，单独执行 \code{./build.sh module_driver} 仅更新外置 \code{.ko} 模块。
+
+\subsection{输出路径与发布产物}
+
+执行 \code{./build.sh all} 或 \code{./build.sh fs} 时，脚本在 \code{fakeroot} 环境下调用 \code{scripts/pack_images.sh} 将 \text{Buildroot} 输出目录拷贝至临时工作区完成镜像拆分与打包：对可执行文件和共享库执行符号裁剪，修正 \code{/var/empty}（\code{0755}）、\code{/bin/busybox}（\code{4755}）与 \code{/tmp}（\code{1777}）权限，根据 \code{products/x2000_minilite.conf} 注入默认登录账号（\code{root / cdjp123}），将 \code{logo.jpg} 补零对齐生成 \text{2 MiB} \code{logo.img}，并将 \code{/app}、\code{/resource}、\code{/manufacturer} 拆分为独立分区镜像。四个 \code{ext4} 分区镜像统一关闭 \code{64bit} 与 \code{metadata_csum} 特性以兼容 \text{U-Boot 2013.07} 读写：
+
+\begin{lstlisting}[language=sh]
+mkfs.ext4 -q -d <src_dir> -b 4096 -r 1 -N 0 -m 1 -L <label> \
+    -O ^64bit,^metadata_csum -E lazy_itable_init=0,lazy_journal_init=0 \
+    -F <img_path> <size_arg>
+\end{lstlisting}
+
+\noindent \textbf{说明（\texttt{app.ext4} 与 \texttt{resource.ext4} 32 MiB 紧凑镜像设计）}：\text{Windows} 烧录工具 \code{cloner-2.5.43} 的后台进程 \code{core.exe} 为 \text{32} 位程序（用户态地址空间上限 \text{2 GiB}），开启回读校验（\code{read_back_chk=1}）连续烧写两个 \text{256 MiB} 镜像时易在 \code{resource_a} 阶段触发内存不足并报错 \code{0:0:6:7:INIT ERR;}。因此出厂空载镜像默认按 \text{32 MiB} 打包（整机默认烧录体积约 \text{216 MiB}），单板首次启动时由 \code{/etc/init.d/S20mount} 调用 \code{resize2fs} 自动扩容至完整的 \text{256 MiB} 分区容量；若打包目录实际内容超过 \text{32 MiB}，\code{pack_images.sh} 会按 \text{4 MiB} 步进自动增大镜像尺寸（上限 \text{256 MiB}）。
+
+执行 \code{./build.sh release} 后，全部可烧录镜像与配置文件统一输出至 \code{build/release/x2000_minilite/}，产物清单见表~\ref{tab:release_artifacts}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{build/release/x2000\_minilite/} 发布产物清单}
+\label{tab:release_artifacts}
+\footnotesize
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}l r l c Y@{}}
+\toprule
+\textbf{文件名} & \textbf{大小} & \textbf{目标分区 / 偏移} & \textbf{默认烧录} & \textbf{内容与用途说明} \\
+\midrule
+\texttt{u-boot-with-spl-mbr-gpt.bin} & \text{286.8KiB} & \texttt{0x0} (\text{MBR+GPT+}\texttt{xboot}) & 是 (\texttt{policy0}) & 含 \text{17KiB} 主 \text{GPT} 表、\text{24KiB} \text{SPL}（\texttt{0x4480} 为 \texttt{burned\_ddr\_id}）与 \text{U-Boot} \\
+\rowsep
+\texttt{u-boot-with-spl.bin} & \text{269.8KiB} & \texttt{p1 xboot} (\texttt{0x4400}) & 否 & 不含 \text{MBR+GPT} 的纯引导镜像，供 \texttt{xota --uboot} 在线升级使用 \\
+\rowsep
+\texttt{logo.img} & \text{2.0MiB} & \texttt{p3 logo} (\texttt{0x1000000}) & 是 (\texttt{policy1}) & \text{960x720 Baseline JPEG} 补零对齐至 \text{2MiB} 的开机画面镜像 \\
+\rowsep
+\texttt{logo.jpg} & \text{178.9KiB} & -- & 否 & 原始开机画面 \text{JPEG} 文件 \\
+\rowsep
+\texttt{misc.bin} & \text{64.0KiB} & \texttt{p4 misc} (\texttt{0x1800000}) & 是 (\texttt{policy2}) & 三域 \text{A/B} 引导控制块初始镜像（双副本 \text{CRC32}，默认单槽 \text{A} 就绪） \\
+\rowsep
+\texttt{xImage} & \text{5.16MiB} & \texttt{p5 kernel\_a} (\texttt{0x2000000}) & 是 (\texttt{policy3}) & \text{Linux 5.10.186} 内核镜像（内嵌设备树与内建显示/核心驱动） \\
+\rowsep
+\texttt{rootfs.ext4} & \text{128.0MiB} & \texttt{p7 rootfs\_a} (\texttt{0x3000000}) & 是 (\texttt{policy5}) & 根文件系统 \texttt{ext4} 镜像（默认账号 \texttt{root/cdjp123}，含 \texttt{module\_test}） \\
+\rowsep
+\texttt{app.ext4} & \text{32.0MiB} & \texttt{p9 app\_a} (\texttt{0x13000000}) & 是 (\texttt{policy7}) & 应用分区紧凑镜像（首次开机自动扩容至 \text{256MiB}） \\
+\rowsep
+\texttt{resource.ext4} & \text{32.0MiB} & \texttt{p11 resource\_a} (\texttt{0x33000000}) & 是 (\texttt{policy9}) & 资源分区紧凑镜像（首次开机自动扩容至 \text{256MiB}） \\
+\rowsep
+\texttt{manufacturer.ext4} & \text{16.0MiB} & \texttt{p13 manufacturer} (\texttt{0x53000000}) & 是 (\texttt{policy11}) & 工厂数据分区初始镜像（保存 \text{SSH} 密钥、序列号、标定数据等） \\
+\rowsep
+\texttt{vot\_x2000h\_minilite.cfg} & \text{2.89KiB} & -- & 工具配置 & \text{Windows Cloner 2.5.43} 烧录配置文件（源自 \texttt{device/} 目录） \\
+\rowsep
+\texttt{partitions.tab} & \text{822B} & -- & 分区定义 & \text{U-Boot} \text{15} 分区表定义文件（\texttt{disk\_size=59000m}） \\
+\rowsep
+\texttt{md5sum.txt} / \texttt{notes.txt} & \text{582B / 420B} & -- & 校验信息 & 发布文件 \text{MD5} 校验清单及构建版本信息 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{固件烧录}
+
+空片初烧与整盘重烧统一使用君正 \text{Windows} 烧录工具 \code{cloner-2.5.43-windows_alpha}，通过 \text{USB Burn} 协议（\text{VID:PID} 为 \code{a108:eaef}）完成分区写入与回读校验。首次使用前需在 \text{Windows} 主机安装君正 \text{USB Burn} 驱动。
+
+\subsubsection{烧录工具配置}
+
+配置烧录工具时需注意配置文件与待烧镜像的两处路径：
+
+\begin{enumerate}
+    \item \textbf{配置文件存放路径}：将 \code{build/release/x2000_minilite/} 下的 \code{vot_x2000h_minilite.cfg} 拷贝至 \text{Windows} 端 \text{Cloner} 配置目录下（图~\ref{fig:cloner_01_cfg_loc}）：
+\begin{lstlisting}[language={}]
+D:\_Workspace_\GP\ingenic\cloner-2.5.43-windows_alpha\cloner-2.5.43-windows_alpha\configs\x2000\vot_x2000h_minilite.cfg
+\end{lstlisting}
+    \item \textbf{镜像读取路径}：\code{vot_x2000h_minilite.cfg} 中 \code{[policy0]} 至 \code{[policy11]} 的 \code{attribute=} 字段默认指向以下固定目录（不同机器可按表~\ref{tab:cfg_path_adapt} 调整）：
+\begin{lstlisting}[language={}]
+attribute=D:/_Workspace_/07_ingenic/image/x2000_minilite/u-boot-with-spl-mbr-gpt.bin
+attribute=D:/_Workspace_/07_ingenic/image/x2000_minilite/logo.img
+...
+attribute=D:/_Workspace_/07_ingenic/image/x2000_minilite/manufacturer.ext4
+\end{lstlisting}
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\setlength{\fboxsep}{0pt}
+\fbox{\includegraphics[width=0.84\textwidth]{images/cloner_01_cfg_loc.png}}
+\caption{\texttt{cloner-2.5.43} 配置文件存放目录}
+\label{fig:cloner_01_cfg_loc}
+\end{figure}
+
+启动 \text{Cloner 2.5.43} 后，按以下步骤核对参数：
+
+\begin{enumerate}
+    \item \textbf{打开配置并核对主界面}：点击主界面右侧\textbf{「配置」}按钮（图~\ref{fig:cloner_02_main_ui}）。加载配置保存后，主界面顶部应显示 \text{9} 列（\code{boot} 及 \text{8} 个默认勾选分区：\code{uboot}、\code{logo}、\code{misc}、\code{kernel_a}、\code{rootfs_a}、\code{app_a}、\code{resource_a}、\code{manufacturer}），底部状态栏显示 \biosui{X2000H | MMC0 | NO ERASE | 正常模式}。
+    \item \textbf{核对 \text{INFO} 页签}：平台选择 \code{X} 与 \code{x2000}，板级配置选择 \code{vot_x2000h_minilite.cfg}，烧录方式为 \text{USB Burn}（图~\ref{fig:cloner_03_info_tab}）。其余参数保持默认：烧录阶段 \text{CPU/DDR} 频率 \text{800MHz / 400MHz}（正常启动后运行于 \text{1200MHz / 750MHz}）、外部晶振 \text{24MHz}、串口 \code{uart3_pc}（波特率 \text{115200}），并勾选\textbf{「强制重启」}（\code{force_reset=1}）。
+    \item \textbf{核对 \text{POLICY} 页签}：确认 \code{policy0..11} 共 \text{12} 行均为 \text{文件} 与 \text{MMC0}（图~\ref{fig:cloner_04_policy_tab}），默认仅勾选 \text{Slot A} 与公共分区（\text{4} 个 \code{_b} 备槽默认不勾选以缩短产线耗时）。\code{p2 env}、\code{p14 refactory} 与 \code{p15 userdata} 无需在 \text{Cloner} 中烧写。
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\setlength{\fboxsep}{0pt}
+\fbox{\includegraphics[width=0.84\textwidth]{images/cloner_02_main_ui.png}}
+\caption{\text{Cloner 2.5.43} 主界面与底栏状态}
+\label{fig:cloner_02_main_ui}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\setlength{\fboxsep}{0pt}
+\fbox{\includegraphics[width=0.82\textwidth]{images/cloner_03_info_tab.png}}
+\caption{\text{Cloner 2.5.43}「配置 $\rightarrow$ \text{INFO}」参数页签}
+\label{fig:cloner_03_info_tab}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\setlength{\fboxsep}{0pt}
+\fbox{\includegraphics[width=0.88\textwidth]{images/cloner_04_policy_tab.png}}
+\caption{\text{Cloner 2.5.43}「配置 $\rightarrow$ \text{POLICY}」分区偏移与镜像路径页签}
+\label{fig:cloner_04_policy_tab}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{\texttt{vot\_x2000h\_minilite.cfg} 镜像路径适配方法}
+\label{tab:cfg_path_adapt}
+\footnotesize
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}l l Y@{}}
+\toprule
+\textbf{适配方式} & \textbf{适用场景} & \textbf{操作步骤与注意事项} \\
+\midrule
+方式一（默认目录） & 主机具备 \text{D} 盘 & 建立 \texttt{D:\textbackslash\_Workspace\_\textbackslash 07\_ingenic\textbackslash image\textbackslash x2000\_minilite\textbackslash} 目录，拷入发布包全部文件即可直接烧录 \\
+\rowsep
+方式二（批量替换） & 自定义存放目录 & 用文本编辑器打开 \texttt{configs\textbackslash x2000\textbackslash vot\_x2000h\_minilite.cfg}，将 \texttt{D:/\_Workspace\_/07\_ingenic/image/x2000\_minilite/} 批量替换为本机目录；保留正斜杠 \texttt{/} 与 \text{CRLF} 换行，路径勿含中文或空格 \\
+\rowsep
+方式三（界面重选） & 临时重烧单分区 & 在「配置 $\rightarrow$ \text{POLICY}」页点击对应行 \texttt{setting} 列的 \texttt{...} 按钮重新选择镜像，点击右下角「保存」 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{USB 烧录流程}
+
+主板 \code{A-PCB-MB-TSIN01} 利用两级级联 \text{N-MOS}（\code{Q8} 与 \code{Q3}，型号 \code{RYM002N05T2CL}）将按键板上的 \code{SW2}（丝印 \text{MODE/MENU}）连接至启动模式采样脚 \code{BOOT_SEL[2:0]}（\code{PE27 / PE26 / PE25}），使单颗按键兼顾正常启动、触发 \text{USB Burn} 烧录及运行期菜单输入三种用途，电路连接与电平逻辑见图~\ref{fig:boot_sel_menu}。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    boxhdr/.style={font=\footnotesize\bfseries\heiti, text=black!90},
+    pinbox/.style={draw=blue!65!black, fill=blue!6, rounded corners=2pt, thick, align=center, inner xsep=4pt, inner ysep=3pt},
+    fetbox/.style={draw=orange!75!black, fill=orange!10, rounded corners=2pt, thick, align=center, inner xsep=4pt, inner ysep=2.5pt},
+    resbox/.style={draw=black!65, fill=white, thin, align=center, inner xsep=2.5pt, inner ysep=1.5pt},
+    modecard/.style={draw, rounded corners=2.5pt, thick, align=left, inner xsep=5pt, inner ysep=3.5pt}
+]
+    % ==================== Left Panel: Dual-NMOS BOOT_SEL Circuit ====================
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (11.00, 6.80);
+    \draw[black!55, thick, rounded corners=3pt] (0.0, 0.0) rectangle (11.00, 6.80);
+    \node[boxhdr] at (5.50, 6.45) {\texttt{SW2 (MENU)} 经双 \texttt{N-MOS (Q8/Q3)} 驱动 \texttt{BOOT\_SEL[2:0]} 电路结构};
+
+    % VCC_1V8 Top Rail (Text cleanly on the left with anchor=east, zero line overlap)
+    \node[font=\scriptsize\bfseries, text=red!75!black, anchor=east] at (1.72, 5.82) {\texttt{VCC\_1V8}};
+    \draw[very thick, red!70!black] (1.82, 5.82) -- (8.95, 5.82);
+
+    % Fixed Pull-up for BOOT_SEL2 (PE27 / K2)
+    \node[resbox] (r157) at (8.45, 5.14) {\tiny \texttt{R157}\\\tiny \texttt{4.7k$\Omega$}};
+    \draw[thick, red!70!black] (8.45, 5.82) -- (r157.north);
+    \draw[thick, blue!70!black, ->] (r157.south) -- (8.45, 4.62) -- (9.18, 4.62);
+    \fill[blue!70!black] (8.45, 4.62) circle (1.3pt);
+
+    % Pull-up R184 -> KEY_1V8_MENU
+    \node[resbox] (r184) at (2.82, 4.66) {\tiny \texttt{R184}\\\tiny \texttt{10k$\Omega$}};
+    \draw[thick, red!70!black] (2.82, 5.82) -- (r184.north);
+    \draw[thick, blue!70!black] (r184.south) -- (2.82, 2.40);
+    \fill[blue!70!black] (2.82, 2.40) circle (1.4pt);
+
+    % SW2 Button block
+    \node[draw=teal!65!black, fill=teal!8, rounded corners=2pt, thick, align=center, text width=1.75cm] (sw2) at (1.25, 2.40) {
+        \textbf{\texttt{SW2 (MENU)}}\\
+        {\tiny \texttt{WIFI CON1.8}}\\
+        {\tiny $\rightarrow$ \texttt{MB CON5.49}}
+    };
+    \draw[thick, black!75] (sw2.south) -- (1.25, 0.94);
+    \draw[thick, black!80] (1.00, 0.94) -- (1.50, 0.94);
+    \draw[thick, black!80] (1.09, 0.82) -- (1.41, 0.82);
+    \draw[thick, black!80] (1.18, 0.70) -- (1.32, 0.70);
+    \node[font=\tiny, text=black!75] at (1.25, 0.46) {\texttt{DGND} (按下闭合)};
+
+    % Q8 MOSFET
+    \node[fetbox, text width=1.52cm] (q8) at (4.45, 2.40) {
+        \textbf{\texttt{Q8} (N-MOS)}\\
+        {\tiny \texttt{RYM002N05}}\\
+        {\tiny 1:G \ 2:S \ 3:D}
+    };
+    \draw[thick, blue!70!black, ->] (sw2.east) -- (q8.west);
+    \node[font=\tiny\bfseries, text=blue!80!black, below=2pt] at (2.88, 2.38) {\texttt{KEY\_1V8}};
+    \draw[thick, black!75] (q8.south) -- (4.45, 0.94);
+    \draw[thick, black!80] (4.22, 0.94) -- (4.68, 0.94);
+    \draw[thick, black!80] (4.30, 0.82) -- (4.60, 0.82);
+    \draw[thick, black!80] (4.38, 0.70) -- (4.52, 0.70);
+    \node[font=\tiny, text=black!75] at (4.45, 0.46) {\texttt{GND}};
+
+    % R183 -> Q8 Drain -> BOOTSEL_1V8_1 & Q3 Gate
+    \node[resbox] (r183) at (4.45, 4.58) {\tiny \texttt{R183}\\\tiny \texttt{4.7k$\Omega$}};
+    \draw[thick, red!70!black] (4.45, 5.82) -- (r183.north);
+    \draw[thick, blue!70!black] (r183.south) -- (q8.north);
+    \fill[blue!70!black] (4.45, 3.65) circle (1.4pt);
+
+    % Q3 MOSFET
+    \node[fetbox, text width=1.52cm] (q3) at (7.20, 2.40) {
+        \textbf{\texttt{Q3} (N-MOS)}\\
+        {\tiny \texttt{RYM002N05}}\\
+        {\tiny 1:G \ 2:S \ 3:D}
+    };
+    \draw[thick, blue!70!black, ->] (4.45, 3.65) -- (9.18, 3.65);
+    \fill[blue!70!black] (5.85, 3.65) circle (1.4pt);
+    \draw[thick, blue!70!black, ->] (5.85, 3.65) -- (5.85, 2.40) -- (q3.west);
+    \node[font=\tiny\bfseries, text=blue!80!black, above=1.5pt] at (5.85, 3.65) {\texttt{BOOTSEL\_1V8\_1}};
+    \draw[thick, black!75] (q3.south) -- (7.20, 0.94);
+    \draw[thick, black!80] (6.97, 0.94) -- (7.43, 0.94);
+    \draw[thick, black!80] (7.05, 0.82) -- (7.35, 0.82);
+    \draw[thick, black!80] (7.13, 0.70) -- (7.27, 0.70);
+    \node[font=\tiny, text=black!75] at (7.20, 0.46) {\texttt{GND}};
+
+    % R156 -> Q3 Drain -> BOOTSEL_1V8_0
+    \node[resbox] (r156) at (7.20, 4.76) {\tiny \texttt{R156}\\\tiny \texttt{4.7k$\Omega$}};
+    \draw[thick, red!70!black] (7.20, 5.82) -- (r156.north);
+    \draw[thick, blue!70!black] (r156.south) -- (q3.north);
+    \draw[thick, blue!70!black, ->] (7.20, 3.12) -- (9.18, 3.12);
+    \fill[blue!70!black] (7.20, 3.12) circle (1.4pt);
+    \node[font=\tiny\bfseries, text=blue!80!black, above=1pt] at (8.18, 3.12) {\texttt{BOOTSEL\_1V8\_0}};
+
+    % X2000H SoC Pin Block
+    \node[pinbox, minimum width=1.62cm, minimum height=2.55cm] (soc) at (9.99, 3.86) {
+        \textbf{\texttt{X2000H}}\\[3pt]
+        {\tiny \texttt{K2 / PE27}}\\
+        {\tiny \texttt{BOOT\_SEL2}}\\[4pt]
+        {\tiny \texttt{K4 / PE26}}\\
+        {\tiny \texttt{BOOT\_SEL1}}\\[4pt]
+        {\tiny \texttt{L4 / PE25}}\\
+        {\tiny \texttt{BOOT\_SEL0}}
+    };
+
+    \node[font=\tiny, text=black!75, align=left, anchor=west] at (0.25, 0.18) {
+        注：两级 \texttt{N-MOS (Q8+Q3)} 互为反相，使 \texttt{BOOT\_SEL1=1} 时同步拉低 \texttt{BOOT\_SEL0=0}，同时保持 \texttt{PE25} 与按键同相。
+    };
+
+    % ==================== Right Panel: Logic & Modes ====================
+    \fill[blue!3, rounded corners=3pt] (11.25, 0.0) rectangle (18.00, 6.80);
+    \draw[blue!60!black, thick, rounded corners=3pt] (11.25, 0.0) rectangle (18.00, 6.80);
+    \node[boxhdr] at (14.62, 6.45) {电平状态与三种工作模式};
+
+    \node[modecard, fill=green!7, draw=green!55!black, text width=6.10cm] (m1) at (14.62, 5.12) {
+        \textbf{1. 常态上电（\texttt{SW2} 松开）$\rightarrow$ \texttt{BOOT\_SEL[2:0] = 101}}\\[2pt]
+        {\tiny $\bullet$ \texttt{KEY\_1V8 = 1.8V} $\Rightarrow$ \texttt{Q8} 导通、\texttt{PE26=0} $\Rightarrow$ \texttt{Q3} 截止、\texttt{PE25=1}}\\[1pt]
+        {\tiny $\bullet$ \texttt{BootROM} 从 \texttt{MSC0 (64GB eMMC)} 正常加载 \texttt{SPL / U-Boot}}
+    };
+
+    \node[modecard, fill=red!8, draw=red!70!black, text width=6.10cm] (m2) at (14.62, 3.25) {
+        \textbf{2. 按住 \texttt{SW2} 上电 $\rightarrow$ \texttt{BOOT\_SEL[2:0] = 110}}\\[2pt]
+        {\tiny $\bullet$ \texttt{KEY\_1V8 = 0V} $\Rightarrow$ \texttt{Q8} 截止、\texttt{PE26=1} $\Rightarrow$ \texttt{Q3} 导通、\texttt{PE25=0}}\\[1pt]
+        {\tiny $\bullet$ \texttt{BootROM} 进入 \texttt{USB Burn (a108:eaef)} 模式连接 \texttt{Cloner}}
+    };
+
+    \node[modecard, fill=teal!7, draw=teal!65!black, text width=6.10cm] (m3) at (14.62, 1.40) {
+        \textbf{3. 系统运行期复用为菜单键}\\[2pt]
+        {\tiny $\bullet$ 双级反相等效同相：松开 \texttt{PE25=1}，按下 \texttt{PE25=0}（低有效）}\\[1pt]
+        {\tiny $\bullet$ \texttt{U-Boot} 下可唤起 \texttt{Mini-BIOS}；\texttt{Linux} 下上报 \texttt{KEY\_MENU (139)}}
+    };
+
+    \node[font=\tiny\bfseries, text=black!80, align=center] at (14.62, 0.28) {
+        操作顺序：先点 \texttt{Cloner}「开始」 $\rightarrow$ 按住 \texttt{SW2} 上电 $\rightarrow$ \texttt{boot} 走条后松开
+    };
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\texttt{SW2 (MENU)} 经双 \text{N-MOS} 切换 \texttt{BOOT\_SEL[2:0]} 电路结构与电平模式}
+\label{fig:boot_sel_menu}
+\end{figure}
+
+标准 \text{USB Burn} 烧录步骤如下（请勿颠倒前两步顺序）：
+
+\begin{enumerate}
+    \item \textbf{启动 \text{Cloner} 监听}：确认参数保存后，在 \text{Cloner 2.5.43} 主界面点击右上角\textbf{「开始」}按钮，工具进入 \code{a108:eaef} 设备监听状态。
+    \item \textbf{按住 \biosui{SW2 (MENU)} 上电}：按住按键板上的 \code{SW2} 不放，将 \code{USB_VA} 子板的 \text{Type-C} 接口（\code{JP1}）接入电脑并给单板上电（若已安装 \code{BT1} 纽扣电池且单板处于休眠断电态，需同时按电源键触发上电）。
+    \item \textbf{开始传输后松开按键}：观察到主界面第 \text{1} 列 \code{boot} 进度条开始推进后即可松开 \code{SW2}。
+    \item \textbf{等待烧写与校验完成}：工具自动依次写入 \code{uboot}、\code{logo}、\code{misc}、\code{kernel_a}、\code{rootfs_a}、\code{app_a}、\code{resource_a} 与 \code{manufacturer} 并执行 \text{CRC32} 回读校验。
+    \item \textbf{自动复位启动}：全部 \text{9} 列达到 \text{100\%} 变绿后，单板在 \code{force_reset=1} 作用下自动复位并从 \text{eMMC} 引导进入 \text{Linux}。
+\end{enumerate}
+
+\subsubsection{上电与串口调试}
+
+\paragraph{1. 台架直流电源供电与开机操作}
+
+\code{A-PCB-JK-THG02-USB_VA} 子板提供两路电池输入接口，台架稳压源供电时需区分两路电气特性：
+
+\begin{itemize}
+    \item \textbf{外置 \text{18650} 接口 \biosui{CON9}（\biosui{VBAT\_OUT} $\rightarrow$ \text{BQ25798} \biosui{VAC2}）}：\text{BQ25798} 硬件上电复位默认输入过压保护阈值为 \text{VAC\_OVP = 7.0V}（实测触发区间 \text{6.7V} $\sim$ \text{7.3V}），需待 \text{SPL} 执行 \code{spl_board_init()} 写入 \code{REG10 = 0xA8} 后才切换至 \text{12V}。\textbf{台架稳压源接 \biosui{CON9} 冷启动时，输出电压需设为 $< 6.7\text{ V}$（推荐 \text{6.5V}，范围 \text{6.4V} $\sim$ \text{6.6V}）}，请勿直接设为 \text{7.0V} 及以上，以免进入 \text{SPL} 前触发过压关断；系统启动后可正常承受最高 \text{8.4V} 双节锂电电压。
+    \item \textbf{内置 \text{16340} 接口 \biosui{CON8}（\biosui{BAT\_IN} $\rightarrow$ \biosui{Q9} $\rightarrow$ \biosui{BAT1/2}）}：走内部电池路径，不受 \text{7.0V} \code{VAC_OVP} 限制，稳压源可直接设为 \text{7.4V} $\sim$ \text{8.4V}（推荐 \text{7.6V} $\sim$ \text{8.0V}）。
+    \item \textbf{首次开机长按 \biosui{SW4 (PWR)} $\ge 3$ 秒}：焊装 \code{BT1} 纽扣电池时，烧录断电后芯片处于 \text{RTC} 休眠态；在首次运行 \text{SPL} 将唤醒滤波寄存器 \code{RTC_HWFCR} 设为 \text{1000ms} 前，硬件默认滤波时间最长约 \text{2.0s}，首次开机请按住 \code{SW4} 不少于 \text{3} 秒直至电源自锁。
+    \item \textbf{进入 \text{U-Boot} 命令行}：如需中断引导进入 \biosui{x2000\_base\#} 命令行，按住 \code{SW1}（\text{UP} 键，\code{PB28}）上电即可（详见第~\ref{sec:uboot_bios}~章）。
+\end{itemize}
+
+\paragraph{2. 调试串口接线（\texttt{USB\_VA CON5}，\text{UART3 115200 8N1}）}
+
+系统主调试控制台使用 \text{X2000H} 的 \code{UART3}（\code{PC26 TX / PC25 RX}，设备节点 \code{/dev/ttyS3}，参数 \text{115200 8N1}），经双向隔离芯片 \code{U1 (MS4553S)} 引出至 \code{USB_VA} 板上的 \code{CON5}（\code{0.8mm 4P} 座，丝印「ARM调试接口」；\code{UART2} 已连接红外机芯，不用作调试口）。引脚定义见表~\ref{tab:debug_uart_con5}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{USB\_VA CON5} 调试串口（\texttt{UART3 115200 8N1}）接线表}
+\label{tab:debug_uart_con5}
+\footnotesize
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}c l l Y@{}}
+\toprule
+\textbf{\texttt{CON5} 引脚} & \textbf{原理图网络名} & \textbf{单板方向} & \textbf{宿主机 \text{USB-TTL} 接法与注意事项} \\
+\midrule
+Pin 1 & \texttt{UART\_TX}（\texttt{PC26}） & 单板 TXD 输出 & 接 \text{USB-TTL} 的 \texttt{RXD}（若沿用旧版调试线需与 Pin 2 对调 TX/RX） \\
+\rowsep
+Pin 2 & \texttt{UART\_RX}（\texttt{PC25}） & 单板 RXD 输入 & 接 \text{USB-TTL} 的 \texttt{TXD} \\
+\rowsep
+Pin 3 & \texttt{GND} & 信号地 & 接 \text{USB-TTL} 的 \texttt{GND} \\
+\rowsep
+Pin 4 & \texttt{3V3} & \text{3.3V} 电源输出 & \textbf{\textcolor{red}{保持悬空，切勿连接 USB-TTL 的 VCC 以防电源倒灌损坏单板}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{3. \text{USB RNDIS} 网络登录与上电验证}
+
+单板正常启动后，将 \text{Type-C}（\code{JP1}，不按 \code{SW2}）连接宿主机，系统默认按 \code{rndis_uvc} 模式枚举复合设备（\code{1D6B:0141}），网卡 \code{usb0} 固定地址为 \code{192.168.8.168/24}。宿主机可直接通过 \text{SSH} 登录（账号 \code{root}，密码 \code{cdjp123}）核对系统状态：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 经 USB RNDIS 登录单板（默认密码：cdjp123）}@*)
+ssh root@192.168.8.168
+
+(*@\textcolor{teal!65!black}{\# 核对内核版本、内存参数、分区挂载与 A/B 槽位状态}@*)
+~ (*@\rhash@*) uname -a
+~ (*@\rhash@*) cat /proc/cmdline
+~ (*@\rhash@*) df -h
+~ (*@\rhash@*) xota --status
+\end{lstlisting}
+
+\newpage
+
+
+% -------------------------------------------------------------------------------------
+% Section 2 : 系统模块与硬件驱动
+% -------------------------------------------------------------------------------------
+
+\section{系统模块与硬件驱动}
+\label{sec:sys_modules}
+
+\subsection{开机启动}
+
+系统采用“\text{BootROM} $\rightarrow$ \text{SPL} $\rightarrow$ \text{U-Boot} $\rightarrow$ \text{Linux 5.10.186} $\rightarrow$ \text{BusyBox init}”五级引导流程，配合内核静态内建显示驱动（\code{CONFIG_MD_BUILTIN=y}），在 \code{/etc/init.d/rcS} 起始阶段后台异步软解并渲染开机画面：
+
+\begin{enumerate}
+    \item \textbf{\text{BootROM} 与 \text{SPL} 初始化（\text{0xB2401000}）}：常态上电 \code{BOOT_SEL[2:0]=101}，\text{BootROM} 读取 \text{eMMC}（\text{MSC0}）\text{LBA 0} 首部的 \code{'INGE'} 参数头，从偏移 \code{0x4400}（\text{LBA 34}，\code{p1 xboot} 起点）加载 \text{SPL} 至片内 \text{TCSM}。\text{SPL} 读取偏移 \code{0x4480} 处的 \code{burned_ddr_id} 参数完成 \text{512 MiB LPDDR3-1500} 训练，并在 \code{spl_board_init()} 中完成早期硬件配置（将 \text{BQ25798} 切换为 \text{12V VAC\_OVP} 与 \text{750kHz PWM}、锁定 \code{VDDIO_SD=1.8V}、关闭 \code{AVDEFUSE} 与未用外设供电轨、拉高 \code{/CE} 抑制上电充电、配置 \code{RTC_HWFCR=1000ms}），将内存切分参数写入交接区 \code{0x80000800}（魔数 \code{"X2HO"}），随后以 \text{HS200} 模式从 \text{LBA 82} 加载 \text{U-Boot} 至 \code{0x80100000}。
+    \item \textbf{\text{U-Boot} 槽位选择与内核加载（\text{0x80100000}）}：\text{U-Boot} 默认 \code{bootdelay=0}，依次执行引导命令 \texttt{mini\_boot\_guard;\allowbreak\ ab\_boot}。通过电压与按键检测后，\code{ab_boot} 解析主 \text{GPT} 与 \code{p4 misc} 选定活动系统槽（\text{A} 槽 \code{p5/p7} 或 \text{B} 槽 \code{p6/p8}），将 \code{xImage} 零拷贝读入 \code{0x80EFFFC0}（有效载荷对齐入口 \code{0x80F00000}），拼接 \code{bootargs} 并开启 \text{45s} 硬件看门狗（\text{TCU/WDT}）后引导内核。\text{U-Boot} 阶段不初始化 \text{OLED} 屏幕、不读取 \code{p3 logo}，以缩短引导耗时。
+    \item \textbf{\text{Linux 5.10.186} 内核启动（\text{0.00s $\sim$ 0.27s}）}：内核加载内嵌设备树 \code{x2000_mb_tsin01.dtb}，按 \code{fs_initcall_sync} 顺序初始化内建的 \code{rmem_manager}、\code{soc_fb} 与 \code{lcd_sy049wdm01} 驱动，在 \text{0.02s} 注册 \code{/dev/fb0..2}；\text{0.16s} 由 \code{ingenic-watchdog} 自动接管运行中的硬件看门狗；\text{0.23s} 识别 \text{eMMC} \code{p1..p15} 分区；\text{0.27s} 挂载根文件系统与 \code{devtmpfs} 后启动 \code{/sbin/init}。
+    \item \textbf{\biosui{rcS} 并行早显与服务拉起（\text{0.28s $\sim$ 4.70s}）}：\code{/etc/init.d/rcS} 挂载 \code{/proc} 与 \code{/sys} 后，在 \code{mount -a} 与后续初始化脚本之前，后台启动 \code{dsi_test -m 960p50 --logo} 读取 \code{p3} 内的 \text{JPEG} 图像写入 \code{/dev/fb2}。显示屏约 \text{650ms} 的软启动暗幕期与后续 \code{S05zram}、\code{S20mount} 挂载过程并行重叠，内核时间 \text{0.80s} 点亮开机画面（冷上电实测约 \text{1.52s}），\text{1.98s} 完成持久化分区挂载，\text{4.70s} 完成 \text{USB} 复合设备枚举（时序见图~\ref{fig:boot_timeline}）。
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    phase/.style={draw, rounded corners=2.5pt, thick, align=center, inner xsep=4pt, inner ysep=3pt},
+    subnode/.style={draw, rounded corners=2pt, semithick, align=center, inner xsep=3.5pt, inner ysep=2.5pt},
+    tlabel/.style={font=\tiny\bfseries, fill=white, inner xsep=2pt, inner ysep=0.5pt}
+]
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (18.0, 8.25);
+    \draw[black!60, thick, rounded corners=3pt] (0.0, 0.0) rectangle (18.0, 8.25);
+    \node[font=\footnotesize\bfseries\heiti] at (9.00, 7.90) {X2000H Mini-Lite 冷启动引导链路与并行早显时序图};
+
+    % ==================== Top Band: Main Boot Chain ====================
+    \node[font=\scriptsize\bfseries\heiti, text=blue!75!black, anchor=west] at (0.35, 7.32) {主引导链路（\texttt{BootROM $\rightarrow$ SPL $\rightarrow$ U-Boot $\rightarrow$ Linux 5.10.186 $\rightarrow$ /sbin/init}）};
+
+    \node[phase, fill=gray!14, draw=black!55, text width=2.45cm, minimum height=1.45cm] (b1) at (1.68, 6.20) {
+        \textbf{1. BootROM}\\[2pt]
+        {\tiny \texttt{BOOT\_SEL=101}}\\
+        {\tiny 读 \texttt{LBA 0} \texttt{'INGE'}}\\
+        {\tiny 载 \texttt{SPL} (\texttt{0x4400})}
+    };
+
+    \node[phase, fill=blue!9, draw=blue!65!black, text width=3.15cm, minimum height=1.45cm] (b2) at (5.10, 6.20) {
+        \textbf{2. SPL (\texttt{0xB2401000})}\\[2pt]
+        {\tiny 读 \texttt{0x4480} 训练 512M DDR}\\
+        {\tiny 配 12V OVP / 关未用电源轨}\\
+        {\tiny 写交接区 + \texttt{HS200} 读 U-Boot}
+    };
+
+    \node[phase, fill=purple!9, draw=purple!65!black, text width=3.25cm, minimum height=1.45cm] (b3) at (8.92, 6.20) {
+        \textbf{3. U-Boot (\texttt{0x80100000})}\\[2pt]
+        {\tiny \texttt{mini\_boot\_guard} 检电/按键}\\
+        {\tiny \texttt{ab\_boot} 解析 GPT + \texttt{misc}}\\
+        {\tiny 零拷贝 \texttt{xImage} + 45s WDT}
+    };
+
+    \node[phase, fill=teal!10, draw=teal!70!black, text width=3.20cm, minimum height=1.45cm] (b4) at (12.80, 6.20) {
+        \textbf{4. Linux 5.10.186}\\[2pt]
+        {\tiny 内嵌 DTB + \texttt{MD\_BUILTIN}}\\
+        {\tiny \texttt{0.16s} 接管 WDT / \texttt{0.23s} eMMC}\\
+        {\tiny \texttt{0.27s} 挂载 \texttt{/} + \texttt{devtmpfs}}
+    };
+
+    \node[phase, fill=green!10, draw=green!60!black, text width=2.45cm, minimum height=1.45cm] (b5) at (16.30, 6.20) {
+        \textbf{5. \texttt{/sbin/init}}\\[2pt]
+        {\tiny 解析 \texttt{inittab}}\\
+        {\tiny 挂载 \texttt{/proc}, \texttt{/sys}}\\
+        {\tiny 分流并行双轨}
+    };
+
+    \draw[->, very thick, black!70] (b1.east) -- (b2.west);
+    \draw[->, very thick, blue!70!black] (b2.east) -- (b3.west);
+    \draw[->, very thick, purple!70!black] (b3.east) -- (b4.west);
+    \draw[->, very thick, teal!75!black] (b4.east) -- (b5.west);
+
+    % Note under U-Boot with ample clearance above routing bus y=4.32
+    \node[font=\tiny, text=purple!80!black, fill=purple!5, draw=purple!35, rounded corners=1.5pt, inner xsep=4pt, inner ysep=2pt] at (8.92, 4.96) {
+        \texttt{U-Boot} 不点屏、不读 \texttt{p3 logo}（缩短引导耗时约 \texttt{150ms}）
+    };
+
+    % ==================== Middle Divider & Parallel Fork ====================
+    \draw[black!22, dashed] (0.30, 4.32) -- (17.65, 4.32);
+    \node[font=\scriptsize\bfseries\heiti, text=orange!80!black, anchor=west] at (0.85, 3.88) {并行早显支路（\texttt{rcS} 前置后台启动，早于 \texttt{mount -a} 与 \texttt{S00devs}）};
+    \node[font=\scriptsize\bfseries\heiti, text=teal!80!black, anchor=west] at (0.85, 1.88) {系统初始化主线（\texttt{rcS} 按序调度 \texttt{S00devs $\sim$ S99ota\_confirm}）};
+
+    % ==================== Track A: Early Display Fast Track ====================
+    \node[subnode, fill=orange!12, draw=orange!75!black, text width=2.85cm, minimum height=1.00cm] (d1) at (2.38, 2.95) {
+        \textbf{\texttt{0.28s} \texttt{rcS} 后台早显}\\[1pt]
+        {\tiny 置 \texttt{.bootlogo\_launched}}\\
+        {\tiny \texttt{dsi\_test -m 960p50 --logo}}
+    };
+    \node[subnode, fill=orange!8, draw=orange!65!black, text width=3.35cm, minimum height=1.00cm] (d2) at (6.28, 2.95) {
+        \textbf{\texttt{libjpeg-turbo} 软解}\\[1pt]
+        {\tiny 读取 \texttt{p3} 分区 JPEG 图像}\\
+        {\tiny 写入 \texttt{/dev/fb2} (960$\times$720)}
+    };
+    \node[subnode, fill=yellow!15, draw=orange!80!black, text width=3.35cm, minimum height=1.00cm] (d3) at (10.48, 2.95) {
+        \textbf{\texttt{SY049} 唤醒与暗幕锁相}\\[1pt]
+        {\tiny \texttt{EPLL=380M}, \texttt{ByteClk=97.5M}}\\
+        {\tiny 120ms \texttt{DISPON} + 380ms 暗幕}
+    };
+    \node[subnode, fill=green!14, draw=green!65!black, text width=4.05cm, minimum height=1.00cm] (d4) at (15.10, 2.95) {
+        \textbf{\texttt{0.80s} 解除暗幕亮屏}\\[1pt]
+        {\tiny 写 \texttt{P11:0xC000=0x00FF}}\\
+        {\tiny 屏端 1.5$\times$ 缩放至 1440$\times$1080}
+    };
+
+    \draw[->, thick, orange!80!black] (d1.east) -- (d2.west);
+    \draw[->, thick, orange!80!black] (d2.east) -- (d3.west);
+    \draw[->, thick, green!65!black] (d3.east) -- (d4.west);
+
+    % ==================== Track B: Init Script Main Track ====================
+    \node[subnode, fill=teal!8, draw=teal!65!black, text width=2.85cm, minimum height=1.02cm] (s1) at (2.38, 0.90) {
+        \textbf{\texttt{S00$\sim$S10} (\texttt{0.76s})}\\[1pt]
+        {\tiny \texttt{mdev -df} / \texttt{S02logo} 跳过}\\
+        {\tiny \texttt{zram0} 24M + 内建驱动检查}
+    };
+    \node[subnode, fill=teal!10, draw=teal!70!black, text width=3.35cm, minimum height=1.02cm] (s2) at (6.28, 0.90) {
+        \textbf{\texttt{S20mount} (\texttt{0.87$\sim$1.98s})}\\[1pt]
+        {\tiny 迁移备份 GPT + 槽位检查}\\
+        {\tiny 挂载 \texttt{/app}, \texttt{/resource}, \texttt{/userdata}}
+    };
+    \node[subnode, fill=blue!8, draw=blue!65!black, text width=3.35cm, minimum height=1.02cm] (s3) at (10.48, 0.90) {
+        \textbf{\texttt{S30ota} + \texttt{S35USB}}\\[1pt]
+        {\tiny 转储归档 + 10s/45s 喂狗}\\
+        {\tiny 后台配置 \texttt{rndis\_uvc} 设备}
+    };
+    \node[subnode, fill=green!10, draw=green!60!black, text width=4.05cm, minimum height=1.02cm] (s4) at (15.10, 0.90) {
+        \textbf{\texttt{S60$\sim$S99} (\texttt{4.70s} 就绪)}\\[1pt]
+        {\tiny WiFi 默认断电 / OpenSSH :22}\\
+        {\tiny \texttt{xota --confirm} + \texttt{usb0}/\texttt{UVC}}
+    };
+
+    \draw[->, thick, teal!75!black] (s1.east) -- (s2.west);
+    \draw[->, thick, blue!70!black] (s2.east) -- (s3.west);
+    \draw[->, thick, green!65!black] (s3.east) -- (s4.west);
+
+    % Fork routing from b5 along y=4.32 and left bus x=0.30
+    \draw[thick, green!55!black, rounded corners=3pt] (b5.south) -- (16.30, 4.32) -- (0.30, 4.32);
+    \draw[->, thick, orange!80!black, rounded corners=3pt] (0.30, 4.32) |- (d1.west);
+    \draw[->, thick, teal!75!black, rounded corners=3pt] (0.30, 2.95) |- (s1.west);
+
+    % Overlap annotation
+    \draw[<->, dashed, red!70!black, thick] (10.48, 2.40) -- node[tlabel, text=red!75!black] {暗幕期与挂载并行} (10.48, 1.45);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H Mini-Lite}冷启动引导链路与\texttt{rcS}并行早显时序图}
+\label{fig:boot_timeline}
+\end{figure}
+
+\code{/etc/init.d/rcS} 的核心调度逻辑如下：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 挂载 /proc 与 /sys（内核 CONFIG\_DEVTMPFS\_MOUNT=y 已挂载 /dev）}@*)
+/bin/mount -t proc proc /proc 2>/dev/null || true
+/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
+
+(*@\textcolor{teal!65!black}{\# 2. 前置后台启动开机画面（cmdline 传入 bootlogo=0 可禁用）}@*)
+if [ "$_bootlogo_off" -eq 0 ] && [ -c /dev/fb2 ] && [ -b /dev/mmcblk0p3 ] && [ -x /usr/bin/dsi_test ]; then
+    : > /dev/.bootlogo_launched 2>/dev/null || true
+    /usr/bin/dsi_test -m 960p50 --logo --keep --no-wait-softstart --no-telemetry </dev/null >/dev/null 2>&1 &
+fi
+
+(*@\textcolor{teal!65!black}{\# 3. 挂载虚拟文件系统，加载环境变量并按序执行 S[0-9][0-9]* start}@*)
+/bin/mount -a 2>/dev/null || true
+[ -r /etc/profile ] && . /etc/profile
+
+for initscript in /etc/init.d/S[0-9][0-9]*; do
+    [ -f "$initscript" ] || continue
+    if [ "$(basename "$initscript")" = "S70USB" ] && [ -x /etc/init.d/S85USB ]; then
+        continue
+    fi
+    if [ -x "$initscript" ]; then
+        echo "[rcS] $initscript start"
+        "$initscript" start || echo "[rcS] WARN: $initscript start failed ($?)"
+    fi
+done
+\end{lstlisting}
+
+终端配置（\code{/etc/inittab}）与关机脚本（\code{/etc/init.d/rcK}）关键机制如下：
+
+\begin{itemize}
+    \item \textbf{双路登录终端与 \biosui{ttyGS0} 互斥协同（\biosui{/etc/inittab}）}：主调试串口固定在 \code{UART3}（配置项为 \texttt{ttyS3::\allowbreak respawn:/sbin/getty -L ttyS3 115200 vt100}）；\text{USB CDC-ACM} 虚拟串口（\code{/dev/ttyGS0}）仅在设备节点存在且 \code{/tmp/run/usb_switching} 锁文件内进程已退出时才拉起 \code{getty}，避免 \code{S85USB} 切换 \text{USB} 模式卸载 \code{acm.GS0} 时与 \code{getty} 竞争设备句柄导致内核 \code{gserial_free_port} 阻塞。
+    \item \textbf{有序关机流程（\biosui{/etc/init.d/rcK}）}：重启或关机时，\code{rcK} 逆序执行 \code{S[0-9][0-9]* stop}，随后向残余 \code{watchdog} 进程发送 \code{SIGTERM} 写入魔数 \code{'V'} 安全停用硬件看门狗，执行 \code{sync} 后逆序卸载 \code{/refactory}、\code{/userdata}、\code{/manufacturer}、\code{/resource}、\code{/app}，并将根文件系统重挂为只读（\code{remount,ro}）。
+\end{itemize}
+
+\subsection{初始化脚本}
+
+\code{/etc/fstab} 仅挂载虚拟与内存文件系统（\code{/proc}、\code{/sys}、\code{/dev/pts}、\code{/dev/shm}、\text{8 MiB} \code{/tmp}、\code{/run}、\code{configfs}、\code{debugfs} 与 \code{pstore}），\text{eMMC} 持久化分区均由 \code{S20mount} 按三域 \text{A/B} 槽位动态挂载。打包阶段已通过 \code{prune.txt} 清理 \code{S70USB}、\code{S40network}、\code{S50sshd} 等冲突原厂脚本，各初始化脚本职责见表~\ref{tab:init_scripts}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{/etc/init.d/} 初始化脚本执行顺序总表}
+\label{tab:init_scripts}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{2.85cm} c Y@{}}
+\toprule
+\textbf{\textrm{阶段 / 脚本}} & \textbf{执行模式} & \textbf{核心职责与默认状态} \\
+\midrule
+rcS (前置早显) & 同步 + 后台 & 挂载 \texttt{/proc} 与 \texttt{/sys}；后台运行 \texttt{dsi\_test -m 960p50 --logo} 渲染开机画面（\texttt{bootlogo=0} 可禁用）；执行 \texttt{mount -a}。 \\
+\rowsep
+S00devs & 同步 & 创建运行时临时目录与基础设备节点，拉起 \texttt{lo}，初始化 \texttt{/etc/TZ} 与主机名 \texttt{Mini-Lite}，配置 \texttt{min\_free\_kbytes=2048}。 \\
+\rowsep
+S01udev & 同步 + 常驻 & 从 \texttt{/dev/hwrng} 注入早期随机熵；执行 \texttt{mdev -s} 冷插拔扫描并常驻 \texttt{mdev -df} 热插拔守护进程。 \\
+\rowsep
+S02logo & 后台 & 开机画面手动启停脚本；正常开机因 \texttt{rcS} 已创建 \texttt{/dev/.bootlogo\_launched} 自动跳过。 \\
+\rowsep
+S05zram & 同步 & 初始化 \texttt{/dev/zram0} \text{LZ4} 压缩交换区（逻辑 \text{24 MiB}、物理上限 \text{12 MiB}、\texttt{swappiness=40}）。 \\
+\rowsep
+S10ko & 同步 & 核验内建驱动状态；外置媒体 \texttt{.ko} 默认按需加载（创建 \texttt{/manufacturer/enable\_boot\_ko} 可开机加载）；提供 \texttt{switch-srdma} 切换。 \\
+\rowsep
+S20mount & 同步 & 重挂 \texttt{/} 为 \texttt{rw,noatime}；按需执行 \texttt{sgdisk -e} 迁移备份 \text{GPT}；调用 \texttt{xota --boot-check} 并挂载 \texttt{/app}、\texttt{/resource}、\texttt{/manufacturer} 与 \texttt{/userdata}。 \\
+\rowsep
+S30ota & 同步 + 常驻 & 归档 \texttt{dmesg-ramoops-*} 崩溃转储至 \texttt{/userdata/log/}；执行阶段一启动检查并启动 \texttt{watchdog -t 10 -T 45} 周期喂狗。 \\
+\rowsep
+S35USB $\rightarrow$ S85USB & 异步后台 & 后台异步配置 \text{USB} 复合设备（默认 \texttt{rndis\_uvc}：\texttt{usb0 192.168.8.168/24} + \text{UVC 960p}），避免无连接时阻塞启动。 \\
+\rowsep
+S60WiFi & 同步 & \text{AIC8800D80} \text{WiFi} 管理脚本；开机默认保持 \text{0V} 断电，配置双自启标志文件后可开机拉起 \text{AP/STA}。 \\
+\rowsep
+S80SSH & 同步 + 常驻 & 校验或生成 \texttt{/manufacturer/ssh/} 持久化主机密钥，启动 \text{OpenSSH 8.1p1}（\texttt{sshd :22} + \texttt{internal-sftp}）。 \\
+\rowsep
+S82app & 同步 & 业务入口 \texttt{/app/rcS} 引导脚本；默认关闭，创建 \texttt{/app/.enable\_autostart} 后启用。 \\
+\rowsep
+S85USB & 同步 & \text{USB} 复合设备命令行管理主入口；开机阶段检测到 \texttt{S35USB} 已运行则直接返回。 \\
+\rowsep
+S90haveged & 同步 + 常驻 & 恢复并刷新 \texttt{/manufacturer/random-seed}（\text{512 B}），混入 \texttt{/dev/hwrng} 熵源并管理 \texttt{haveged} 守护进程。 \\
+\rowsep
+S99ota\_confirm & 同步 & 确认各挂载点无异常后调用 \texttt{xota --confirm}，将当前活动三域槽位标记为 \texttt{successful=1}。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{基础环境初始化}
+
+\begin{enumerate}
+    \item \textbf{\biosui{S00devs}}：检查虚拟文件系统挂载并创建 \code{/tmp/run}、\code{/tmp/log}、\code{/tmp/umtprd} 目录；拉起回环网卡 \code{lo}（\text{127.0.0.1}）；同步 \code{/etc/TZ} 至 \code{/tmp/TZ}（供 \code{/etc/profile.d/tz.sh} 导出时区）；设置主机名 \code{Mini-Lite}、地址随机化 \code{randomize_va_space=2} 与最低空闲内存 \code{min_free_kbytes=2048}。
+    \item \textbf{\biosui{S01udev}}：从片内硬件随机数设备 \code{/dev/hwrng}（\code{10072000.dtrng}）读取 \text{64 B} 混入 \code{/dev/urandom}；清空 \code{/proc/sys/kernel/hotplug}，执行 \code{/sbin/mdev -s} 同步设备节点权限并常驻 \code{/sbin/mdev -df} 守护进程（\code{/etc/mdev.conf} 不启用 \code{MODALIAS} 自动加载，外置驱动统一由 \code{S10ko} 与 \code{S60WiFi} 管理）。
+    \item \textbf{\biosui{S02logo}}：开机画面手动启停入口（支持 \biosui{start|stop|restart|status}）。正常开机已由 \code{rcS} 启动故自动跳过；调试时可通过 \code{/etc/init.d/S02logo restart} 重新加载开机画面。
+    \item \textbf{\biosui{S05zram}}：启用 \text{LZ4} 压缩内存交换设备 \code{/dev/zram0}（逻辑容量 \text{24 MiB}、物理内存上限 \text{12 MiB}、\code{page-cluster=0}、\code{vm.swappiness=40}），在不产生 \text{eMMC} 写磨损的前提下缓冲峰值匿名内存。
+\end{enumerate}
+
+\subsubsection{驱动加载管理（\text{S10ko}）}
+
+系统采用“核心与显示驱动静态内建（\code{=y}）+ 相机与无线驱动按需加载（\code{.ko}）”的分层结构：
+
+\begin{itemize}
+    \item \textbf{静态内建驱动（\biosui{CONFIG\_MD\_BUILTIN=y}）}：显示与内存模块（\code{utils}、\code{rmem_manager}、\code{soc_rotator}、\code{soc_fb_layer_mixer}、\code{soc_fb}、\code{lcd_sy049wdm01}）以及常驻外设驱动（\code{bq25798_charger}、\code{icm20948}）均直接编入 \code{xImage}，\code{S10ko status} 中标记为 \code{BUILT-IN}。
+    \item \textbf{外置模块（\biosui{/module\_driver/}）}：根文件系统不设 \code{/ko} 或 \code{/lib/modules}，全部 \text{4} 个外置模块统一位于 \code{/module_driver/}：红外 \text{DVP} 采集模块 \code{soc_camera.ko} 与 \code{sensor_planck640_dvp.ko}，以及无线模块 \code{aic8800_bsp.ko} 与 \code{aic8800_fdrv.ko}（无线模块专由 \code{S60WiFi} 上下电管理）。默认开机不自动加载外置模块；需要使用红外相机时执行 \code{/etc/init.d/S10ko load-media}，如需开机自动加载可创建 \code{/manufacturer/enable_boot_ko}。
+    \item \textbf{\text{DPU SRDMA} 合成写回热切换（\biosui{switch-srdma}）}：\code{S10ko switch-srdma} 可在线切换 \text{DPU} 直显模式（\code{COMPOSER_DISPLAY}）与合成写回模式（\code{SRDMA_DISPLAY}）。由于默认启用图层 \code{L0..L2}（\code{/dev/fb0..2}）并关闭 \code{L3}，开启 \text{SRDMA} 后注册的写回节点为 \code{/dev/fb3}。切换前需确保所有 \code{/dev/fb*} 句柄已关闭，否则驱动返回 \code{-EBUSY} 并保持原状态。
+\end{itemize}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 查询内建与外置驱动状态}@*)
+~ (*@\rhash@*) /etc/init.d/S10ko status
+
+(*@\textcolor{teal!65!black}{\# 2. 按需加载红外 DVP 采集驱动（注册 /dev/vic0）}@*)
+~ (*@\rhash@*) /etc/init.d/S10ko load-media
+
+(*@\textcolor{teal!65!black}{\# 3. 开启 / 查询 / 关闭 DPU SRDMA 合成写回模式（3 帧环缓冲，节点 /dev/fb3）}@*)
+~ (*@\rhash@*) /etc/init.d/S10ko switch-srdma on 3
+~ (*@\rhash@*) /etc/init.d/S10ko switch-srdma status
+~ (*@\rhash@*) /etc/init.d/S10ko switch-srdma off
+\end{lstlisting}
+
+\subsubsection{分区挂载管理（\text{S20mount}）}
+
+\code{S20mount} 通过读取 \code{/sys/class/block/mmcblk0p*/uevent} 中的 \code{PARTNAME=} 字段动态匹配 \text{15} 个 \text{GPT} 分区（并以固定 \code{p1..p15} 编号作为回退），统一以 \code{rw,noatime} 策略管理持久化分区：
+
+\begin{itemize}
+    \item \code{start}：收紧内核脏页刷盘阈值（\code{dirty_background_bytes=2M}、\code{dirty_bytes=6M}）并将 \code{/} 重挂为 \code{rw,noatime}；检测备份 \text{GPT} 位置，若仍位于烧录镜像末尾（\text{59,000 MiB}）而非物理盘尾，则一次性执行 \code{sgdisk -e /dev/mmcblk0} 迁移至盘尾；调用 \code{xota --boot-check} 检查并挂载当前激活的 \code{/app} 与 \code{/resource} 分区（挂载前执行 \code{e2fsck -p}，首次启动检测到分区大于文件系统时自动调用 \code{resize2fs} 扩容至 \text{256 MiB}，若新升级子槽损坏且备槽有效则自动执行单域回退）；挂载 \code{/manufacturer}（\code{p13}，\text{16 MiB}）；恢复分区 \code{refactory}（\code{p14}，\text{1 GiB}）默认不挂载以防误写；最后挂载 \code{/userdata}（\code{p15}，\text{55.3 GiB}，支持 \code{ext4} 与 \code{vfat}）——仅当分区偏移 \code{0} 与 \code{+32 KiB} 处共 \text{8 KiB} 全为 \code{0x00} 或 \code{0xFF}（确认出厂空白盘）时才自动格式化为 \code{ext4}（卷标 \code{MINI_DATA}），非空白分区若挂载异常则降级尝试 \code{ro,noatime,noload} 只读挂载，避免误格式化用户数据。
+    \item \code{stop} / \code{status}：\code{stop} 先 \code{sync} 并逆序卸载各数据分区，将 \code{/} 重挂为 \code{ro}；\code{status} 打印当前槽位映射与挂载状态。
+    \item \code{mount_refactory} / \code{umount_refactory} / \code{remount_rw} / \code{remount_ro} / \code{format}：支持按需临时挂载 \code{/refactory}、切换分区读写属性，或显式格式化 \code{manufacturer} / \code{userdata}（脚本拒绝格式化任何 \text{A/B} 槽位分区）。
+\end{itemize}
+
+\subsubsection{启动校验与看门狗（\text{S30ota}）}
+
+\code{S30ota} 与启动末端的 \code{S99ota_confirm} 配合 \text{U-Boot} \code{ab_boot} 构成两阶段启动确认机制：
+
+\begin{itemize}
+    \item \textbf{阶段一校验与喂狗接管（\biosui{S30ota}）}：
+    \begin{enumerate}
+        \item \textbf{\biosui{pstore/ramoops} 崩溃日志归档}：挂载 \code{/sys/fs/pstore}（对应保留内存 \code{0x057c0000}，\text{256 KiB}）。仅当存在 \code{dmesg-ramoops-*} 内核崩溃转储时，才合并归档至 \texttt{/userdata/log/\allowbreak crash\_<YYYYMMDD\_HHMMSS>.log}（滚动保留最近 \text{16} 份）并清空 \code{pstore}；普通热重启仅清理旧控制台缓存，避免覆盖历史崩溃记录。
+        \item \textbf{挂载检查与看门狗接管}：检查 \code{/tmp/ab_mount_failed} 未置位且 \code{/}、\code{/app}、\code{/resource} 及系统核心目录完整。检查通过后启动 \code{watchdog -t 10 -T 45 /dev/watchdog}（每 \text{10s} 喂狗，超时 \text{45s}），接管 \text{U-Boot} 开启的硬件看门狗；若未确认槽位检查失败，立即调用 \code{xota --rollback} 重启回退（若回退命令异常且存在备槽，则停止启动喂狗进程，由 \text{45s} 硬件看门狗触发复位切槽）。
+    \end{enumerate}
+    \item \textbf{阶段二转正确认（\biosui{S99ota\_confirm}）}：全部服务启动完毕且确认无 \code{/tmp/ab_mount_failed} 后，调用 \code{xota --confirm} 将当前活动的 \text{System / App / Resource} 三域槽位置为 \code{successful=1} 并清零试错计数。
+\end{itemize}
+
+\subsubsection{\text{SSH} 远程服务（\text{S80SSH}）}
+
+系统集成 \text{OpenSSH 8.1p1}（\code{/usr/sbin/sshd}，配置位于 \code{/etc/ssh/sshd_config}），同时提供 \text{SSH} 终端与 \code{internal-sftp}/\code{scp} 文件传输服务：
+
+\begin{itemize}
+    \item \textbf{持久化主机密钥（\biosui{/manufacturer/ssh/}）}：启动前校验 \code{rsa}、\code{ecdsa}、\code{ed25519} 三套密钥文件完整性；若缺失或损坏，混入硬件随机熵后生成临时文件并原子替换落盘。密钥保存在独立工厂分区，\text{A/B} 切槽或升级根文件系统后主机指纹保持不变。
+    \item \textbf{登录配置与会话保持}：默认监听 \code{0.0.0.0:22}，允许 \code{root} 密码登录（默认 \code{cdjp123}）与公钥认证（自动检索 \code{/manufacturer/ssh/authorized_keys} 或 \code{/userdata/ssh/authorized_keys} 导入 \code{/root/.ssh/}）。执行 \code{S80SSH stop/restart} 时仅终止 \code{/var/run/sshd.pid} 记录的主监听进程，不会断开当前已建立的远程调试会话。
+\end{itemize}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 查询服务与密钥状态 / 重新生成主机密钥 / 导入公钥}@*)
+~ (*@\rhash@*) /etc/init.d/S80SSH status
+~ (*@\rhash@*) /etc/init.d/S80SSH keys
+~ (*@\rhash@*) /etc/init.d/S80SSH authorized
+
+(*@\textcolor{teal!65!black}{\# 宿主机经 USB RNDIS 远程登录与传输文件}@*)
+$ ssh root@192.168.8.168
+$ scp firmware.ext4 root@192.168.8.168:/userdata/
+\end{lstlisting}
+
+\subsubsection{应用引导与随机种子}
+
+\begin{enumerate}
+    \item \textbf{\biosui{S82app}}：用于引导业务分区脚本 \code{/app/rcS}。当前底层镜像默认保持关闭，以免占用显示、相机或串口资源影响底层测试；部署业务程序后，创建 \code{/app/.enable_autostart}（或设环境变量 \code{STAGE1_APP_ENABLE=1}）即可在开机时后台执行 \code{/app/rcS start}，关机时同步调用 \code{/app/rcS stop}。
+    \item \textbf{\biosui{S90haveged}}：管理 \text{512 B} 持久化种子 \code{/manufacturer/random-seed} 与 \code{haveged} 守护进程。启动时写回历史种子并混入 \code{/dev/hwrng} 数据，拉起 \code{haveged}（参数 \code{-w 256 -r 0} \code{-p /var/run/haveged.pid}），关机前刷新保存最新种子。注：\text{Linux 5.10.186} 采用重构后的 \text{BLAKE2s} 随机数子系统且开机即置 \code{crng_ready()}，内核不再累加旧版熵计数，因此 \texttt{/proc/sys/kernel/\allowbreak random/entropy\_avail} 读数恒为 \text{0} 属于该内核版本的正常表现，\code{getrandom()} 不会阻塞且硬件 \code{dtrng} 持续向输入池提供真随机熵。
+\end{enumerate}
+
+\subsection{功能模块}
+
+\subsubsection{串口通信}
+
+设备树 \code{x2000_mb_tsin01.dts} 启用三路片内硬件串口（\code{uart2}、\code{uart3}、\code{uart9}，其余串口禁用以避免引脚复用冲突），并支持通过 \code{S85USB} 启用 \text{USB CDC-ACM} 虚拟串口 \code{/dev/ttyGS0}。
+
+\paragraph{1. 硬件串口分配与波特率时钟源}
+
+\text{X2000} 片内 \text{UART} 波特率发生器基准时钟来自外部 \text{24 MHz} 晶振（\code{"ext"}）。板级驱动 \code{ingenic_uart.c} 显式绑定 \code{"ext"} 时钟计算分频，支持 \text{9600..4000000 bps} 标准波特率。各串口分配见表~\ref{tab:uart_map}。
+
+\begin{table}[H]
+\centering
+\caption{\text{X2000H Mini-Lite} 硬件与虚拟串口分配表}
+\label{tab:uart_map}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l >{\ttfamily}l c c Y@{}}
+\toprule
+\textbf{\textrm{设备节点}} & \textbf{\textrm{控制器基址}} & \textbf{IRQ} & \textbf{引脚 / 电平} & \textbf{用途与默认参数} \\
+\midrule
+/dev/ttyS3 & 10033000.serial & 52 & \texttt{PC25 RX / PC26 TX} (3.3V) & 系统调试控制台（\texttt{115200 8N1}），引出至 \texttt{USB\_VA CON5}（Pin 1 为 TXD，Pin 2 为 RXD，Pin 4 悬空）。 \\
+\rowsep
+/dev/ttyS2 & 10032000.serial & 53 & \texttt{PD30 / PD31} (1.8V) & 红外机芯控制串口（\texttt{115200 8N1}），与 \text{Planck640 DVP} 视频通路配合收发控制与标定指令。 \\
+\rowsep
+/dev/ttyS9 & 10039000.serial & 46 & \texttt{PB30 / PB31} (3.3V) & 激光测距模组（\text{LRF}）串口（接 \texttt{USB\_VA CON11}），可通过 \texttt{uart\_listen -L} 透传调试。 \\
+\rowsep
+/dev/ttyGS0 & g\_serial & -- & USB Type-C (\texttt{JP1}) & \text{USB CDC-ACM} 虚拟串口，在启用含 \texttt{acm} 的复合模式时生成。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{2. 串口监听与透传工具（\biosui{uart\_listen}）}
+
+\code{/usr/bin/uart_listen} 工作在原始二进制模式（\code{cfmakeraw}），支持按帧间隔聚合打印 \text{HEX/ASCII}、单次发包以及 \code{ttyGS0} 与硬件串口的全双工透明桥接；切换 \text{USB} 模式时捕获 \code{SIGUSR1} 主动释放 \code{/dev/ttyGS0} 句柄：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 切换 USB 为 RNDIS + CDC-ACM + UVC 复合模式}@*)
+~ (*@\rhash@*) /etc/init.d/S85USB rndis_acm_uvc
+
+(*@\textcolor{teal!65!black}{\# 2. 监听红外机芯串口（-a 附带 ASCII 显示）或发送十六进制指令帧}@*)
+~ (*@\rhash@*) uart_listen -d /dev/ttyS2 -b 115200 -a
+~ (*@\rhash@*) uart_listen -d /dev/ttyS9 -b 115200 -s "FF AA 11"
+
+(*@\textcolor{teal!65!black}{\# 3. 全双工透传：-F 桥接 ttyGS0 <-> ttyS2（机芯）；-L 桥接 ttyGS0 <-> ttyS9（测距）}@*)
+~ (*@\rhash@*) uart_listen -F -q &
+~ (*@\rhash@*) uart_listen -K
+\end{lstlisting}
+
+\subsubsection{\text{USB} 复合设备}
+
+板端 \text{USB 2.0} 基于片内 \text{DWC2 HS-OTG} 控制器（\code{13500000.otg}）与 \text{Linux ConfigFS / FunctionFS} 框架，配合 \code{umtprd}、\code{adbd} 及 \code{uvc_test} 守护进程，统一由 \code{/etc/init.d/S85USB} 管理。
+
+\paragraph{1. 纯从机模式与端点 \text{FIFO} 预算}
+
+硬件接口 \code{USB_VA JP1} 为固定从机受电口（\text{CC1/CC2} 配置 $5.1\ \text{k}\Omega$ 下拉），内核固定启用外设模式（\code{dr_mode = "peripheral"}）与描述符 \text{DMA}（\text{Descriptor-DMA}）。控制器硬件共提供 \textbf{8 个专用 \text{IN TX FIFO}}，包含 \textbf{3 个 \text{64 B} 小 \text{FIFO}}（用于中断端点）与 \textbf{5 个 \text{512..3072 B} 大 \text{FIFO}}（用于批量或等时端点）。\code{S85USB} 切换模式前自动检查端点预算（\code{large_in <= 5} 且 \code{total_in <= 8}）：
+\begin{itemize}
+    \item \code{adb}、\code{storage}：各占 \text{1} 个大 \text{IN}（共 \text{1 IN}）；
+    \item \code{rndis}、\code{ncm}、\code{mtp}、\code{acm}、\code{uvc}：各占 \text{1} 个大 \text{IN} 与 \text{1} 个小 \text{IN}（共 \text{2 IN}）；
+    \item \code{mtp} 与 \code{storage} 均访问 \code{/userdata}（\code{mmcblk0p15}），不可同时开启。
+\end{itemize}
+
+\paragraph{2. 复合模式与固定 \text{PID} 映射}
+
+为避免 \text{Windows} 按同一 \text{VID/PID} 缓存旧接口描述符导致枚举冲突，复合设备统一采用 \code{VID=0x1D6B}，并按功能位掩码计算唯一 \code{PID = 0x0100 + mask}（\code{rndis=1}、\code{ncm=2}、\code{mtp=4}、\code{adb=8}、\code{acm=16}、\code{ums=32}、\code{uvc=64}），附带 \text{Microsoft OS 1.0} 描述符实现 \text{Windows 10/11} 免驱识别。常用模式见表~\ref{tab:usb_modes}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{S85USB} 常用复合模式与端点/网络参数表}
+\label{tab:usb_modes}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l >{\ttfamily}c c Y@{}}
+\toprule
+\textbf{\textrm{模式 / 子命令}} & \textbf{\textrm{VID:PID}} & \textbf{IN 端点} & \textbf{网段、节点与功能说明} \\
+\midrule
+rndis\_uvc \textrm{（默认）} & 1D6B:0141 & 4 (2大+2小) & 默认开机模式：\text{RNDIS} 网卡 \texttt{usb0}（\texttt{192.168.8.168/24}）+ \text{UVC 960p}（\texttt{/dev/video0}）；上线 \text{2s} 后调用 \texttt{rtc\_test -a} 校时。 \\
+\rowsep
+rndis\_acm\_uvc & 1D6B:0151 & 6 (3大+3小) & 联调模式：同时提供 \text{SSH} 网络、\texttt{/dev/ttyGS0} 虚拟串口与 \text{UVC} 图传。 \\
+\rowsep
+adb\_mtp\_rndis\_uvc & 1D6B:014D & 7 (4大+3小) & 四功能复合：\text{ADB} + \text{MTP}（导出 \texttt{/userdata}）+ \text{RNDIS} + \text{UVC}。 \\
+\rowsep
+adb\_mtp\_rndis\_acm & 1D6B:011D & 7 (4大+3小) & 不含 \text{UVC} 的四功能开发模式（亦作为 \texttt{uvc\_ctl disable} 的回退模式）。 \\
+\rowsep
+ncm / ncm\_mtp & 0525:A4A1 / 1D6B:0106 & 2 / 4 & \text{CDC-NCM} 网卡固定地址 \texttt{192.168.9.168/24}。 \\
+\rowsep
+adb / mtp / acm / uvc & 独立单功能 PID & 1--2 & 单功能模式（\texttt{storage} 模式导出前自动卸载 \texttt{/userdata} 以防并发写入）。 \\
+\rowsep
+mode <m> & 持久化配置 & 自动校验 & 将指定模式写入 \texttt{/manufacturer/usb/mode} 作为开机默认模式。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{3. \text{UVC} 实时图传与热切源控制}
+
+\code{S85USB} 后台托管 \code{/usr/bin/uvc_test -q}，支持 \text{960x720@25/30fps} 的 \text{MJPEG} 与 \text{H.264} 等时（\text{ISOC}）传输。内核 \code{dwc2} 采用 \text{256} 槽循环描述符环并在帧间插入零长度 \text{ISOC} 保活包，避免高负载下描述符环排空。\code{uvc_test} 默认（\code{--source auto}）优先采集 \text{DPU SRDMA} 写回节点 \code{/dev/fb3}，未启用 \text{SRDMA} 时追踪 \code{/dev/fb2}，经 \text{MIPS MSA SIMD} 色彩转换后送入 \text{Helix VPU}（\code{/dev/video1}）硬编码输出。通过 \code{uvc_ctl} 可在不中断 \text{USB} 连接的前提下动态切换视频源：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 查询 USB 复合设备与 UVC 推流统计}@*)
+~ (*@\rhash@*) /etc/init.d/S85USB status
+~ (*@\rhash@*) uvc_ctl status
+~ (*@\rhash@*) uvc_test -S
+
+(*@\textcolor{teal!65!black}{\# 2. 在线切换 UVC 视频源（支持 auto / wb / fb2 / logo / pattern:colorbar）}@*)
+~ (*@\rhash@*) uvc_ctl source pattern:colorbar
+~ (*@\rhash@*) uvc_ctl source auto
+
+(*@\textcolor{teal!65!black}{\# 3. 停用 UVC 或保存开机默认复合模式}@*)
+~ (*@\rhash@*) uvc_ctl disable
+~ (*@\rhash@*) /etc/init.d/S85USB mode rndis_uvc
+\end{lstlisting}
+
+\subsubsection{双频 \text{WiFi}}
+
+\code{WIFI} 子板搭载 \text{BL-M8800DS2} 无线模组（主芯片 \text{AIC8800D80}，支持 \text{2.4GHz / 5GHz} 双频 \text{WiFi 6}），驱动编译为 \code{/module_driver/aic8800_bsp.ko} 与 \code{aic8800_fdrv.ko}，固件位于 \code{/lib/firmware/aic_fw/}。板级配置已禁用蓝牙功能（未编译蓝牙模块与 \code{bluez5}）。
+
+\paragraph{1. \text{SDIO} 硬件连接与上下电控制}
+
+模组连接于 \text{X2000H} 的 \code{MSC1}（\code{13460000.msc}，\code{PD08..PD13} \text{1.8V 4-bit SDIO}，工作频率 \text{46.875 MHz}，设备树配置采样相位 \code{rx-phase=4, tx-phase=1}）。未启用时 \code{MSC1} 引脚切至输入下拉态（\code{msc1_4bit_off}）防止漏电倒灌；加载驱动时按 \code{PB01=1}（\text{3.3V} 电源）$\rightarrow$ \text{20 ms} $\rightarrow$ \code{PE02=1}（\text{1.8V WL\_REG\_ON}）$\rightarrow$ \text{80 ms} $\rightarrow$ 手动触发卡检测的顺序上电枚举，停止服务时反序拉低断电。
+
+\paragraph{2. \text{AP / STA} 模式与开机自启配置}
+
+\code{/etc/init.d/S60WiFi} 开机默认保持 \text{0V} 断电且不加载无线模块：
+\begin{itemize}
+    \item \textbf{\text{AP} 热点模式（\biosui{ap5g} / \biosui{ap2g} / \biosui{ap}）}：采用 \code{hostapd 2.9}，固定网关 \code{192.168.7.168/24}（\text{DHCP} 地址池 \code{192.168.7.20--100}）；未指定 \text{SSID} 时自动取网卡 \text{MAC} 后 \text{4} 位生成（默认密码 \code{abcd1234}）。\text{5GHz} 默认尝试信道 \code{36}，若受监管域限制自动回退至信道 \code{149}。
+    \item \textbf{\text{STA} 联网模式（\biosui{sta} / \biosui{connect}）}：通过 \code{wpa_supplicant 2.9} 关联目标路由器，连接成功后将配置保存至 \code{/manufacturer/wifi/sta.conf} 并通过 \code{udhcpc} 获取地址。
+    \item \textbf{开机自启}：需同时存在 \texttt{/manufacturer/wifi/\allowbreak enable\_boot\_autostart} 与 \texttt{/manufacturer/wifi/\allowbreak autostart}（写入 \biosui{<mode> [ssid] [psk] [ch]}）方会在开机时自动启动无线服务。
+\end{itemize}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 启动 5GHz 或 2.4GHz 热点（网关 192.168.7.168）}@*)
+~ (*@\rhash@*) /etc/init.d/S60WiFi ap5g MiniLite5G abcd1234
+~ (*@\rhash@*) /etc/init.d/S60WiFi ap2g MiniLite2G abcd1234 6
+
+(*@\textcolor{teal!65!black}{\# 2. 扫描网络或连接指定路由器}@*)
+~ (*@\rhash@*) /etc/init.d/S60WiFi scan
+~ (*@\rhash@*) /etc/init.d/S60WiFi connect MyRouter MyPassword123
+
+(*@\textcolor{teal!65!black}{\# 3. 查询状态、停止服务并断电，或配置开机自启}@*)
+~ (*@\rhash@*) /etc/init.d/S60WiFi status
+~ (*@\rhash@*) /etc/init.d/S60WiFi stop
+~ (*@\rhash@*) mkdir -p /manufacturer/wifi && echo "ap5g MiniLite5G abcd1234" > /manufacturer/wifi/autostart && touch /manufacturer/wifi/enable_boot_autostart
+\end{lstlisting}
+
+\subsubsection{\text{MIPI-DSI} 显示屏}
+
+\code{OLED} 子板搭载视涯 \text{0.49} 英寸硅基微显示屏 \code{SY049WDM01}（物理面板 \text{1920x1080}，光学有效视窗 \text{1440x1080}）。显示栈通过 \code{CONFIG_MD_BUILTIN=y} 静态编入内核，由君正 \code{jzfb}（\code{/dev/fb0..2} 及 \text{SRDMA} \code{/dev/fb3}）、\code{/dev/fb_layer_mixer}、\code{/dev/jz_rotator} 与平台驱动 \code{seeya049} 管理。
+
+\paragraph{1. \text{2-Lane MIPI-DSI} 带宽约束与显示模式}
+
+\text{X2000H} 片内 \text{MIPI-DSI D-PHY} 上限为 \text{2-Lane}、单通道最高 \text{1.0 Gbps}（无 \text{DSC} 压缩），\text{1440x1080@50Hz 24bpp} 原始速率（$>1.4\text{ Gbps/lane}$）超出物理上限。系统在 \code{clk-x2000.c} 中将显示时钟 \code{mux_lcd} 挂载至独立 \code{EPLL}（避免干扰 \text{1500 MHz MPLL}），默认采用 \code{960p50} 模式（\text{960x720@50Hz} 输入，由屏端硬件 \text{1.5}$\times$ 居中缩放至 \text{1440x1080}，速率 \text{780 Mbps/lane}）。支持的 \text{6} 种显示模式见表~\ref{tab:sy049_modes}，时钟与图层合成链路见图~\ref{fig:sy049_x2000_pipeline}。
+
+\begin{table}[H]
+\centering
+\caption{\text{SY049WDM01} \text{2-Lane MIPI-DSI} 工作模式参数表}
+\label{tab:sy049_modes}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l c c c c c Y@{}}
+\toprule
+\textbf{\textrm{模式名}} & \textbf{输入分辨率@\text{Hz}} & \textbf{屏端缩放 / 有效区} & \textbf{\texttt{EPLL} / \texttt{pclk}} & \textbf{速率/Lane} & \textbf{状态} & \textbf{时序与用途说明} \\
+\midrule
+960p50 & 960$\times$720@50 & 1.5$\times$ / 1440$\times$1080 & 380 / 54.29 MHz & 780 Mbps & 默认 & \texttt{HTOT=1088, VTOT=998}，余量充裕，冷启动稳定。 \\
+\rowsep
+960p60 & 960$\times$720@60 & 1.5$\times$ / 1440$\times$1080 & 380 / 54.29 MHz & 780 Mbps & 稳定 & \texttt{HTOT=1088, VTOT=832}，60Hz 刷新率备选模式。 \\
+\rowsep
+1440p40 & 1440$\times$1080@40 & 1:1 / 1440$\times$1080 & 468 / 66.86 MHz & 975 Mbps & 稳定 & \texttt{HTOT=1504, VTOT=1112}，2-Lane 原生 1:1 点对点模式。 \\
+\rowsep
+1440p50 & 1440$\times$1080@50 & 1:1 / 1440$\times$1080 & 352 / 117.33 MHz & 超上限 & 实验态 & 超出 1.0 Gbps 物理上限，默认返回 \texttt{-ERANGE}。 \\
+\rowsep
+1280p50 & 1280$\times$720@50 & 1.5$\times$ / 1920$\times$1080 & 632 / 70.22 MHz & 950 Mbps & 稳定 & 16:9 满幅缩放模式（\texttt{CASET=0x00}）。 \\
+\rowsep
+540p50 & 720$\times$540@50 & 2.0$\times$ / 1440$\times$1080 & 380 / 31.67 MHz & 500 Mbps & 稳定 & 低带宽 2$\times$ 居中缩放模式。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    boxhdr/.style={font=\footnotesize\bfseries\heiti, text=black!90},
+    blk/.style={draw, rounded corners=2pt, thick, align=center, inner xsep=4pt, inner ysep=3pt}
+]
+    % Outer Left Panel: Display & Clock Pipeline
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (11.75, 6.75);
+    \draw[black!55, thick, rounded corners=3pt] (0.0, 0.0) rectangle (11.75, 6.75);
+    \node[boxhdr] at (5.88, 6.40) {\text{X2000H} 显示管线（\texttt{EPLL} 独立时钟 + \texttt{jzfb} 合成 + 2-Lane DSI）};
+
+    % Clock Isolation Band
+    \node[blk, fill=purple!8, draw=purple!65!black, text width=3.15cm] (epll) at (2.05, 5.45) {
+        \textbf{独立 \texttt{EPLL}（\texttt{380 MHz}）}\\
+        {\tiny 与 \texttt{MPLL(1500M)} 时钟解耦}
+    };
+    \node[blk, fill=purple!6, draw=purple!60!black, text width=3.45cm] (divlcd) at (6.50, 5.45) {
+        \textbf{\texttt{mux\_lcd} $\rightarrow$ \texttt{div\_lcd} (\texttt{/7})}\\
+        {\tiny 输出像素时钟 \texttt{54.286 MHz}}
+    };
+    \draw[->, thick, purple!70!black] (epll.east) -- (divlcd.west);
+
+    % RMEM & FB Layers
+    \node[blk, fill=blue!7, draw=blue!65!black, text width=3.15cm] (fbl01) at (2.05, 3.78) {
+        \textbf{\texttt{/dev/fb0..1} (L0/L1)}\\
+        {\tiny \texttt{frames=0} 外部 RMEM 直通}\\
+        {\tiny 支持 NV12 / ARGB 图层}
+    };
+    \node[blk, fill=green!8, draw=green!60!black, text width=3.15cm] (fbl2) at (2.05, 2.05) {
+        \textbf{\texttt{/dev/fb2} (L2 双缓冲)}\\
+        {\tiny \texttt{960x720 ARGB8888} (\texttt{frames=2})}\\
+        {\tiny 开机画面 / \texttt{vio\_test} / UI}
+    };
+
+    % DPU Composer
+    \node[blk, fill=orange!10, draw=orange!75!black, text width=2.75cm, minimum height=2.25cm] (dpu) at (5.95, 2.92) {
+        \textbf{DPU / \texttt{jzfb} 合成}\\
+        {\tiny \texttt{0x13050000}}\\
+        {\tiny L0..L2 Alpha 叠加}\\[3pt]
+        {\tiny \texttt{switch-srdma on}}\\
+        {\tiny 写回 \textbf{\texttt{/dev/fb3}}}
+    };
+    \draw[->, thick, blue!70!black] (fbl01.east) -- ([yshift=5.5mm]dpu.west);
+    \draw[->, thick, green!60!black] (fbl2.east) -- ([yshift=-5.5mm]dpu.west);
+    \draw[->, thick, purple!70!black] (divlcd.south -| dpu.north) -- (dpu.north);
+
+    % SRDMA Feedback
+    \node[blk, fill=teal!9, draw=teal!65!black, text width=3.30cm] (srdma) at (5.95, 0.65) {
+        \textbf{\texttt{/dev/fb3} (\texttt{jzfb-srdma})}\\
+        {\tiny 合成帧环缓冲 $\rightarrow$ \texttt{uvc\_test}}
+    };
+    \draw[->, thick, teal!70!black] (dpu.south) -- (srdma.north);
+
+    % MIPI-DSI & OLED
+    \node[blk, fill=blue!10, draw=blue!75!black, text width=2.90cm, minimum height=2.10cm] (dsi) at (9.90, 3.80) {
+        \textbf{2-Lane MIPI-DSI}\\
+        {\tiny RGB24，\texttt{97.5 MHz} ByteClk}\\
+        {\tiny \textbf{\texttt{780 Mbps/lane}}}\\
+        {\tiny \texttt{SY049WDM01} (\texttt{0x4E})}\\
+        {\tiny 屏端 \texttt{1.5x} $\rightarrow$ \textbf{\texttt{1440$\times$1080}}}
+    };
+    \draw[->, very thick, blue!75!black] (dpu.east) -- (dsi.west |- dpu.east);
+
+    % I2C1 Control Bus
+    \node[blk, fill=red!6, draw=red!65!black, text width=2.90cm] (i2c1) at (9.90, 1.25) {
+        \textbf{\texttt{I2C1} (\texttt{PC23/24}, 400 kHz)}\\
+        {\tiny \texttt{TPS65132 (0x3E)}: $\pm 5.4\text{ V}$}\\
+        {\tiny \texttt{SY049 (0x4E)} + \texttt{PE22} 复位}
+    };
+    \draw[->, thick, red!70!black] (i2c1.north) -- (dsi.south);
+
+    % Right Panel: Early Boot Dark-Curtain Sequence
+    \fill[teal!4, rounded corners=3pt] (12.05, 0.0) rectangle (18.10, 6.75);
+    \draw[teal!60!black, thick, rounded corners=3pt] (12.05, 0.0) rectangle (18.10, 6.75);
+    \node[boxhdr] at (15.08, 6.40) {早显初始化与暗幕控制时序};
+
+    \node[blk, fill=blue!5, draw=blue!55!black, text width=5.30cm, align=left] (b1) at (15.08, 5.42) {
+        \textbf{1. 内核内建初始化（0.02s）}\\
+        {\tiny \texttt{TPS65132} 输出 $\pm 5.4\text{V}$，复位写表并保持暗幕}
+    };
+    \node[blk, fill=orange!7, draw=orange!65!black, text width=5.30cm, align=left] (b2) at (15.08, 4.04) {
+        \textbf{2. 唤醒与视频流输出（0.28s）}\\
+        {\tiny 发送 \texttt{SLPOUT}，开启 \texttt{HS} 视频流，120ms 后发 \texttt{DISPON}}
+    };
+    \node[blk, fill=green!7, draw=green!60!black, text width=5.30cm, align=left] (b3) at (15.08, 2.66) {
+        \textbf{3. \texttt{rcS} 后台解码渲染}\\
+        {\tiny \texttt{dsi\_test} 读取 \texttt{p3} 软解 JPEG 写入 \texttt{/dev/fb2}}
+    };
+    \node[blk, fill=teal!12, draw=teal!75!black, text width=5.30cm, align=left] (b4) at (15.08, 1.15) {
+        \textbf{4. 解除暗幕点亮（0.80s）}\\
+        {\tiny 满 380ms 锁相且首帧送显后写 \texttt{0xC000=0x00FF}}\\
+        {\tiny 点亮画面（启动 1600ms 内禁止回读寄存器页）}
+    };
+    \draw[->, thick, blue!65!black] (b1.south) -- (b2.north);
+    \draw[->, thick, orange!70!black] (b2.south) -- (b3.north);
+    \draw[->, thick, green!60!black] (b3.south) -- (b4.north);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H} \texttt{SY049WDM01} 显示管线与暗幕早显控制时序}
+\label{fig:sy049_x2000_pipeline}
+\end{figure}
+
+\paragraph{2. 硬件控制总线与用户态接口}
+
+\code{I2C1}（\code{PC23 SCL / PC24 SDA}，\text{400 kHz}）同时连接偏置电源芯片 \code{TPS65132}（\code{0x3E}，输出 $\pm 5.4\ \text{V}$）与显示屏 \code{SY049WDM01}（\code{0x4E}），复位引脚为 \code{PE22}。驱动上电默认配置 \text{180} 度翻转（\code{mirror_flip=3}）、亮度 \text{500/1023} 与 \text{6500K} 色温；未接屏幕时探得 \text{NACK} 自动标记 \code{OFFLINE} 跳过等待。常用控制节点见表~\ref{tab:sy049_sysfs}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{/sys/devices/platform/seeya049/} 与 \texttt{jzfb} 控制接口表}
+\label{tab:sy049_sysfs}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.16}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.25cm} c Y@{}}
+\toprule
+\textbf{\textrm{接口 / 节点}} & \textbf{类型} & \textbf{功能说明与使用约束} \\
+\midrule
+seeya049/status & \texttt{RO} & 查看面板状态、分辨率模式、像素时钟、\texttt{TPS65132} 与面板关键状态寄存器。 \\
+\rowsep
+seeya049/mode & \texttt{RW} & 切换 6 种显示模式；切换前需关闭所有 \texttt{/dev/fb*} 句柄，否则返回 \texttt{-EBUSY}。 \\
+\rowsep
+seeya049/brightness & \texttt{RW} & 写入 \texttt{0..1023}（默认 \texttt{500}）调节面板发光占空比。 \\
+\rowsep
+seeya049/standby & \texttt{RW} & 写 \texttt{1} 进入息屏待机（\texttt{LP-11}）；写 \texttt{0} 唤醒恢复显示。 \\
+\rowsep
+seeya049/mirror\_flip / colortemp / colorbar & \texttt{RW} & 画面翻转（\texttt{0..3}，默认 \texttt{3}）、色温（\texttt{5000/6500/8000}）与硬件彩条开关（\texttt{0/1}）。 \\
+\rowsep
+/dev/fb0, /dev/fb1 (L0/L1) & \texttt{ioctl} & 外部 \text{RMEM} 直通图层（\texttt{frames=0}）：支持 \texttt{CMD\_set\_cfg(80)}、\texttt{enable(81)}、\texttt{disable(82)}、\texttt{sync\_cache(85)}。 \\
+\rowsep
+/dev/fb2 (L2) & \texttt{fbdev} & 双缓冲 \text{ARGB8888} 图形层（虚拟区 \texttt{960x1440}），通过标准 \texttt{FBIOPAN\_DISPLAY} 翻页（勿调用 \texttt{CMD\_enable\_cfg}）。 \\
+\rowsep
+/dev/fb3 (\texttt{jzfb-srdma}) & \texttt{ioctl} & 开启 \texttt{switch-srdma} 后生成，提供 \texttt{CMD\_get\_wb\_index(84)} 与 \texttt{CMD\_sync\_cache(85)} 供录屏推流读取。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 查询面板运行状态、像素时钟与电荷泵寄存器}@*)
+~ (*@\rhash@*) cat /sys/devices/platform/seeya049/status
+
+(*@\textcolor{teal!65!black}{\# 2. 使用 dsi\_test 执行健康检查、重绘开机 Logo 或切换 1440p40 测试图样}@*)
+~ (*@\rhash@*) dsi_test -S
+~ (*@\rhash@*) dsi_test -m 960p50 --logo --keep
+~ (*@\rhash@*) dsi_test -m 1440p40 -p border -t 10
+\end{lstlisting}
+
+\subsubsection{\text{DVP} 视频输入}
+
+\text{X2000H} 内置 \text{Tiziano ISP} 仅接收 \text{RAW Bayer} 格式，因此红外机芯（\text{Planck640}）采用 \text{VIC0} 旁路 \text{ISP} 直接写入 \text{RMEM}（\code{/dev/vic0}）的采集方式。
+
+\paragraph{1. \text{DVP} 信号连接与帧格式}
+
+红外机芯由 \code{VCC_5V_IR} 供电，为自时钟自由运行视频源（无 \text{I2C} 从机接口，无需主控提供 \text{MCLK}），接入核心板 \text{1.8V} 电平域的 \text{Port A} 低 \text{8} 位引脚：\code{PA00..PA07}（\code{D0..D7}）、\code{PA12}（\code{HREF}）、\code{PA13}（\code{VSYNC}）、\code{PA14}（\text{27 MHz PCLK}）。机芯以 \text{25 fps} 输出 \text{8-bit YUV422}（\code{UYVY}），有效帧尺寸为 \textbf{\text{640x516}}：顶部前 \text{4} 行为嵌入式参数包（含帧号、冷热点坐标、焦平面/板温、快门状态与 \code{sum8} 校验），后 \text{512} 行为有效热像数据。采集与显示链路见图~\ref{fig:dvp_vio_pipeline}。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    box/.style={draw, rounded corners=2.5pt, thick, align=center, inner xsep=4pt, inner ysep=3.5pt}
+]
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (18.20, 4.65);
+    \draw[black!55, thick, rounded corners=3pt] (0.0, 0.0) rectangle (18.20, 4.65);
+    \node[font=\footnotesize\bfseries\heiti] at (9.10, 4.30) {\text{Planck640} 红外机芯 \text{8-bit DVP} $\rightarrow$ \texttt{VIC0} 旁路采集 $\rightarrow$ \texttt{vio\_test} 渲染与 \text{UVC} 推流链路};
+
+    \node[box, fill=red!6, draw=red!65!black, text width=2.95cm] (fpga) at (1.90, 2.38) {
+        \textbf{Planck640 红外机芯}\\
+        {\tiny 27 MHz PCLK (\texttt{PA14})}\\
+        {\tiny 1.8V \texttt{PA00..07/12/13}}\\
+        {\tiny \textbf{640$\times$(4+512)} @ 25 fps}\\
+        {\tiny 8-bit YUV422 输出}
+    };
+
+    \node[box, fill=orange!10, draw=orange!75!black, text width=3.20cm] (vic) at (6.08, 2.38) {
+        \textbf{\texttt{soc\_camera.ko} (\texttt{VIC0})}\\
+        {\tiny \texttt{vic0\_is\_isp\_enable=0}}\\
+        {\tiny \texttt{sensor\_planck640\_dvp.ko}}\\
+        {\tiny \texttt{dma\_mode=6} 直出 \textbf{NV12}}\\
+        {\tiny 5 帧 RMEM 环 + 双核同步}
+    };
+
+    \node[box, fill=blue!8, draw=blue!70!black, text width=3.45cm] (vio) at (11.24, 2.38) {
+        \textbf{\texttt{vio\_test} 采集渲染}\\
+        {\tiny 读取字符设备 \texttt{/dev/vic0}}\\
+        {\tiny 解析前 4 行 64B 参数包}\\
+        {\tiny MSA SIMD 灰阶/YUV 缩放}\\
+        {\tiny 叠加冷热点十字与状态栏}
+    };
+
+    \node[box, fill=green!8, draw=green!60!black, text width=3.10cm] (fb2) at (16.14, 3.22) {
+        \textbf{\texttt{/dev/fb2} $\rightarrow$ OLED}\\
+        {\tiny 960$\times$720 ARGB8888}\\
+        {\tiny \texttt{SY049} 960p50 实时显示}
+    };
+
+    \node[box, fill=teal!10, draw=teal!70!black, text width=3.10cm] (uvc) at (16.14, 1.38) {
+        \textbf{\texttt{uvc\_test} 同步推流}\\
+        {\tiny 抓取 \texttt{/dev/fb2} 帧缓冲}\\
+        {\tiny Helix 硬编 $\rightarrow$ USB UVC}
+    };
+
+    \draw[->, very thick, red!70!black] (fpga.east) -- (vic.west);
+    \draw[->, very thick, orange!75!black] (vic.east) -- node[above=2.5pt, font=\tiny\bfseries]{\texttt{/dev/vic0}} (vio.west);
+    \draw[->, very thick, blue!70!black] (vio.east) -- ++(0.55,0) |- (fb2.west);
+    \draw[->, thick, teal!70!black, dashed] (fb2.south) -- (uvc.north);
+
+    % Bottom UART2 control line
+    \draw[<->, thick, purple!70!black, dashed] (fpga.south) -- (1.90, 0.42) -- (11.24, 0.42) -- (vio.south);
+    \node[fill=gray!4, inner xsep=3pt, font=\tiny, text=purple!75!black] at (6.57, 0.42) {机芯控制与标定串口：\texttt{UART2 (/dev/ttyS2, PD30/31, 1.8V, 115200 8N1)}};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{Planck640} 红外 \text{DVP} 采集、\texttt{VIC0} 旁路直通与 \texttt{vio\_test} 显示架构图}
+\label{fig:dvp_vio_pipeline}
+\end{figure}
+
+\paragraph{2. 驱动加载与 \biosui{vio\_test} 采集命令}
+
+执行 \code{/etc/init.d/S10ko load-media} 将依次加载外置采集模块 \code{soc_camera.ko}（传入参数 \code{vic0_is_enable=1}、\code{vic0_is_isp_enable=0}、\code{vic0_mclk_io=-1}、\code{vic0_frame_nums=5}，注册字符设备 \code{/dev/vic0}）与机芯驱动 \texttt{sensor\_planck640\_dvp.ko}（参数 \code{width=640}、\code{height=516}、\code{dma_mode=6}，由 \text{VIC0} 硬件直出 \text{NV12}）。配套工具 \code{/usr/bin/vio_test} 支持参数行校验、\text{SIMD} 缩放渲染与后台时序测试：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 加载红外 DVP 采集驱动}@*)
+~ (*@\rhash@*) /etc/init.d/S10ko load-media
+
+(*@\textcolor{teal!65!black}{\# 2. 实时采集并渲染至 OLED 屏幕（叠加冷热点标记与状态栏）}@*)
+~ (*@\rhash@*) vio_test --osd --check-timing --fit aspect
+
+(*@\textcolor{teal!65!black}{\# 3. 无屏后台采集 100 帧，校验前 4 行参数包并输出 JSON 统计}@*)
+~ (*@\rhash@*) vio_test --no-dsi -n 100 --check-timing --hexdump-param 64 --json
+\end{lstlisting}
+
+\subsubsection{硬件视频编解码}
+
+\text{X2000H} 内置两套硬件视频编解码器（挂载于 \text{300 MHz AHB0} 总线），均静态编入内核，共享设备树保留内存 \code{0x04000000..0x057BFFFF}（\text{23.75 MiB}）作为连续 \text{DMA} 缓冲池：
+
+\begin{itemize}
+    \item \textbf{\biosui{Helix} 硬件编码器（\biosui{/dev/video1}，\biosui{13200000.helix}）}：标准 \text{V4L2 M2M} 接口，支持 \text{160x120..2560x2048}（\text{16} 像素对齐）的 \text{H.264} 与 \text{JPEG} 编码（最高 \text{1080p@30fps}，不支持 \text{H.265}）。内核启用 \texttt{CONFIG\_INGENIC\_\allowbreak HELIX\_H264E\_\allowbreak RC\_IN\_KERNEL=y}，在内核态直接完成码率控制，无需外部用户态码控守护进程。
+    \item \textbf{\biosui{Felix} 硬件解码器（\biosui{/dev/video2}，\biosui{13300000.felix}）}：标准 \text{V4L2 M2M} \text{H.264} 硬件解码器，输出 \code{NV12 / NV21 / JZ420B}。
+    \item \textbf{零拷贝与双核缓存适配}：板级内核已修正 \code{helix} 码流头非缓存写入（\code{CKSEG1ADDR}）、\code{USERPTR} 平面尺寸检查及页内非对齐偏移（\code{+ offset}，可直接跳过红外帧前 \text{4} 行参数区编码），并将 \code{CAPTURE} 输出缓冲按非缓存方式映射至用户态，避免进程跨核迁移读到陈旧缓存行。
+\end{itemize}
+
+\subsubsection{物理按键}
+
+\code{WIFI} 子板配备 \text{4} 颗低有效轻触按键（\code{SW1..SW4}），由内建扩展版 \code{gpio_keys} 驱动注册为 \code{/dev/input/event0}：
+
+\begin{enumerate}
+    \item \textbf{\biosui{SW1}（\biosui{UP}，\biosui{PB28}，\biosui{KEY\_UP=103}）}：\text{3.3V} 上拉；冷启动按住进入 \text{U-Boot} 命令行。
+    \item \textbf{\biosui{SW3}（\biosui{DOWN}，\biosui{PB29}，\biosui{KEY\_DOWN=108}）}：\text{3.3V} 上拉；冷启动与 \code{SW1} 组合按住进入 \text{Mini-BIOS}。
+    \item \textbf{\biosui{SW2}（\biosui{MENU}，\biosui{PE25 / BOOT\_SEL0}，\biosui{KEY\_MENU=139}）}：经 \code{Q8/Q3} 双 \text{N-MOS} 输入；上电前按住进入 \text{USB Burn} 烧录，\text{U-Boot} 阶段按下唤起 \text{Mini-BIOS}，\text{Linux} 下作为菜单键。
+    \item \textbf{\biosui{SW4}（\biosui{POWER}，\biosui{PE31 / RTC\_WKUP\_N}，\biosui{KEY\_POWER=116}）}：按下导通 \text{P-MOS Q1} 启动主电源并拉低 \code{PE31}；芯片上电后拉高 \code{RTC_PWRON}（球号 \code{F3}）实现全机电源自锁存（长按开机滤波 \code{RTC_HWFCR=1000ms}）。
+\end{enumerate}
+
+内核 \code{gpio_keys.c} 支持可配置长按连发（默认 \text{1000 ms} 触发 \code{value=2}，每 \text{100 ms} 连发，组合键按下时自动抑制连发）以及 \textbf{\text{10s + 3s} 两级强制关机}：连续按住 \code{SW4} 满 \text{10 s}（\code{power_force_off_ms}）触发 \text{Stage 1} 执行 \code{ksys_sync() + kernel_power_off()}；若 \text{3 s} 内未能完成正常关机，\text{Stage 2} 由实时线程直接调用 \code{jz_hibernate()} 断电。断电前 \code{reset.c} 会轮询等待 \code{PE31} 松开并稳定高电平 \text{50 ms}（最长等待 \text{15 s}），防止尚未松手再次触发低电平开机（时序见图~\ref{fig:pwr_key_x2000}，属性节点见表~\ref{tab:gpio_keys_sysfs}）。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    trklabel/.style={font=\scriptsize\bfseries\heiti, align=right, anchor=east},
+    stagebox/.style={draw, rounded corners=2pt, thick, align=center, inner xsep=3pt, inner ysep=2pt}
+]
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 7.25);
+    \draw[black!60, thick, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 7.25);
+    \node[font=\footnotesize\bfseries\heiti] at (9.20, 6.92) {\text{X2000H} 电源键（\texttt{SW4 / PE31}）长按连发、两级强制关机与松手断电时序图};
+
+    \foreach \x/\lbl in {3.60/{$t=0\text{ s}$\\按下 \texttt{SW4}}, 5.45/{$<1.0\text{ s}$\\短按抬起}, 7.25/{$t=1.0\text{ s}$\\长按连发}, 10.35/{$t=10.0\text{ s}$\\Stage 1 关机}, 12.85/{$t=13.0\text{ s}$\\Stage 2 强关}, 15.15/{松开 \texttt{SW4}\\稳定 50ms}, 17.25/{拉低 \texttt{F3}\\RTC 断电}} {
+        \draw[black!25, dashed] (\x, 0.52) -- (\x, 6.08);
+        \node[font=\tiny\bfseries, align=center, text=black!80] at (\x, 6.40) {\lbl};
+    }
+
+    \draw[->, thick, black!80] (3.25, 0.42) -- (18.05, 0.42) node[right=1pt, font=\tiny\bfseries] {$t$};
+    \node[fill=gray!4, inner sep=1pt, font=\scriptsize\bfseries] at (9.60, 0.42) {//};
+    \node[fill=gray!4, inner sep=1pt, font=\scriptsize\bfseries] at (14.05, 0.42) {//};
+
+    % Track 1: PE31 / WKUP_N
+    \node[trklabel] at (3.12, 5.52) {\texttt{PE31 (WKUP\_N)}\\{\tiny\normalfont (GPIO 159, 低有效)}};
+    \draw[very thick, blue!75!black] (3.25, 5.80) -- (3.60, 5.80) -- (3.60, 5.22) -- (9.40, 5.22);
+    \draw[very thick, blue!75!black, dotted] (9.40, 5.22) -- (9.80, 5.22);
+    \draw[very thick, blue!75!black] (9.80, 5.22) -- (15.15, 5.22) -- (15.15, 5.80) -- (17.90, 5.80);
+    \draw[thick, teal!75!black, dashed] (5.45, 5.22) -- (5.45, 5.80) -- (6.65, 5.80);
+    \node[font=\tiny, text=blue!80!black] at (3.42, 5.94) {\texttt{1}};
+    \node[font=\tiny, text=blue!80!black] at (4.52, 5.42) {\texttt{0}（IRQ 83）};
+    \node[font=\tiny, text=teal!75!black] at (6.05, 5.94) {短按释放};
+    \node[font=\tiny, text=red!75!black] at (12.45, 5.42) {按住期间 \texttt{Q1} 维持导通，断电前需等待松开};
+
+    % Track 2: /dev/input/event0
+    \node[trklabel] at (3.12, 4.24) {\texttt{/dev/input/event0}\\{\tiny\normalfont (\texttt{KEY\_POWER = 116})}};
+    \draw[black!40] (3.25, 3.98) -- (17.90, 3.98);
+    \draw[very thick, green!55!black, ->] (3.60, 3.98) -- (3.60, 4.60);
+    \node[font=\tiny\bfseries, text=green!50!black, right=1pt] at (3.60, 4.48) {\texttt{val=1}};
+    \draw[thick, teal!75!black, dashed, ->] (5.45, 3.98) -- (5.45, 4.55);
+    \node[font=\tiny, text=teal!75!black, right=1pt] at (5.45, 4.42) {\texttt{val=0}};
+    \foreach \rx in {7.25, 7.75, 8.25, 8.75, 9.25} {
+        \draw[very thick, orange!85!black, ->] (\rx, 3.98) -- (\rx, 4.58);
+    }
+    \node[font=\tiny\bfseries, fill=orange!12, draw=orange!70!black, rounded corners=1pt, inner sep=1.5pt] at (8.25, 4.82) {\texttt{1000ms} 起每 \texttt{100ms} 连发 \texttt{val=2}};
+    \node[font=\tiny, text=black!65] at (11.60, 4.24) {\texttt{10.0s} 停止连发};
+
+    % Track 3: Kernel Two-Stage Force Poweroff
+    \node[trklabel] at (3.12, 2.78) {内核两级强制关机\\{\tiny\normalfont (\texttt{gpio\_keys.c})}};
+    \node[stagebox, fill=gray!10, draw=black!40, text width=6.05cm, minimum height=0.84cm] at (6.80, 2.78) {
+        常规短按与 1s 长按交由应用层处理正常关机
+    };
+    \node[stagebox, fill=orange!15, draw=orange!80!black, text width=2.05cm, minimum height=0.90cm] (st1) at (11.55, 2.78) {
+        \textbf{Stage 1 (\texttt{10s})}\\
+        {\tiny \texttt{ksys\_sync()}}\\
+        {\tiny \texttt{power\_off()}}
+    };
+    \node[stagebox, fill=red!14, draw=red!75!black, text width=1.80cm, minimum height=0.90cm] (st2) at (13.95, 2.78) {
+        \textbf{Stage 2 (\texttt{+3s})}\\
+        {\tiny RT-FIFO 线程}\\
+        {\tiny 强制休眠断电}
+    };
+    \draw[->, thick, red!75!black] (st1.east) -- (st2.west);
+
+    % Track 4: reset.c Anti-Bounce & RTC Hibernate
+    \node[trklabel] at (3.12, 1.32) {\texttt{reset.c} 与断电\\{\tiny\normalfont (\texttt{jz\_hibernate})}};
+    \node[stagebox, fill=blue!8, draw=blue!60!black, text width=6.05cm, minimum height=0.82cm] at (6.80, 1.32) {
+        \texttt{RTC\_PWRON (F3) = 1} 维持主电源锁存（唤醒滤波 \texttt{1000ms}）
+    };
+    \node[stagebox, fill=purple!10, draw=purple!70!black, text width=4.10cm, minimum height=0.86cm] (waitrel) at (12.65, 1.32) {
+        \textbf{停用看门狗并等待 \texttt{PE31} 松手}\\
+        {\tiny 检测高电平稳定 \texttt{50ms}（上限 \texttt{15s}）}
+    };
+    \node[stagebox, fill=red!18, draw=red!80!black, text width=2.05cm, minimum height=0.86cm] (rtccut) at (16.55, 1.32) {
+        \textbf{RTC Hibernate}\\
+        {\tiny \texttt{F3=0} 切断主电}\\
+        {\tiny 待机约 \texttt{15uA}}
+    };
+    \draw[->, thick, purple!75!black] (waitrel.east) -- (rtccut.west);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H} 电源键（\texttt{SW4 / PE31}）长按、两级强制关机与防回弹断电时序图}
+\label{fig:pwr_key_x2000}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{\texttt{/sys/devices/platform/gpio\_keys/} 属性节点表}
+\label{tab:gpio_keys_sysfs}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l c c Y@{}}
+\toprule
+\textbf{\textrm{属性节点}} & \textbf{权限} & \textbf{默认值} & \textbf{功能说明} \\
+\midrule
+event\_dev / key\_state / status & \texttt{RO} & \texttt{/dev/input/event0} & 输入设备路径、4 键实时按下位掩码与参数/中断计数快照。 \\
+\rowsep
+long\_press\_ms / power\_long\_press\_ms & \texttt{RW} & \texttt{1000} ms & 普通键与电源键触发 \texttt{value=2} 长按连发的时间阈值。 \\
+\rowsep
+power\_force\_off\_ms & \texttt{RW} & \texttt{10000} ms & 电源键内核强制断电时间阈值（\texttt{0} 为关闭，范围 \texttt{3000..60000} ms）。 \\
+\rowsep
+rep\_period\_ms / autorepeat & \texttt{RW} & \texttt{100} ms / \texttt{1} & 长按连发周期与总开关。 \\
+\rowsep
+debounce\_ms & \texttt{RW} & \texttt{20} ms & 按键软件消抖时间。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 查看按键状态、运行 btn\_test 自检或使用 evtest --btn 监听原始按键事件}@*)
+~ (*@\rhash@*) cat /sys/devices/platform/gpio_keys/status
+~ (*@\rhash@*) btn_test --selftest
+~ (*@\rhash@*) evtest --btn
+\end{lstlisting}
+
+\subsubsection{电源管理}
+
+单板采用 \text{TI BQ25798} 升降压充放电管理芯片（内建驱动 \code{bq25798_charger.c}），配合 \text{X2000H} 片内 \text{10-bit SADC} 实现双路 \text{2S} 锂电池电压采样（板载无独立电量计或外置 \text{PMIC} 芯片）。
+
+\paragraph{1. 供电拓扑、控制总线与 \text{SADC} 通道分配}
+
+\begin{itemize}
+    \item \textbf{三源输入与控制引脚}：支持 \text{USB Type-C}（\code{VAC1}）、外置 \text{2S 18650} 电池仓 \code{CON9}（\code{VAC2}，经 \code{ACDRV2} 防反充，默认不向内置电池充电）及内置 \text{2S 16340} 电池 \code{CON8}（\code{VBAT}，经 \code{Q9}，满充电压 \text{8.40 V}、\code{VSYSMIN=7.00 V}）。主控通过软件 \code{i2c-6}（\code{PC10 SDA / PC11 SCL}，地址 \code{0x6B}）通信，中断脚 \code{/INT=PC12}，充电使能脚 \code{/CE=PC14}，船运控制脚 \code{QON=PC04}。
+    \item \textbf{双路电池电压采样}：外部分压电阻为 $402\ \text{k}\Omega / 100\ \text{k}\Omega$（分压比 \text{5.02}，参考电压 \text{1800 mV}）。\code{SADC_AUX1}（球号 \code{V1}，通道 \text{1}）采样内置 \text{2S 16340} 电池（\code{BAT_IN}），\code{SADC_AUX0}（球号 \code{T3}，通道 \text{0}）采样外置 \text{2S 18650} 电池（\code{VBAT_OUT}）。注：早期硬件沟通表中两通道记录相反，软件开发以主板原理图与实板连线为准。
+    \item \textbf{\text{750 kHz} 开关频率与输入过压阈值}：\text{SPL} 启动初期写 \code{REG10=0xA8} 将 \code{VAC_OVP} 从上电默认 \text{7.0 V} 切换至 \text{12 V}（台架电源接 \code{CON9} 冷启动需设为 $< 6.7\ \text{V}$）；内核驱动强制置位 \code{REG13[5]=1} 工作于 \text{750 kHz} 以匹配板载 $2.2\ \mu\text{H}$ 功率电感，并在 \text{1 Hz} 轮询中维持该配置。
+\end{itemize}
+
+\paragraph{2. 动态限流、电量估算与用户态接口}
+
+驱动联动 \text{USB OTG} 枚举状态动态调整输入限流：初插未枚举阶段有内电限流 \text{500 mA}（无内电放宽至 \text{1000 mA}），枚举完成满 \text{5 s} 升至 \text{1000 mA}，识别为独立充电器升至 \text{1600 mA}（初插前 \text{1.5 s} 暂停充电以保障 \text{USB} 稳定枚举）。电量按内外电池独立开路电压（\text{OCV}）补偿内阻与软库仑积分计算，以 \text{5\%} 步进输出；关机时关闭芯片内置 \text{ADC}（\code{REG2E=0x00}）将静态电流降至约 $15\ \mu\text{A}$。常用接口见表~\ref{tab:bq25798_sysfs}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{/sys/devices/platform/bq25798/} 核心属性与设备接口表}
+\label{tab:bq25798_sysfs}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.35cm} c Y@{}}
+\toprule
+\textbf{\textrm{属性 / 节点}} & \textbf{权限} & \textbf{功能说明} \\
+\midrule
+status & \texttt{RO} & 汇总输出供电模式、当前电源、电量、各通道电压电流、\texttt{SADC AUX0/1} 与关键寄存器。 \\
+\rowsep
+capacity / voltage\_mv / active\_source & \texttt{RO} & 聚合电量（\texttt{0..100}，\text{5\%} 步进）、端电压（mV）与当前供电来源。 \\
+\rowsep
+int\_bat\_* / ext\_bat\_* & \texttt{RO/RW} & 内外双电池在位状态、电压、补偿 \text{OCV}、电量及内置电池容量（默认 \text{650 mAh}）。 \\
+\rowsep
+sadc\_aux0/1\_mv, sadc\_aux0/1\_raw & \texttt{RO} & \text{SADC} 分压换算电压与原始采样值（\texttt{aux1} 为内置 \text{16340}，\texttt{aux0} 为外置 \text{18650}）。 \\
+\rowsep
+power\_source / capacity\_policy & \texttt{RW} & 供电仲裁（\texttt{auto/usb/ext/int}）与电量显示策略（默认 \texttt{prefer\_ext}）。 \\
+\rowsep
+charge\_enable / ext\_charge\_int\_en & \texttt{RW} & 内置电池充电开关（控制 \texttt{PC14}）与外置电池反充内置电池开关（默认 \texttt{0}）。 \\
+\rowsep
+charge\_current\_ma / ship\_mode & \texttt{RW} & 充电电流设定（\texttt{100..1500} mA，默认 \texttt{450}）与船运断电模式开关。 \\
+\rowsep
+/dev/charge\_status & \texttt{poll/read} & 供电与充电状态变更阻塞通知字符设备。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 查看 BQ25798 状态快照，或使用 bat\_test 进行单帧查询、自检与 SADC 采样}@*)
+~ (*@\rhash@*) cat /sys/devices/platform/bq25798/status
+~ (*@\rhash@*) bat_test -1
+~ (*@\rhash@*) bat_test -t
+~ (*@\rhash@*) bat_test -a -n 5
+\end{lstlisting}
+
+\subsubsection{姿态传感器}
+
+\code{CNT_VA} 转接板搭载 \text{ICM-20948} 九轴姿态传感器（内置 \text{AK09916} 三轴磁力计），连接于硬件 \code{i2c-5}（\code{PC27 SCL / PC28 SDA}，\text{400 kHz}，从机地址 \code{0x68}），数据就绪中断脚 \code{INT1} 接 \code{PE05}（\text{1.8V} 域，下降沿触发），片内辅助 \text{I2C} 自动轮询 \code{AK09916}（\code{0x0C}）。驱动（\code{CONFIG_ICM20948=y}）未采用 \text{Linux IIO} 子系统，而是注册字符设备 \code{/dev/icm20948}（支持 \code{read/poll} 与 \text{18} 条 \code{ioctl}）及 \text{Sysfs} 属性目录（本板无气压计，命令号 \text{5/6} 返回 \code{-ENODEV}），接口汇总见表~\ref{tab:icm20948_sysfs}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{/sys/devices/platform/icm20948/} 属性与 \texttt{/dev/icm20948} 接口表}
+\label{tab:icm20948_sysfs}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.30cm} c Y@{}}
+\toprule
+\textbf{\textrm{Sysfs 属性 / ioctl 命令}} & \textbf{权限/范围} & \textbf{功能说明} \\
+\midrule
+status & \texttt{RO} & 输出芯片与磁力计在位状态、采样率、量程、中断计数及九轴/温度实时读数。 \\
+\rowsep
+accel / gyro / mag / temperature & \texttt{RO} & 读取三轴 \text{16-bit} 原始值（\texttt{"x y z"}）与片内温度（毫摄氏度）。 \\
+\rowsep
+sample\_rate\_hz / irq\_enable & \texttt{RW} & 采样率（\texttt{0}=按需，\texttt{5..500 Hz}，默认 \texttt{10}）与 \texttt{PE05} 中断使能开关。 \\
+\rowsep
+accel\_fs / gyro\_fs / mag\_mode / sleep & \texttt{RW} & 加速度量程（默认 \texttt{2g}）、陀螺量程（默认 \texttt{1000dps}）、磁力计模式与休眠开关。 \\
+\rowsep
+dmp\_firmware / dmp\_enable / fifo\_count & \texttt{WO/RW/RO} & 片内 \text{16 KiB DMP} 固件写入、使能控制与硬件 \text{FIFO} 字节计数。 \\
+\rowsep
+ioctl 'I' 1..18 & \texttt{ioctl} & \texttt{1..8} 为单项数据读取与磁力计配置；\texttt{9..18} 为九轴原子读取（\texttt{GET\_ALL=9}）、参数配置及 \text{DMP/FIFO} 访问。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 查看传感器快照、执行自检，或以 50Hz 校准陀螺零偏并输出 100 帧姿态角}@*)
+~ (*@\rhash@*) cat /sys/devices/platform/icm20948/status
+~ (*@\rhash@*) icm20948_test -t
+~ (*@\rhash@*) icm20948_test -r 50 -c -s -n 100
+\end{lstlisting}
+
+\subsubsection{\text{RTC} 与看门狗}
+
+\begin{enumerate}
+    \item \textbf{实时时钟 \biosui{rtc-ingenic}（\biosui{/dev/rtc0}，\biosui{10003000.rtc}）}：外接 \text{32.768 kHz} 晶振与纽扣电池 \code{BT1} 维持掉电走时，并在掉电保持寄存器 \code{RTC_HSPR}（\code{0x34}，带 \text{CRC8} 校验）中保存时区偏移（\text{-720..+840} 分钟），同时在 \code{/sys/devices/platform/hisi_rtc/} 导出兼容属性。\code{/usr/bin/rtc_test} 支持读写时间、设置时区（同步更新 \code{/etc/TZ}）及经 \text{USB RNDIS} 或 \text{NTP} 自动对时。
+    \item \textbf{硬件看门狗 \biosui{ingenic\_wdt}（\biosui{/dev/watchdog}，\biosui{10002000.watchdog}）}：默认超时 \text{45 s}，内核启用 \texttt{CONFIG\_WATCHDOG\_\allowbreak HANDLE\_BOOT\_ENABLED=y}。启动时自动识别 \text{U-Boot} 已开启的硬件看门狗并由内核暂代喂狗，避免挂载自检阶段超时复位，随后由 \code{S30ota} 移交用户态 \code{watchdog -t 10 -T 45} 进程。
+    \item \textbf{硬件真随机数 \biosui{ingenic-rng}（\biosui{/dev/hwrng}，\biosui{10072000.dtrng}）}：配置 \code{quality=512}，开机后由 \code{khwrngd} 向内核熵池注入硬件随机熵，配合 \code{S90haveged} 为密钥生成与加密通信提供熵源。
+\end{enumerate}
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 读取 RTC 状态、自动网络对时、设置东八区时间及硬件自检}@*)
+~ (*@\rhash@*) rtc_test -r
+~ (*@\rhash@*) rtc_test -a
+~ (*@\rhash@*) rtc_test -z 480 -S "2026-12-14 02:00:00"
+~ (*@\rhash@*) rtc_test -t
+\end{lstlisting}
+
+\subsubsection{\text{RMEM} 与缓存同步}
+
+\paragraph{1. \biosui{/dev/rmem\_manager} \text{64 MiB} 媒体内存池}
+
+低端内存末尾的 \text{64 MiB}（物理地址 \code{0x0C000000..0x0FFFFFFF}，位于 \text{MIPS KSEG0} 直接映射区）由内核参数 \code{rmem=64M@0xc000000} 预留给内建驱动 \code{rmem_manager} 独立管理，供 \code{jzfb}、\code{VIC0} 与 \code{soc_rotator} 分配连续物理内存。用户态通过 \code{/dev/rmem_manager} 调用 \code{CMD_RMEM_ALLOC('R',120)}、\code{CMD_RMEM_FREE('R',121)} 分配释放内存（默认 \code{mmap} 为可缓存映射，带 \code{O_DSYNC} 打开为非缓存映射），并通过 \code{CMD_RMEM_CACHE('W',122)} 或 \code{CMD_RMEM_RECT_CACHE('W',123)} 执行缓存同步。
+
+\paragraph{2. 双核非包容 \text{L1D Cache} 分块同步机制}
+
+\text{X2000H} 双核各具独立的 \text{32 KiB L1D Cache}（非包容结构，无硬件跨核 \text{L1D} 一致性维护），共享 \text{512 KiB L2 Cache}。原厂 \text{MIPS} 缓存维护函数在同步区间 $\ge 32\ \text{KiB}$ 时会退化为本地单核全刷操作，既可能用脏行覆盖外设刚写入的图像，也会遗漏另一核心的旧缓存行。为此，内核在 \code{rmem_dev.c}、\code{jzfb.c} 与 \code{vic_channel_mem.c} 中统一采用 \text{16 KiB} 分块双核同步：先通过 \code{on_each_cpu} 在双核执行 \text{L1D} 回写或失效，再按 \text{16 KiB} 步进维护共享 \text{L2}（\code{DEV_TO_MEM} 方向在末尾追加二次双核失效以清除投机预取行）。\textbf{应用开发约束}：使用可缓存映射读写 \code{RMEM} 或 \code{SRDMA} 帧缓冲前后，需调用 \code{CMD_RMEM_CACHE} 或 \code{CMD_sync_cache}。
+
+\paragraph{3. \text{DDR} 硬件带宽采样}
+
+\text{X2000H} 采用 \text{16-bit LPDDR3-1500}（理论峰值 \text{3.0 GB/s}）。内核提供 \texttt{/sys/kernel/\allowbreak debug/ddr/} 硬件带宽计数器，可同时观测 \text{4} 个主控通道（\code{0=gmac&msc}、\code{1=vpu&isp}、\code{3=dpu&cim}、\code{5=ahb2&apb}、\code{6=cpu}）：
+
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) echo "0:1:3:6" > /sys/kernel/debug/ddr/monitors
+~ (*@\rhash@*) echo 1 > /sys/kernel/debug/ddr/run && sleep 2 && echo 0 > /sys/kernel/debug/ddr/run
+~ (*@\rhash@*) cat /sys/kernel/debug/ddr/monitors
+\end{lstlisting}
+
+\subsubsection{板级外设汇总}
+
+表~\ref{tab:board_peripherals_summary}汇总全板各外设子系统的启用状态与硬件边界，表~\ref{tab:cli_tools_index}列出预装在 \code{/usr/bin/}（同时软链于 \code{/root/test/}）的板级测试与维护工具。
+
+\begin{table}[H]
+\centering
+\caption{\text{X2000H Mini-Lite} 板级外设状态汇总表}
+\label{tab:board_peripherals_summary}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.16}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.90cm} c >{\raggedright\arraybackslash}p{3.95cm} Y@{}}
+\toprule
+\textbf{子系统 / 器件} & \textbf{状态} & \textbf{总线 / 引脚 / 驱动形态} & \textbf{配置与边界说明} \\
+\midrule
+64 GB eMMC (\texttt{C9A61}) & 已启用 & \texttt{MSC0} (\texttt{PD17..26}, 8-bit 1.8V HS200, \texttt{=y}) & 15 分区 GPT，\texttt{ext4 rw,noatime} 挂载；未焊 SPI-NAND（\texttt{SFC} 禁用）。 \\
+\rowsep
+\texttt{SY049WDM01} OLED & 已启用 & 2-Lane DSI + \texttt{I2C1(0x4E/0x3E)} + \texttt{PE22} (\texttt{=y}) & \texttt{jzfb} \texttt{/dev/fb0..2} + SRDMA \texttt{/dev/fb3}，默认 \texttt{960p50}。 \\
+\rowsep
+\texttt{Planck640} DVP & 已启用 & \texttt{VIC0} (\texttt{PA00..14} 1.8V, 2 \texttt{.ko}) & 旁路 ISP 直通 \texttt{/dev/vic0}（640$\times$516 NV12），执行 \texttt{S10ko load-media} 加载。 \\
+\rowsep
+\texttt{Helix} / \texttt{Felix} VPU & 已启用 & AHB0 300 MHz (\texttt{/dev/video1,2}, \texttt{=y}) & H.264/JPEG 硬件编码（内核码控）+ H.264 硬件解码；无 H.265 与 GPU。 \\
+\rowsep
+USB 2.0 Gadget & 已启用 & \texttt{13500000.otg} 外设 DDMA (\texttt{=y}) & 8 IN / 5 大 IN 端点上限；默认 \texttt{rndis\_uvc}（\texttt{192.168.8.168} + 960p UVC）。 \\
+\rowsep
+\texttt{AIC8800D80} WiFi & 已启用 & \texttt{MSC1} (\texttt{PD08..13}) + \texttt{PB01/PE02} (2 \texttt{.ko}) & 2.4G/5G 双频 WiFi 6，默认 0V 断电；蓝牙功能已禁用。 \\
+\rowsep
+\texttt{BQ25798} + SADC & 已启用 & 软 \texttt{i2c-6(PC10/11)} + \texttt{AUX0/1} (\texttt{=y}) & \texttt{AUX1} 接内置 16340，\texttt{AUX0} 接外置 18650，\texttt{/CE=PC14}。 \\
+\rowsep
+\texttt{ICM-20948} IMU & 已启用 & \texttt{I2C5(PC27/28, 0x68)} + \texttt{PE05} (\texttt{=y}) & 字符设备 \texttt{/dev/icm20948}，内挂 AK09916 磁力计；无气压计。 \\
+\rowsep
+按键 / RTC / WDT / TRNG & 已启用 & \texttt{PB28/29/PE25/31}、片内控制器 (\texttt{=y}) & 10s+3s 强制关机；\texttt{RTC\_HSPR} 时区保持；45s 看门狗；硬件真随机数。 \\
+\rowsep
+电平与烧写保护 & 已锁定 & \texttt{PC00=1} (\texttt{1.8V})、\texttt{PE23=1} (\texttt{EFUSE\_N}) & 固定锁定 \texttt{AVDEFUSE=0V}，请勿开启 \texttt{UTILS\_RTC32K}。 \\
+\rowsep
+预留控制接口 & 预留 & \texttt{UART9}(\texttt{PB30/31})、\texttt{PC05}、\texttt{PC20} & \texttt{UART9} 接激光测距；\texttt{PC05} 激光使能默认拉低；\texttt{PC20} 接指示灯 \texttt{D8}。 \\
+\rowsep
+\texttt{MS1836S} & 默认断电 & \texttt{PC07=0}、\texttt{PB00/07=0} & 为转接板预留器件，X2000H 无 HDMI 输出，默认保持断电。 \\
+\rowsep
+音频 / SPI / PWM / MAC & 已禁用 & 设备树 \texttt{disabled} & 板载无声卡、以太网 PHY 与外部 SPI/PWM 外设。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{\texttt{configs/module\_test/} 板级测试与系统工具速查表}
+\label{tab:cli_tools_index}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l >{\raggedright\arraybackslash}p{4.10cm} Y@{}}
+\toprule
+\textbf{\textrm{工具名}} & \textbf{功能定位} & \textbf{常用命令示例} \\
+\midrule
+bat\_test & 充电芯片与双路电池监测 & \texttt{bat\_test -1} / \texttt{-t} / \texttt{-a -n 5} / \texttt{-c 0} \\
+\rowsep
+btn\_test & 按键参数配置与手势检测 & \texttt{btn\_test --selftest} / \texttt{-t 15} \\
+\rowsep
+dsi\_test & OLED 模式切换、图样与诊断 & \texttt{dsi\_test -S} / \texttt{-m 960p50 --logo --keep} \\
+\rowsep
+evtest & 输入子系统原始事件监听 & \texttt{evtest --btn} / \texttt{--query /dev/input/event0 EV\_KEY KEY\_POWER} \\
+\rowsep
+icm20948\_test & 九轴采集、零偏校准与姿态解算 & \texttt{icm20948\_test -t} / \texttt{-r 50 -c -s -n 100} \\
+\rowsep
+rtc\_test & RTC 读写、时区设置与自动校时 & \texttt{rtc\_test -r} / \texttt{-a} / \texttt{-z 480} / \texttt{-t} \\
+\rowsep
+uart\_listen & 串口十六进制监听与全双工透传 & \texttt{uart\_listen -F -q \&} / \texttt{-L} / \texttt{-d /dev/ttyS2 -a} / \texttt{-K} \\
+\rowsep
+uvc\_test / uvc\_ctl & 960p UVC 硬件编码推流与切源 & \texttt{uvc\_test -S} / \texttt{uvc\_ctl source pattern:colorbar} \\
+\rowsep
+vio\_test & 红外 DVP 采集、参数校验与显控 & \texttt{vio\_test --osd --check-timing} / \texttt{--no-dsi -n 100 --json} \\
+\rowsep
+xota & 三域 A/B 升级与引导/Logo 刷写 & \texttt{xota --status} / \texttt{--upgrade} / \texttt{--logo} / \texttt{--uboot} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\newpage
+% -------------------------------------------------------------------------------------
+% Section 3 : 分区布局与 OTA 升级
+% -------------------------------------------------------------------------------------
+
+\section{分区布局与 OTA 升级}
+\label{sec:emmc_xota}
+
+\subsection{\text{eMMC} 分区与内存布局}
+
+板载 \text{64 GB eMMC}（型号 \code{FEMDNN064G-C9A61}，物理容量 \text{58.29 GiB}，共 \text{122,224,640} 个 \text{512 B} 扇区）按标准 \text{UEFI GPT} 划分为 \text{15} 个连续分区（\code{p1..p15}），对系统、应用（双 \text{256 MiB}）与资源（双 \text{256 MiB}）采用三域组合式 \text{A/B} 冗余设计，并划分独立的 \text{1024 MiB} \code{refactory} 出厂恢复分区。分区定义文件位于 \texttt{configs/uboot/x2000\_minilite/\allowbreak board/ingenic/x2000\_base/\allowbreak mb\_tsin01/partitions.tab}，其中 \code{p2..p15} 均按 \text{8 MiB} 边界对齐，编译期逻辑盘大小设为 \code{disk_size = 59000m}（预留约 \text{688 MiB} 余量以兼容不同批次颗粒容量差异），首次启动时由 \code{S20mount} 将备份 \text{GPT} 迁移至物理盘尾。各域与公共分区职责如下：
+
+\begin{enumerate}
+    \item \textbf{\text{System} 域（\biosui{kernel + rootfs} 成对绑定）}：外置驱动模块（\code{/module_driver/*.ko}）与内核存在 \code{vermagic} 版本对应关系，因此 \code{p5 kernel_a + p7 rootfs_a} 组成 \text{System A}，\code{p6 kernel_b + p8 rootfs_b} 组成 \text{System B}，由 \text{U-Boot} \code{ab_boot} 成对预检与切换。
+    \item \textbf{\text{App} 域（\biosui{p9 app\_a / p10 app\_b}，双 \text{256 MiB}）}：业务应用独立选槽域，由 \code{S20mount} 查询 \code{xota --get-dev app} 挂载至 \code{/app}，首次挂载自动扩容至 \text{256 MiB}。
+    \item \textbf{\text{Resource} 域（\biosui{p11 resource\_a / p12 resource\_b}，双 \text{256 MiB}）}：静态资源与算法模型独立选槽域，由 \code{S20mount} 查询 \code{xota --get-dev res} 挂载至 \code{/resource}。
+    \item \textbf{\text{Manufacturer} 分区（\biosui{p13}，\text{16 MiB}）}：挂载于 \code{/manufacturer}，保存 \text{SSH} 主机密钥、随机种子、序列号与标定参数；在线升级与离线恢复流程均跳过该分区。
+    \item \textbf{\text{Refactory} 分区（\biosui{p14}，\text{1024 MiB}）}：存放出厂恢复镜像与 \code{/recovery.manifest} 清单，正常运行期默认不挂载，供 \text{U-Boot Mini-BIOS} 执行离线恢复。
+    \item \textbf{\text{Userdata} 分区（\biosui{p15}，\text{56624 MiB / 55.30 GiB}）}：出厂不预烧镜像，首次启动确认首部为空白后自动格式化为 \code{ext4}（卷标 \code{MINI_DATA}），挂载于 \code{/userdata}。
+\end{enumerate}
+
+三域独立记录激活槽位，运行期可按需组合（例如 \code{System A + App B + Resource A}）。在内存映射方面，\text{X2000H} 合封 \text{512 MiB LPDDR3}，由 \text{SPL} 通过交接区 \code{0x80000800}（魔数 \code{"X2HO"}）向 \text{U-Boot} 和内核传递三段式参数：\code{mem=192M@0x0}（低端 \text{Normal} 区，设备树从中静态保留 \text{16 MiB CMA}、\text{23.75 MiB VPU} 共享 \text{DMA} 池 \code{0x04000000..0x057BFFFF} 以及 \text{256 KiB ramoops} 崩溃转储区 \code{0x057C0000..0x057FFFFF}）、\code{rmem=64M@0xc000000}（\code{/dev/rmem_manager} 专用媒体池），以及跨过 \text{512 MiB MMIO} 外设地址空洞后的 \code{mem=256M@0x30000000}（\text{HighMem} 高端内存区）。\text{eMMC} 分区拓扑与物理内存映射如图~\ref{fig:emmc_ddr_x2000} 所示，各分区精确偏移与容量见表~\ref{tab:emmc_15_partitions}。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    hdr/.style={font=\footnotesize\bfseries\heiti, text=black!90},
+    domhdr/.style={font=\scriptsize\bfseries, inner sep=1pt},
+    pbox/.style={draw=black!70, rounded corners=1.5pt, thick, align=center, inner xsep=3pt, inner ysep=2.8pt}
+]
+    % ==================== Left Column: 64 GB eMMC 15-Partition GPT Layout ====================
+    \node[hdr] (lhdr) at (4.90, 0.0) {64 GB eMMC 15 分区 GPT 布局（8 MiB 对齐）};
+
+    \node[pbox, fill=red!8, draw=red!70!black, text width=9.00cm, below=2.6mm of lhdr] (mbr) {
+        \textbf{LBA 0..33（17 KiB）}：保护 MBR（\texttt{'INGE'} @ \texttt{0x0}）+ 主 GPT 分区表（\texttt{0x200}）
+    };
+
+    % p1..p4 row
+    \node[pbox, fill=gray!14, text width=1.96cm, below=2.6mm of mbr.south west, anchor=north west] (p1) {
+        \textbf{\texttt{p1 xboot}}\\{\tiny 8175K (\texttt{0x4480})}
+    };
+    \node[pbox, fill=gray!14, text width=1.96cm, right=2.45mm of p1] (p2) {
+        \textbf{\texttt{p2 env}}\\{\tiny 8M @ 8M}
+    };
+    \node[pbox, fill=gray!14, text width=1.96cm, right=2.45mm of p2] (p3) {
+        \textbf{\texttt{p3 logo}}\\{\tiny 8M @ 16M}
+    };
+    \node[pbox, fill=yellow!20, text width=1.96cm, right=2.45mm of p3] (p4) {
+        \textbf{\texttt{p4 misc}}\\{\tiny 8M @ 24M}
+    };
+
+    % Domain 1: System
+    \node[domhdr, text=blue!80!black, below=4.5mm of mbr] (d1hdr) at (4.90, -2.02) {域 1：System 系统域（U-Boot \texttt{ab\_boot} 成对切换 $\rightarrow$ \texttt{/}）};
+    \node[pbox, fill=white, draw=blue!60!black, text width=4.12cm, below=1.8mm of d1hdr, xshift=-2.32cm] (sysa) {
+        \textbf{Slot A}：\texttt{p5 kernel\_a} (8M) + \texttt{p7 rootfs\_a} (128M)\\
+        {\tiny 偏移 32 MiB (\texttt{0x10000}) \& 48 MiB (\texttt{0x18000})}
+    };
+    \node[pbox, fill=white, draw=blue!60!black, text width=4.12cm, right=2.6mm of sysa] (sysb) {
+        \textbf{Slot B}：\texttt{p6 kernel\_b} (8M) + \texttt{p8 rootfs\_b} (128M)\\
+        {\tiny 偏移 40 MiB (\texttt{0x14000}) \& 176 MiB (\texttt{0x58000})}
+    };
+
+    % Domain 2: App
+    \node[domhdr, text=green!45!black, below=5.2mm of sysa.south east, xshift=1.3mm] (d2hdr) {域 2：App 应用域（\texttt{S20mount} 动态挂载 $\rightarrow$ \texttt{/app}）};
+    \node[pbox, fill=white, draw=green!55!black, text width=4.12cm, below=1.8mm of d2hdr, xshift=-2.32cm] (appa) {
+        \textbf{\texttt{p9 app\_a}}（256 MiB）\\{\tiny LBA \texttt{0x98000}（304 MiB 起）}
+    };
+    \node[pbox, fill=white, draw=green!55!black, text width=4.12cm, right=2.6mm of appa] (appb) {
+        \textbf{\texttt{p10 app\_b}}（256 MiB）\\{\tiny LBA \texttt{0x118000}（560 MiB 起）}
+    };
+
+    % Domain 3: Resource
+    \node[domhdr, text=orange!80!black, below=5.2mm of appa.south east, xshift=1.3mm] (d3hdr) {域 3：Resource 资源域（\texttt{S20mount} 动态挂载 $\rightarrow$ \texttt{/resource}）};
+    \node[pbox, fill=white, draw=orange!70!black, text width=4.12cm, below=1.8mm of d3hdr, xshift=-2.32cm] (resa) {
+        \textbf{\texttt{p11 resource\_a}}（256 MiB）\\{\tiny LBA \texttt{0x198000}（816 MiB 起）}
+    };
+    \node[pbox, fill=white, draw=orange!70!black, text width=4.12cm, right=2.6mm of resa] (resb) {
+        \textbf{\texttt{p12 resource\_b}}（256 MiB）\\{\tiny LBA \texttt{0x218000}（1072 MiB 起）}
+    };
+
+    % p13 + p14 row
+    \node[pbox, fill=purple!10, draw=purple!70!black, text width=2.85cm, minimum height=0.98cm, below=4.5mm of resa.south west, anchor=north west, xshift=-1.2mm] (p13) {
+        \textbf{\texttt{p13 manufacturer}}\\
+        {\tiny 16 MiB @ 1328M（标定/密钥）}
+    };
+    \node[pbox, fill=yellow!22, draw=red!70!black, text width=5.68cm, minimum height=0.98cm, right=2.5mm of p13] (p14) {
+        \textbf{\texttt{p14 refactory}（1024 MiB @ 1344M）}\\
+        {\tiny 出厂恢复镜像区（运行期默认不挂载）}
+    };
+
+    % p15 row
+    \node[pbox, fill=cyan!10, draw=cyan!65!black, text width=9.00cm, below=2.6mm of p13.south west, anchor=north west] (p15) {
+        \textbf{\texttt{p15 userdata}（56624 MiB / 55.30 GiB，2368 MiB 起）}\\
+        {\tiny 用户数据分区 \texttt{/userdata}（首启空白自动格式化 \texttt{ext4}，盘尾迁移备份 GPT）}
+    };
+
+    % ==================== Right Column: 512 MiB LPDDR3 Physical Address Map ====================
+    \node[hdr] (rhdr) at (14.45, 0.0) {X2000H 512 MiB LPDDR3 物理内存映射};
+    \node[font=\tiny\ttfamily, text=black!75, below=0.8mm of rhdr] (rcmd) {mem=192M@0x0  rmem=64M@0xc000000  mem=256M@0x30000000};
+
+    % Linux Normal Zone
+    \node[domhdr, text=blue!85!black, below=3.8mm of rcmd] (nhdr) {Linux Normal 低端内存：192 MiB（\texttt{0x00000000..0x0BFFFFFF}）};
+    \node[pbox, fill=white, draw=blue!55!black, text width=6.65cm, below=1.8mm of nhdr] (mkern) {
+        \textbf{交接区与内核}：\texttt{0x00000800} Handoff / \texttt{0x00F00000} \texttt{xImage}
+    };
+    \node[pbox, fill=cyan!12, draw=cyan!65!black, text width=6.65cm, below=2.0mm of mkern] (mcma) {
+        \textbf{CMA 连续内存池（16 MiB）}：\texttt{0x01000000..0x01FFFFFF}
+    };
+    \node[pbox, fill=orange!14, draw=orange!75!black, text width=6.65cm, below=2.0mm of mcma] (mvpu) {
+        \textbf{VPU 保留池（23.75 MiB）}\\
+        {\tiny \texttt{0x04000000..0x057BFFFF}（Helix / Felix 共享）}
+    };
+    \node[pbox, fill=red!12, draw=red!75!black, text width=6.65cm, below=2.0mm of mvpu] (moops) {
+        \textbf{ramoops 转储区（256 KiB）}\\
+        {\tiny \texttt{0x057C0000..0x057FFFFF}（4$\times$64 KiB）}
+    };
+    \node[pbox, fill=blue!6, draw=blue!45!black, text width=6.65cm, below=2.0mm of moops] (mnorm) {
+        \textbf{常规可用页帧（约 104 MiB）}：{\tiny\ttfamily 0x05800000..0x0BFFFFFF}
+    };
+
+    % RMEM, MMIO, HighMem, ZRAM
+    \node[pbox, fill=green!14, draw=green!60!black, text width=7.05cm, below=4.2mm of mnorm] (mrmem) {
+        \textbf{RMEM 媒体保留区（64 MiB）}：{\tiny\ttfamily 0x0C000000..0x0FFFFFFF}\\
+        {\tiny \texttt{/dev/rmem\_manager} 独立管理（显示 / VIC0 / 旋转），双核分块同步}
+    };
+    \node[pbox, fill=gray!18, draw=gray!70!black, dashed, text width=7.05cm, below=2.6mm of mrmem] (mmmio) {
+        \textbf{SoC MMIO 外设空洞（512 MiB）}：{\tiny\ttfamily 0x10000000..0x2FFFFFFF}
+    };
+    \node[pbox, fill=purple!10, draw=purple!70!black, text width=7.05cm, below=2.6mm of mmmio] (mhigh) {
+        \textbf{Linux HighMem 高端内存（256 MiB）}：{\tiny\ttfamily 0x30000000..0x3FFFFFFF}\\
+        {\tiny 用户态进程、页缓存与 \texttt{tmpfs} 主承载区（系统总可用约 413.8 MiB）}
+    };
+    \node[pbox, fill=teal!12, draw=teal!70!black, text width=7.05cm, below=2.6mm of mhigh] (mzram) {
+        \textbf{压缩交换区 \texttt{/dev/zram0}（\texttt{S05zram}）}\\
+        {\tiny LZ4 算法，逻辑容量 24 MiB / 物理内存上限 12 MiB}
+    };
+
+    % ==================== Background Fit Containers ====================
+    \begin{scope}[on background layer]
+        % Domain 1..3 & Linux Normal inner group boxes
+        \node[fit=(d1hdr)(sysa)(sysb), inner xsep=1.8mm, inner ysep=1.6mm, fill=blue!6, draw=blue!65!black, thick, rounded corners=2pt] (d1fit) {};
+        \node[fit=(d2hdr)(appa)(appb), inner xsep=1.8mm, inner ysep=1.6mm, fill=green!6, draw=green!55!black, thick, rounded corners=2pt] (d2fit) {};
+        \node[fit=(d3hdr)(resa)(resb), inner xsep=1.8mm, inner ysep=1.6mm, fill=orange!7, draw=orange!70!black, thick, rounded corners=2pt] (d3fit) {};
+        \node[fit=(nhdr)(mkern)(mcma)(mvpu)(moops)(mnorm), inner xsep=2.0mm, inner ysep=1.8mm, fill=blue!8, draw=blue!70!black, thick, rounded corners=2pt] (nfit) {};
+
+        % Matched Left & Right Outer Panels
+        \path let \p1=(p15.south), \p2=(mzram.south), \p3=(lhdr.north), \n1={min(\y1,\y2)-3.2mm}, \n2={\y3+2.8mm} in
+            node[fit={(0.05,\n1) (9.75,\n2)}, inner sep=0pt, fill=teal!3, draw=teal!60!black, thick, rounded corners=3pt] {}
+            node[fit={(10.55,\n1) (18.35,\n2)}, inner sep=0pt, fill=blue!3, draw=blue!60!black, thick, rounded corners=3pt] {};
+    \end{scope}
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H Mini-Lite 64 GB eMMC 15} 分区 \text{GPT} 布局与 \text{512 MiB LPDDR3} 物理内存映射图}
+\label{fig:emmc_ddr_x2000}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{\text{64 GB eMMC 15} 分区 \text{GPT} 地址、容量与用途表}
+\label{tab:emmc_15_partitions}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.14}
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily}l r >{\ttfamily}l >{\ttfamily}l Y@{}}
+\toprule
+\textbf{\textrm{分区名称}} & \textbf{容量} & \textbf{\textrm{设备节点}} & \textbf{\textrm{起始 LBA (字节偏移)}} & \textbf{挂载点与分区职责说明} \\
+\midrule
+(MBR+GPT) & 17 KiB & LBA 0..33 & 0x000000 (0) & 保护性 MBR（\texttt{'INGE'} 参数头）+ 主 GPT 分区表 \\
+\rowsep
+xboot & 8175 KiB & mmcblk0p1 & 0x000022 (17 KiB) & 裸分区：\text{SPL} + \text{U-Boot}（盘偏移 \texttt{0x4480} 为 \texttt{burned\_ddr\_id}） \\
+\rowsep
+env & 8 MiB & mmcblk0p2 & 0x004000 (8 MiB) & 裸分区：\text{U-Boot} 环境变量存储区（有效区 \text{64 KiB}） \\
+\rowsep
+logo & 8 MiB & mmcblk0p3 & 0x008000 (16 MiB) & 裸分区：\text{2 MiB 960x720 Baseline JPEG} 开机画面 \\
+\rowsep
+misc & 8 MiB & mmcblk0p4 & 0x00C000 (24 MiB) & 裸分区：三域 \text{A/B} 状态控制块（\texttt{0}/\texttt{+4096} 双副本 \text{CRC32}） \\
+\rowsep
+kernel\_a & 8 MiB & mmcblk0p5 & 0x010000 (32 MiB) & \text{System A} 槽内核镜像（\texttt{xImage}，内嵌设备树） \\
+\rowsep
+kernel\_b & 8 MiB & mmcblk0p6 & 0x014000 (40 MiB) & \text{System B} 槽内核镜像（\texttt{xImage}，内嵌设备树） \\
+\rowsep
+rootfs\_a & 128 MiB & mmcblk0p7 & 0x018000 (48 MiB) & \text{System A} 槽根文件系统 \texttt{/}（\texttt{ext4}） \\
+\rowsep
+rootfs\_b & 128 MiB & mmcblk0p8 & 0x058000 (176 MiB) & \text{System B} 槽根文件系统 \texttt{/}（\texttt{ext4}） \\
+\rowsep
+app\_a & 256 MiB & mmcblk0p9 & 0x098000 (304 MiB) & \text{App A} 槽业务分区 \texttt{/app}（出厂 32M 首启扩至 256M） \\
+\rowsep
+app\_b & 256 MiB & mmcblk0p10 & 0x118000 (560 MiB) & \text{App B} 槽业务分区 \texttt{/app}（支持 \texttt{ext4} 与 \texttt{.simg}） \\
+\rowsep
+resource\_a & 256 MiB & mmcblk0p11 & 0x198000 (816 MiB) & \text{Resource A} 槽资源分区 \texttt{/resource}（首启扩至 256M） \\
+\rowsep
+resource\_b & 256 MiB & mmcblk0p12 & 0x218000 (1072 MiB) & \text{Resource B} 槽资源分区 \texttt{/resource}（支持 \texttt{ext4} 与 \texttt{.simg}） \\
+\rowsep
+manufacturer & 16 MiB & mmcblk0p13 & 0x298000 (1328 MiB) & 工厂数据分区 \texttt{/manufacturer}（密钥/标定，升级不覆盖） \\
+\rowsep
+refactory & 1024 MiB & mmcblk0p14 & 0x2A0000 (1344 MiB) & 出厂恢复分区（默认不挂载，供 \text{Mini-BIOS} 离线恢复） \\
+\rowsep
+userdata & 56624 MiB & mmcblk0p15 & 0x4A0000 (2368 MiB) & 用户数据分区 \texttt{/userdata}（首启自动格式化为 \texttt{MINI\_DATA}） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{1. \texttt{misc\_info\_t} 双副本控制块与原子写入}
+\code{p4 misc} 分区保存三域 \text{A/B} 控制块 \code{misc_info_t}（固定 \text{1032} 字节，小端序，定义于 \texttt{configs/module\_test/\allowbreak xota/include/misc\_info.h} 与 \code{cmd/mini_bios.h}），字段布局见表~\ref{tab:misc_info_layout}。主副本位于分区字节偏移 \code{0}，备份副本位于偏移 \code{+4096}。写入时递增 \code{sequence_num} 并重算 \text{CRC32}，\textbf{先写入并刷盘备份副本（\biosui{+4096}），再写入主副本（\biosui{0}）}；读取时同时校验两份副本，若双副本均有效则选取序号较新者并自动修复不一致副本，单侧损坏时自动从有效副本恢复。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{misc\_info\_t}（1032 字节，v2.1）字段定义表}
+\label{tab:misc_info_layout}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{1.90cm} >{\raggedright\arraybackslash\ttfamily}p{3.45cm} >{\raggedright\arraybackslash\ttfamily}p{2.20cm} Y@{}}
+\toprule
+\textbf{\textrm{字节偏移}} & \textbf{\textrm{字段名称}} & \textbf{\textrm{数据类型}} & \textbf{含义与校验规则} \\
+\midrule
+0..15 & magic[16] & char[16] & 固定魔数 \texttt{"ANDROID\_BOOT\textbackslash 0\textbackslash 0\textbackslash 0\textbackslash 0"}。 \\
+\rowsep
+16..47 & slot\_suffix[32] & char[32] & \text{System} 域当前激活槽后缀（\texttt{"\_a"} 或 \texttt{"\_b"}）。 \\
+\rowsep
+48..55 & bootable/successful/\allowbreak active/\allowbreak retry\_count\_\{a,b\} & 8$\times$uint8\_t & \text{System} 域主备槽状态位（要求 \texttt{active\_a \textasciicircum{} active\_b == 1}）。 \\
+\rowsep
+56..57 & boot\_attempts\_\{a,b\} & 2$\times$uint8\_t & \text{System} 域未确认态（\texttt{successful==0}）启动尝试计数，满 \text{3} 次自动回退。 \\
+\rowsep
+58 & last\_boot\_slot & uint8\_t & 最近一次引导的 \text{System} 槽标识（\texttt{'a'} 或 \texttt{'b'}）。 \\
+\rowsep
+59 & ota\_in\_progress & uint8\_t & 刷写进行中位掩码（\texttt{bit0=System, bit1=App, bit2=Resource}）。 \\
+\rowsep
+60..63 & struct\_version & uint32\_t & 结构体版本号 \texttt{0x00020001}（v2.1）。 \\
+\rowsep
+64..67 & sequence\_num & uint32\_t & 单调递增事务序号，用于双副本新旧仲裁。 \\
+\rowsep
+68..79 & app\_slot & subslot\_meta\_t & \text{App} 域独立子槽状态（\text{12 B}）。 \\
+\rowsep
+80..91 & res\_slot & subslot\_meta\_t & \text{Resource} 域独立子槽状态（\text{12 B}）。 \\
+\rowsep
+92..1027 & reserved[936] & uint8\_t[936] & 保留置零扩展区，纳入 \text{CRC32} 校验。 \\
+\rowsep
+1028..1031 & crc32 & uint32\_t & 覆盖字节 \texttt{[0..1027]} 的 \text{IEEE 802.3 CRC32} 校验值。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{2. 引导区 \texttt{burned\_ddr\_id}（偏移 \texttt{0x4480}）写保护机制}
+整盘引导镜像 \code{u-boot-with-spl-mbr-gpt.bin} 由 \code{0x0..0xFF}（\code{'INGE'} 参数头）、\code{0x200..0x43FF}（主 \text{GPT} 表）、\code{0x4400..0xA3FF}（\code{p1 xboot} 起点的 \text{24 KiB SPL}）及 \code{0xA400} 起的 \code{u-boot.bin} 拼装而成。其中全盘偏移 \code{0x4480..0x4483}（即 \code{p1 xboot} 内偏移 \code{0x80}，终端状态中简称 \code{Trap 4}）存放由 \text{Cloner} 烧录时动态回填的 \text{4} 字节 \code{burned_ddr_id}（高低 \text{16} 位相等），供 \text{SPL} 初始化 \text{LPDDR3} 时读取。若在线更新 \code{xboot} 时将其覆写为无效值（如 \code{0xFFFFFFFF}），将导致 \text{SPL} 无法完成内存初始化。系统在三处写入路径均内置了透明保留逻辑：
+\begin{enumerate}
+    \item \textbf{\text{U-Boot MMC} 驱动层（\biosui{mmc\_write.c}）}：拦截覆盖 \text{LBA 34} 的块擦除请求；向包含 \text{LBA 34} 的区间写入数据时，若源缓冲未携带有效 \text{DDR ID}，自动先读出盘上原有合法 \code{burned_ddr_id} 回填后再写入。
+    \item \textbf{\text{U-Boot Mini-BIOS} 恢复层（\biosui{mini\_bios.c}）}：恢复 \code{xboot} 时自动保留 \code{0x4480..0x4483} 并做写后回读校验；若输入镜像包含 \code{"EFI PART"} 头，自动跳过前 \code{0x4400} 字节以免覆盖现有 \text{GPT} 表。
+    \item \textbf{\text{Linux} \biosui{xota} 工具层}：通过 \code{--uboot} 或 \code{--flash} 写 \code{xboot} / \code{mmcblk0} 时，写前预读并校验原盘 \code{burned_ddr_id}，在写流中自动拼接保留，写后刷新块缓存并回读复核该 \text{4} 字节与整包 \text{CRC32}。
+\end{enumerate}
+
+\subsection{\text{xota} 在线升级}
+
+\subsubsection{基本介绍}
+
+系统在产品配置中停用了原厂 \code{ota_updater}（\code{OTA="n"}），统一使用自研命令行工具 \code{/usr/bin/xota}（源码位于 \code{configs/module_test/xota/}）。\code{xota} 动态解析 \text{15} 个 \text{GPT} 分区节点，支持原始 \code{ext4} 与 \text{Android Sparse}（\code{.simg}）流式刷写、超级块尾写保护（先清零首 \text{4 KiB}，写完主体并校验通过后再补写首 \text{4 KiB}）、已挂载分区防误写拦截、\code{0x4480} 引导参数保留以及开机画面更新。命令行参数如下：
+
+\begin{lstlisting}[language={}]
+~ # xota --help
+Usage: xota [OPTIONS]
+
+Ingenic X2000H Mini-Lite 3-Domain A/B OTA & Verified Image Flasher
+
+Options:
+  --status, --slot, -s          Show 3-domain slot status, GPT devices, and misc info
+  --switch, -S <A|B|dom:A|B>    Switch active slot (use -d <sys|app|res|all>, default: sys)
+  --confirm, --mark-successful, -m
+                                Confirm active System/App/Resource slots (boot_ok)
+  --init-misc, -I               Initialize clean dual-CRC misc partition
+  --get-dev, -G <domain|part>   Print resolved block device node (app|res|sys|kernel|...)
+  --boot-check, -B              Check & increment unconfirmed App/Resource attempts
+  --upgrade, -u                 Upgrade domain combination (raw ext4 & Android .simg):
+    --kernel, -k <file>         Kernel uImage/xImage (must pair with --rootfs)
+    --rootfs, -f <file>         Rootfs raw ext4 or .simg (must pair with --kernel)
+    --app, -a <file>            App raw ext4 or .simg (independent or combined)
+    --resource, -r <file>       Resource raw ext4 or .simg (independent or combined)
+  --uboot, --xboot, -U <file>   Flash X2000 xboot/uboot (0x4480 preserved)
+  --flash, -F <part|dev> <img|  Flash raw or .simg to named partition/device
+             --image <file>>    (automatic 0x4480 guard on xboot/mmcblk0)
+  --logo, -L <file.jpg>         Flash Baseline JPEG to logo partition
+  --rollback, -R                Roll back unconfirmed or specified domain
+    --domain, -d <sys|app|res|all> Target domain
+  --clear-in-progress, -c       Clear stale ota_in_progress flag
+  --set-label, -l               Set slot attribute (debug only)
+  --help, -h                    Show this help message
+\end{lstlisting}
+
+\noindent \textbf{使用约束}：正式业务升级流程请使用 \code{--status}、\code{--upgrade}、\code{--uboot}、\code{--logo}、\code{--rollback} 与 \code{--confirm} 接口；请勿在量产程序中调用调试参数 \code{--set-label} 直接修改状态位，且当前运行槽尚未确认（\code{successful==0}）时不可继续发起覆盖升级。三域升级、看门狗监控与异常自动回退状态机如图~\ref{fig:ab_rollback_fsm} 所示。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    stbox/.style={draw=black!80, rounded corners=2pt, thick, align=center, inner xsep=4pt, inner ysep=3.2pt},
+    dec/.style={diamond, aspect=2.15, draw=black!85, fill=yellow!14, thick, align=center, inner sep=1.5pt, font=\scriptsize\bfseries}
+]
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 9.80);
+    \draw[black!65, thick, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 9.80);
+    \node[font=\footnotesize\bfseries\heiti] at (9.20, 9.42) {三域组合式 A/B 在线升级、45s 硬件看门狗与自动回退状态机};
+
+    % ==================== Row 1: Linux OTA Flash Phase (y = 8.15) ====================
+    \node[stbox, fill=blue!10, draw=blue!70!black, text width=3.00cm, minimum height=1.08cm] (s1) at (1.95, 8.15) {
+        \textbf{1. 升级前预校验}\\
+        {\tiny 确认当前槽 \texttt{s=1}\\校验待刷镜像 CRC}
+    };
+    \node[stbox, fill=blue!12, draw=blue!70!black, text width=3.40cm, minimum height=1.08cm] (s2) at (6.25, 8.15) {
+        \textbf{2. 超级块尾写刷盘}\\
+        {\tiny 置 \texttt{ota\_in\_progress}\\尾写首 4K 并回读 CRC}
+    };
+    \node[stbox, fill=teal!12, draw=teal!70!black, text width=3.25cm, minimum height=1.08cm] (s3) at (10.95, 8.15) {
+        \textbf{3. 原子切槽并重启}\\
+        {\tiny 目标槽置 \texttt{b=1,s=0}\\先备后主写入 \texttt{misc}}
+    };
+    \node[stbox, fill=orange!14, draw=orange!75!black, text width=3.15cm, minimum height=1.08cm] (s4) at (16.15, 8.15) {
+        \textbf{4. U-Boot \texttt{ab\_boot}}\\
+        {\tiny 读取自愈双副本 \texttt{misc}\\检查活动槽状态}
+    };
+
+    \draw[->, thick] (s1.east) -- (s2.west);
+    \draw[->, thick] (s2.east) -- (s3.west);
+    \draw[->, thick] ([yshift=2mm]s3.east) -- node[above=1.5pt, font=\tiny\bfseries]{\texttt{reboot}} ([yshift=2mm]s4.west);
+
+    % ==================== Row 2: U-Boot Decision + WDT + Linux S20/S30 (y = 5.35) ====================
+    \node[dec] (d1) at (16.15, 5.35) {\texttt{att < 3} 且\\镜像有效?};
+    \node[stbox, fill=orange!10, draw=orange!75!black, text width=3.25cm, minimum height=1.08cm] (s5) at (10.95, 5.35) {
+        \textbf{5. 开启 45s WDT 引导}\\
+        {\tiny 未确认槽 \texttt{att++} 落盘\\零拷贝加载 \texttt{xImage}}
+    };
+    \node[stbox, fill=green!10, draw=green!60!black, text width=3.40cm, minimum height=1.08cm] (s6) at (6.25, 5.35) {
+        \textbf{6. \texttt{S20mount} 动态挂载}\\
+        {\tiny 检查子槽尝试计数\\挂载分区并按需扩容}
+    };
+    \node[stbox, fill=green!12, draw=green!60!black, text width=3.00cm, minimum height=1.08cm] (s7) at (1.95, 5.35) {
+        \textbf{7. \texttt{S30ota} 阶段一校验}\\
+        {\tiny 归档 \texttt{ramoops} 崩溃记录\\检查核心目录与挂载}
+    };
+
+    \draw[->, thick] (s4.south) -- (d1.north);
+    \draw[->, thick] (d1.west) -- node[above=1.5pt, font=\tiny\bfseries]{是} (s5.east);
+    \draw[->, thick] (s5.west) -- node[above=1.5pt, font=\tiny]{\texttt{bootm}} (s6.east);
+    \draw[->, thick] (s6.west) -- (s7.east);
+
+    % Dedicated Retry Channel at y = 6.75 (cleanly centered between Row 1 and Row 2)
+    \draw[->, thick, dashed, blue!70!black] (s5.north) -- (10.95, 6.75) -- node[above=1.5pt, font=\tiny]{内核崩溃或 45s WDT 超时复位} (13.65, 6.75) |- ([yshift=-2.5mm]s4.west);
+
+    % ==================== Row 3: Stage-1 Decision, Confirm, Rollback & Recovery (y = 2.55) ====================
+    \node[dec] (d2) at (1.95, 2.55) {阶段一检查\\通过?};
+    \node[stbox, fill=green!18, draw=green!65!black, very thick, text width=3.45cm, minimum height=1.12cm] (s8) at (6.30, 2.55) {
+        \textbf{8. 周期喂狗与启动转正}\\
+        {\tiny \texttt{S30ota} 启动 10s/45s 喂狗\\\texttt{S99} 调用 \texttt{--confirm} 置 \texttt{s=1}}
+    };
+    \node[stbox, fill=red!12, draw=red!75!black, text width=3.50cm, minimum height=1.12cm] (rb) at (11.35, 2.55) {
+        \textbf{自动回退对侧稳定槽}\\
+        {\tiny 执行 \texttt{xota --rollback} 重启\\或停喂狗满 3 次由 U-Boot 切槽}
+    };
+    \node[stbox, fill=yellow!24, draw=red!80!black, very thick, text width=2.80cm, minimum height=1.12cm] (recv) at (16.40, 2.55) {
+        \textbf{\color{red!80!black}主备槽均不可用}\\
+        {\tiny 停 WDT + 启 USB-ACM\\进入 \texttt{4:RECV} 恢复页}
+    };
+
+    \draw[->, thick] (s7.south) -- (d2.north);
+    \draw[->, thick] (d2.east) -- node[above=1.5pt, font=\tiny\bfseries]{是} (s8.west);
+
+    % Dedicated Channel 2 at y = 3.95 (between Row 2 and Row 3)
+    \draw[->, thick, red!75!black] (d1.south) -- (16.15, 3.95) -- node[above=1.5pt, font=\tiny\bfseries]{否（满 3 次或校验失败）} (11.35, 3.95) -- (rb.north);
+
+    % Wide 1.65cm gap between rb.east and recv.west
+    \draw[->, thick, red!75!black] (rb.east) -- node[above=2pt, font=\tiny\bfseries]{无可用备槽} (recv.west);
+
+    % Dedicated Bottom Channel at y = 1.25
+    \draw[->, thick, red!75!black] (d2.south) -- (1.95, 1.25) -- node[above=1.5pt, font=\tiny\bfseries]{否（标记当前槽 \texttt{b=0} 并回退）} (11.35, 1.25) -- (rb.south);
+
+    \node[font=\tiny, text=black!75, align=center] at (9.20, 0.45) {
+        注：\texttt{App} 或 \texttt{Resource} 子槽在 \texttt{S20mount} 挂载失败且对侧存在已确认备槽时，直接在系统内执行单域回退并挂载备槽，无需重启整机。
+    };
+\end{tikzpicture}
+\end{adjustbox}
+\caption{三域组合式 \text{A/B} 在线升级、\text{45 s} 看门狗监控与自动回退状态机图}
+\label{fig:ab_rollback_fsm}
+\end{figure}
+
+\subsubsection{查询槽位状态}
+
+执行 \code{xota --status}（只读不写盘）可查看当前三域激活槽位组合、各分区块设备节点以及 \code{p4 misc} 元数据字段：
+
+\begin{lstlisting}[language={}]
+~ # xota --status
+Current slot: A
+Active Combination: System=A, App=A, Resource=A
+  System (A):   kernel=/dev/mmcblk0p5, rootfs=/dev/mmcblk0p7 (/)
+  App (A):      app=/dev/mmcblk0p9 (/app)
+  Resource (A): resource=/dev/mmcblk0p11 (/resource)
+  Boot/Meta:    xboot=/dev/mmcblk0p1 (Trap4 @ 0x80), env=/dev/mmcblk0p2, logo=/dev/mmcblk0p3, misc=/dev/mmcblk0p4
+  Shared:       manufacturer=/dev/mmcblk0p13, refactory=/dev/mmcblk0p14, userdata=/dev/mmcblk0p15
+
+Misc partition info (/dev/mmcblk0p4):
+  Magic: ANDROID_BOOT
+  Struct version: 0x00020001
+  Sequence num: 61
+  CRC32: 0x0b542244
+  Active slot: _a
+  Last boot slot: a
+  OTA in progress: 0
+
+Slot A (System): Bootable=1, Successful=1, Active=1, Retry count=1, Boot attempts=0
+Slot B (System): Bootable=1, Successful=1, Active=0, Retry count=1, Boot attempts=0
+App Subslot:      A(bootable=1, successful=1, active=1, attempts=0) | B(0,0,0,0)
+Resource Subslot: A(bootable=1, successful=1, active=1, attempts=0) | B(0,0,0,0)
+\end{lstlisting}
+
+出厂默认采用 \code{misc_gen --single-slot} 生成单槽 \text{A} 就绪的 \code{misc.bin}（\code{B} 槽初始为 \code{0,0,0,0}）；完成在线升级与重启确认后，对应备槽即转为 \code{Bootable=1, Successful=1}。
+
+\subsubsection{升级操作示例}
+
+\code{xota --upgrade} 自动识别输入文件为原始 \code{ext4} 或 \code{.simg} 稀疏镜像，仅向当前非活动的对侧备槽写入，完成后自动执行全量回读 \text{CRC32} 校验。以下示例假定升级包已上传至 \code{/userdata/ota/}：
+
+\begin{enumerate}
+    \item \textbf{单独升级业务 \text{App} 域}（支持 \code{app.ext4} 或 \code{app.simg}）：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --upgrade -a /userdata/ota/app.simg
+~ (*@\rhash@*) reboot
+\end{lstlisting}
+
+    \item \textbf{单独升级资源 \text{Resource} 域}：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --upgrade -r /userdata/ota/resource.simg
+~ (*@\rhash@*) reboot
+\end{lstlisting}
+
+    \item \textbf{升级底层 \text{System} 域}（\code{-k} 与 \code{-f} 必须成对传入，缺失任一项将被拒绝）：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --upgrade -k /userdata/ota/xImage -f /userdata/ota/rootfs.ext4
+~ (*@\rhash@*) reboot
+\end{lstlisting}
+
+    \item \textbf{三域联合升级}（所有镜像预检通过后依次写入并一次性原子切换）：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --upgrade -k /userdata/ota/xImage -f /userdata/ota/rootfs.ext4 \
+                   -a /userdata/ota/app.simg -r /userdata/ota/resource.simg
+~ (*@\rhash@*) reboot
+\end{lstlisting}
+
+    \item \textbf{在线更新引导程序（自动保留 \biosui{0x4480} 参数字）}：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --uboot /userdata/ota/u-boot-with-spl.bin
+\end{lstlisting}
+
+    \item \textbf{手动切换激活槽或按域回退}：
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 手动切换指定域至备槽（目标槽自动置为 successful=0，受 3 次试错保护）}@*)
+~ (*@\rhash@*) xota --switch app:B
+~ (*@\rhash@*) xota --switch B -d sys
+(*@\textcolor{teal!65!black}{\# 回退未确认域或指定域至对侧可用槽}@*)
+~ (*@\rhash@*) xota --rollback -d app
+~ (*@\rhash@*) xota --rollback -d all
+\end{lstlisting}
+\end{enumerate}
+
+\subsubsection{更换开机画面}
+
+开机画面存放于 \code{p3 logo} 分区（\code{/dev/mmcblk0p3}），由 \text{Linux} 启动早期的 \code{rcS} 调用 \code{dsi_test -m 960p50 --logo} 软解并输出至 \code{/dev/fb2}。用户态可通过 \code{xota --logo} 在线更换开机画面：工具要求输入文件为标准 \textbf{\text{Baseline DCT JPEG}（\biosui{SOF0}，不支持渐进式 \biosui{SOF2}）}、大小不超过 \text{2 MiB}、分辨率不超过 \text{1920$\times$1080}（推荐与默认显示模式一致的 \textbf{960$\times$720}，或 \text{1440$\times$1080} 等比缩放），校验通过后补零对齐至 \text{2 MiB} 写入并回读验证 \text{CRC32}：
+
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) xota --logo /userdata/custom_logo.jpg
+\end{lstlisting}
+
+\subsection{烧录配置与稀疏镜像}
+
+\subsubsection{\text{U-Boot} 引导参数}
+
+\text{U-Boot} 环境变量定义于 \code{include/configs/x2000_mb_tsin01.h}，存储于 \code{p2 env} 分区（偏移 \text{8 MiB}、有效区 \text{64 KiB}）。出厂默认不烧写 \code{env} 分区，直接采用编译内置的 \code{bootdelay=0} 与默认引导指令 \texttt{bootcmd=mini\_boot\_guard;\allowbreak\ ab\_boot}，直至手动执行 \code{saveenv}。引导时 \code{ab_boot} 将 \code{xImage} 零拷贝读入 \code{0x80EFFFC0}（有效载荷落于入口 \code{0x80F00000}），合并 \text{SPL} 内存参数与可选变量 \code{extra_bootargs} 生成内核命令行：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 默认引导命令与 System A 槽生成的 bootargs}@*)
+bootcmd=mini_boot_guard; ab_boot
+bootargs=console=ttyS3,115200n8 loglevel=4 mem=192M@0x0 rmem=64M@0xc000000 mem=256M@0x30000000 root=/dev/mmcblk0p7 rootfstype=ext4 rw rootwait panic=3 slot_suffix=_a
+
+(*@\textcolor{teal!65!black}{\# 调试时如需临时追加内核参数（例如关闭开机画面）}@*)
+x2000_base (*@\rhash@*) setenv extra_bootargs bootlogo=0
+x2000_base (*@\rhash@*) saveenv
+\end{lstlisting}
+
+\subsubsection{产线烧录配置}
+
+产线烧录配置文件为 \code{device/vot_x2000h_minilite.cfg}，共定义 \text{12} 条策略（\code{policy0..11}）：\code{policy0} 向偏移 \code{0x0} 写入含主 \text{GPT} 表的 \code{u-boot-with-spl-mbr-gpt.bin}，\code{policy1..11} 对应 \code{p3..p13}（\code{p2 env}、\code{p14 refactory} 与 \code{p15 userdata} 不由 \text{Cloner} 烧写）：
+
+\begin{lstlisting}[language={}]
+[info]
+force_reset=1
+uart_gpio=11
+baud_rate=115200
+extal=24000000
+cpufreq=800000000
+ddrfreq=400000000
+
+(*@\textcolor{teal!65!black}{; 默认勾选 8 项单槽 A 与公共分区，4 个 \_b 备槽默认 enabled=0}@*)
+[policy0]   enabled=1  label=uboot         offset=0x0         attribute=.../u-boot-with-spl-mbr-gpt.bin
+[policy1]   enabled=1  label=logo          offset=0x1000000   attribute=.../logo.img
+[policy2]   enabled=1  label=misc          offset=0x1800000   attribute=.../misc.bin
+[policy3]   enabled=1  label=kernel_a      offset=0x2000000   attribute=.../xImage
+[policy4]   enabled=0  label=kernel_b      offset=0x2800000   attribute=.../xImage
+[policy5]   enabled=1  label=rootfs_a      offset=0x3000000   attribute=.../rootfs.ext4
+[policy6]   enabled=0  label=rootfs_b      offset=0xb000000   attribute=.../rootfs.ext4
+[policy7]   enabled=1  label=app_a         offset=0x13000000  attribute=.../app.ext4
+[policy8]   enabled=0  label=app_b         offset=0x23000000  attribute=.../app.ext4
+[policy9]   enabled=1  label=resource_a    offset=0x33000000  attribute=.../resource.ext4
+[policy10]  enabled=0  label=resource_b    offset=0x43000000  attribute=.../resource.ext4
+[policy11]  enabled=1  label=manufacturer  offset=0x53000000  attribute=.../manufacturer.ext4
+
+[ddr]
+current_ddr=LPDDR3_NK6CL256M16DKX-H1.cfg
+current_type="3,LPDDR3"
+[debug]
+transfer_data_chk=1
+read_back_chk=1
+\end{lstlisting}
+
+如需出厂即同时烧录主备双槽镜像，先在宿主机带环境变量 \code{MISC_DUAL_SLOT_READY=1 ./build.sh all} 生成双槽就绪的 \code{misc.bin}，再在 \text{Cloner POLICY} 页勾选 \code{policy4/6/8/10} 即可。
+
+\subsubsection{稀疏镜像与恢复分区制作}
+
+\code{xota} 与 \text{U-Boot} \code{refactory} 恢复引擎均支持 \text{Android Sparse v1.0} 稀疏镜像（魔数 \code{0xED26FF3A}）。当前 \code{scripts/pack_images.sh} 默认输出原始 \code{.ext4} 镜像，如需制作网络升级用 \code{.simg} 稀疏包或预置 \code{p14 refactory} 恢复分区镜像，可在宿主机（需安装 \code{img2simg}）按以下命令生成：
+
+\begin{enumerate}
+    \item \textbf{制作应用或资源稀疏升级镜像（\biosui{.simg}）}（生成 \code{ext4} 时需关闭 \code{64bit} 与 \code{metadata_csum}）：
+\begin{lstlisting}[language=sh]
+fakeroot mke2fs -q -t ext4 -b 4096 -O ^64bit,^metadata_csum -d ./my_app_dir -L app app.ext4 256M
+img2simg app.ext4 app.simg 4096
+
+fakeroot mke2fs -q -t ext4 -b 4096 -O ^64bit,^metadata_csum -d ./my_res_dir -L resource resource.ext4 256M
+img2simg resource.ext4 resource.simg 4096
+\end{lstlisting}
+
+    \item \textbf{制作并写入 \biosui{1024 MiB} 出厂恢复分区镜像（\biosui{refactory.ext4}）}（未单独指定 \code{*_b} 时，全量恢复会自动复用 \text{A} 槽镜像填充 \text{B} 槽）：
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. 整理恢复文件目录与 /recovery.manifest 清单}@*)
+mkdir -p ./refactory_root
+cp build/release/x2000_minilite/{u-boot-with-spl.bin,xImage,logo.img} ./refactory_root/
+img2simg build/release/x2000_minilite/rootfs.ext4   ./refactory_root/rootfs.simg   4096
+img2simg build/release/x2000_minilite/app.ext4      ./refactory_root/app.simg      4096
+img2simg build/release/x2000_minilite/resource.ext4 ./refactory_root/resource.simg 4096
+
+cat > ./refactory_root/recovery.manifest <<'EOF'
+version=x2000_minilite_v1.0
+date=2026-12-14
+xboot=/u-boot-with-spl.bin
+kernel_a=/xImage
+rootfs_a=/rootfs.simg
+app_a=/app.simg
+resource_a=/resource.simg
+logo=/logo.img
+EOF
+
+(*@\textcolor{teal!65!black}{\# 2. 打包为兼容 U-Boot 2013.07 的 ext4 镜像并转为稀疏格式}@*)
+fakeroot mke2fs -q -t ext4 -b 4096 -O ^64bit,^metadata_csum \
+    -d ./refactory_root -L refactory refactory.ext4 1024M
+img2simg refactory.ext4 refactory.simg 4096
+
+(*@\textcolor{teal!65!black}{\# 3. 上传至单板后通过 xota --flash 写入 p14 分区}@*)
+xota --flash refactory /userdata/ota/refactory.simg
+\end{lstlisting}
+\end{enumerate}
+
+\newpage
+% -------------------------------------------------------------------------------------
+% Section 4 : U-Boot BIOS 与系统恢复
+% -------------------------------------------------------------------------------------
+
+\section{U-Boot BIOS 与系统恢复}
+\label{sec:uboot_bios}
+
+\subsection{开机低电保护}
+
+为避免整机在锂电池深度过放状态下强行启动引发欠压重启，同时支持整机装壳后免拆机经 \text{Type-C} 虚拟串口与物理按键完成槽位切换、自检及离线恢复，系统在 \text{SPL} 与 \text{U-Boot 2013.07} 阶段集成了早期硬件初始化、\code{mini_boot_guard} 低电保护与 \text{5} 页签 \text{ANSI VT100} 字符终端 \text{Mini-BIOS}（\code{cmd/mini_bios.c}）：
+
+\begin{itemize}
+    \item \textbf{\text{VT100} 双通道字符界面}：\text{Mini-BIOS} 采用纯文本终端界面，通过 \code{CONFIG_CONSOLE_MUX} 同步输出至调试串口 \code{UART3}（\text{115200 8N1}）与按需启用的 \text{USB CDC-ACM} 虚拟串口（\code{0525:A4A7}），同时响应串口键盘与机身四键输入。
+    \item \textbf{正常启动零额外延时}：\code{bootdelay=0}，正常冷启动不初始化 \text{OLED} 屏幕、不预先枚举 \text{USB} 控制器（懒加载），通过电压检查且无按键按下时直接引导内核。
+    \item \textbf{\text{SPL} 早期硬件初始化（\biosui{board.c}）}：在 \text{SPL} 与 \text{U-Boot} 入口执行四项保护操作：(1)~通过软件 \text{I2C}（\code{PC10/PC11}）写 \code{BQ25798 REG10=0xA8} 将 \code{VAC_OVP} 切换为 \text{12 V} 并关闭芯片看门狗，置 \code{REG13[5]=1} 切换至 \text{750 kHz PWM}（在切断外设负载前执行，防止切载瞬间电压反弹触发 \text{7.0 V} 默认过压关断）；(2)~置 \code{PC00=1} 锁定 \code{VDDIO_SD=1.80 V}；(3)~拉高 \code{PE23=1} 关断 \code{AVDEFUSE}，拉低 \code{PC05/PC07/PB01/PE02} 关闭激光、\code{MS1836S} 与 \text{WiFi} 电源轨，拉高 \code{PC14=1} 抑制引导期充电；(4)~带超时保护配置 \code{RTC_HWFCR=1000ms}。
+\end{itemize}
+
+进入 \code{mini_boot_guard} 后，程序对 \code{SADC_AUX1}（内置 \text{16340}）与 \code{SADC_AUX0}（外置 \text{18650}）各连续采样 \text{8} 次取均值，按 \text{1.8 V} 参考电压与 \text{5.02} 分压比换算毫伏值：
+\[
+    V_{\text{bat}}\ (\text{mV}) = \left\lfloor \frac{\text{RAW}_{10\text{bit}} \times 903600 + 51200}{102400} \right\rfloor
+\]
+外部 \text{USB} 在位状态由 \text{BQ25798} \code{AC1_PRESENT}（\code{VAC1 >= 4200 mV}）判定，以区分外置电池输入。按 $V_{\max} = \max(V_{\text{int}}, V_{\text{ext}})$ 执行的分级门限见表~\ref{tab:bios_volt_gates}；触发欠压关机时，系统依次关闭看门狗、\text{USB PHY}、\text{SADC} 与 \text{BQ25798 ADC}，等待 \code{PE31} 电源键松开后写入 \code{RTC_HCR} 进入休眠断电态。
+
+\begin{table}[H]
+\centering
+\caption{\text{U-Boot} \texttt{mini\_boot\_guard} 与恢复引擎电压门限表}
+\label{tab:bios_volt_gates}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.10}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.15cm} >{\raggedright\arraybackslash\ttfamily}p{3.00cm} >{\raggedright\arraybackslash}p{3.40cm} Y@{}}
+\toprule
+\textbf{供电条件与电压区间} & \textbf{\textrm{宏定义门限}} & \textbf{终端提示} & \textbf{引导与电源动作} \\
+\midrule
+$V_{\max} < 2.00\ \text{V}$ 或 \text{BQ25798 NACK} & < BAT\_BENCH\_DETECT\_MV & 打印台架/无电池提示 & 识别为台架稳压源或裸板调试，正常放行启动与恢复。 \\
+\rowsep
+$2.00\ \text{V} \le V_{\max} < 5.60\ \text{V}$（无 \text{USB}） & < BAT\_OLED\_MIN\_MV & 输出欠压关机提示 & 判定双节锂电过放，执行 \texttt{mini\_rtc\_poweroff()} 关机。 \\
+\rowsep
+$5.60\ \text{V} \le V_{\max} < 6.50\ \text{V}$（无 \text{USB}） & < BAT\_BOOT\_MIN\_MV & 打印 \texttt{Low battery} 警告 & 串口输出低电提示并继续引导系统，禁止刷写恢复分区。 \\
+\rowsep
+$6.50\ \text{V} \le V_{\max} < 7.20\ \text{V}$（无 \text{USB}） & < BAT\_RECOVERY\_MIN\_MV & \texttt{4:RECV} 电源门控为 \texttt{LOW} & 允许正常启动与切槽，禁止执行 \texttt{refactory restore}（除非加 \texttt{--force}）。 \\
+\rowsep
+接入 \text{USB} 或 $V_{\max} \ge 7.20\ \text{V}$ & >= 7200 mV \textrm{或} USB=1 & 电源门控为 \texttt{PASS / OK} & 允许正常引导、硬件自检与 \texttt{p14 refactory} 离线恢复。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{进入方式与按键操控}
+
+\paragraph{1. 四种启动分流路径与按需 \text{USB} 虚拟串口}
+系统上电后支持四条启动分流路径（完整状态流转见图~\ref{fig:uboot_bios_flow}）：
+\begin{enumerate}
+    \item \textbf{正常启动}：不按功能键上电，通过电压检查后由 \code{ab_boot} 直接引导 \text{Linux}；若主备 \text{System A/B} 双槽均校验失败，自动停止看门狗、开启 \text{USB CDC-ACM} 并进入 \code{4:RECV} 恢复页签。
+    \item \textbf{按住 \biosui{SW1 UP (PB28)} 进入 \text{U-Boot} 命令行}：\text{SPL} 与 \text{U-Boot} 检测到 \code{PB28} 按下时，按需启动 \text{USB CDC-ACM} 并停留在 \biosui{x2000\_base\#} 命令行。
+    \item \textbf{按住 \biosui{SW1 + SW3 (PB28+PB29)} 或运行期按 \biosui{SW2 (PE25)} 进入 \text{Mini-BIOS}}：检测到按键后经 \text{50 ms} 消抖确认，启动 \text{USB CDC-ACM} 并打开 \text{5} 页签 \text{Mini-BIOS}。注：上电前按住 \code{SW2} 会将 \code{BOOT_SEL} 切为 \code{110} 进入 \text{USB Burn} 烧录，故冷启动进入 \text{Mini-BIOS} 推荐使用不受 \code{BOOT_SEL} 影响的 \code{SW1 + SW3} 组合键（或在上电后约 \text{0.3 s} 再按 \code{SW2}）。
+    \item \textbf{按住 \biosui{SW2} 上电或执行 \biosui{softburn} 进入 \text{USB} 烧录}：关机态按住 \code{SW2} 上电，或在 \biosui{x2000\_base\#} 下执行 \code{softburn}（写入 \code{CPM_SLPC=0x42575302} 软复位），均可枚举为 \code{a108:eaef} 连接 \text{Cloner} 烧录。
+\end{enumerate}
+
+仅当进入命令行、\text{Mini-BIOS} 或执行 \code{bios usb start} 时，\code{mini_usb_acm_start()} 才初始化 \text{UDC} 注册 \text{USB CDC-ACM} 串口（\code{0525:A4A7}，\text{Windows 10/11} 免驱识别为 \code{COMx}，\text{Linux} 识别为 \code{/dev/ttyACM0}）并将标准输入输出绑定至 \code{serial,usbacm}；退出并启动内核前，\code{mini_usb_acm_stop()} 自动解绑并软断开 \text{USB}，确保 \text{Linux DWC2} 驱动正常接管。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    font=\scriptsize,
+    >=Latex,
+    nbox/.style={draw=black!80, rounded corners=2pt, thick, align=center, inner xsep=4pt, inner ysep=3.2pt},
+    dec/.style={diamond, aspect=2.15, draw=black!85, fill=yellow!14, thick, align=center, inner sep=1.5pt, font=\scriptsize\bfseries}
+]
+    \fill[gray!4, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 9.15);
+    \draw[black!65, thick, rounded corners=3pt] (0.0, 0.0) rectangle (18.4, 9.15);
+    \node[font=\footnotesize\bfseries\heiti] at (9.20, 8.78) {X2000H 冷启动硬件初始化、四路启动分流与 Mini-BIOS 状态流转图};
+
+    % ==================== Tier 1 (y = 7.55) ====================
+    \node[nbox, fill=gray!18, text width=1.95cm, minimum height=0.92cm] (p0) at (1.45, 7.55) {
+        \textbf{整机上电}\\{\tiny \texttt{SW4 PWR} / \text{USB}}
+    };
+    \node[dec] (d_rom) at (4.75, 7.55) {按住 \texttt{SW2} 上电\\或 \texttt{softburn}?};
+    \node[nbox, fill=blue!10, draw=blue!70!black, text width=3.75cm, minimum height=0.96cm] (spl) at (9.65, 7.55) {
+        \textbf{SPL 硬件初始化与 DDR 训练}\\{\tiny 解锁 12V OVP，读 \texttt{0x4480}，写交接区}
+    };
+    \node[dec] (d_bat) at (14.65, 7.55) {无 USB 且\\$2.0\le V_{\max}<5.6\text{V}$?};
+
+    \draw[->, thick] (p0.east) -- (d_rom.west);
+    \draw[->, thick] (d_rom.east) -- node[above=1.5pt, font=\tiny\bfseries]{否 (\texttt{101})} (spl.west);
+    \draw[->, thick] (spl.east) -- (d_bat.west);
+
+    % ==================== Tier 2 (y = 4.90) ====================
+    \node[nbox, fill=purple!12, draw=purple!70!black, text width=3.00cm, minimum height=0.90cm] (burn) at (4.75, 4.95) {
+        \textbf{BootROM USB 烧录}\\{\tiny \texttt{BOOT\_SEL=110} (\texttt{a108:eaef})\\连接 Windows Cloner}
+    };
+    \node[dec] (d_key) at (9.65, 4.80) {\texttt{mini\_boot\_guard}\\检测按键状态};
+    \node[nbox, fill=red!14, draw=red!75!black, text width=2.70cm, minimum height=0.90cm] (poff) at (16.50, 4.95) {
+        \textbf{RTC 欠压关机}\\{\tiny 关外设与 ADC\\等 \texttt{PE31} 松手断电}
+    };
+
+    \draw[->, thick, purple!75!black] (d_rom.south) -- node[right=2pt, font=\tiny\bfseries]{是} (burn.north);
+    \draw[->, thick, red!75!black] (d_bat.east) -| node[pos=0.28, above=1.5pt, font=\tiny\bfseries]{是（过放）} (poff.north);
+
+    % Clean Dedicated Routing Channel at y = 6.18 (well below spl.south ~7.02 and well above d_key.north ~5.48)
+    \draw[->, thick] (d_bat.south) -- (14.65, 6.18) -- node[above=1.5pt, font=\tiny]{否（$\ge 5.6\text{V}$ 或台架电源放行）} (9.65, 6.18) -- (d_key.north);
+
+    % ==================== Tier 3 (y = 1.95) ====================
+    \node[nbox, fill=orange!14, draw=orange!75!black, text width=3.95cm, minimum height=1.22cm] (cli) at (2.85, 1.95) {
+        \textbf{U-Boot 命令行 (\texttt{x2000\_base\#})}\\
+        {\tiny 触发：按住 \texttt{SW1 (PB28)} 或按 \texttt{q} 退出\\按需启用 \texttt{USB CDC-ACM (0525:A4A7)}\\支持 \texttt{bios}/\texttt{refactory}/\texttt{ab\_boot}/\texttt{softburn}}
+    };
+    \node[nbox, fill=black!90, text=white, very thick, text width=4.95cm, minimum height=1.24cm] (tui) at (9.65, 1.95) {
+        \textbf{5 页签 VT100 Mini-BIOS 界面}\\
+        {\tiny 触发：\texttt{PB28+PB29} / \texttt{PE25} 或双槽损坏\\串口与 \texttt{USB-ACM} 同步镜像，四键/键盘双控\\页签：\texttt{1:STAT | 2:SLOT | 3:BIT | 4:RECV | 5:EXIT}}
+    };
+    \node[nbox, fill=green!14, draw=green!65!black, text width=3.95cm, minimum height=1.22cm] (boot) at (15.85, 1.95) {
+        \textbf{\texttt{ab\_boot} 引导 Linux 系统}\\
+        {\tiny 保持 \texttt{PC14=1}，关闭 USB-ACM\\零拷贝加载 \texttt{xImage} + 45s WDT\\内建显示驱动 + \texttt{rcS} 早显画面}
+    };
+
+    \draw[->, thick, orange!80!black] (d_key.west) -- (6.50, 4.80) -- (6.50, 3.35) -| node[pos=0.25, above=1.5pt, font=\tiny\bfseries]{仅 \texttt{PB28}} (cli.north);
+    \draw[->, thick] (d_key.south) -- node[right=2pt, font=\tiny\bfseries]{\texttt{PB28+PB29} 或 \texttt{PE25}} (tui.north);
+    \draw[->, thick, green!55!black] (d_key.east) -- (12.90, 4.80) -- (12.90, 3.35) -| node[pos=0.28, above=1.5pt, font=\tiny\bfseries]{无按键（零延时）} (boot.north);
+
+    % Cross edges between bottom boxes
+    \draw[->, thick, dashed, red!75!black] (boot.south) -- (15.85, 0.58) -- node[above=1.5pt, font=\tiny]{主备双槽均不可引导 $\rightarrow$ 自动进入 \texttt{4:RECV}} (9.65, 0.58) -- (tui.south);
+    \draw[<->, thick, dashed, blue!70!black] (cli.east) -- node[above=2pt, font=\tiny\bfseries]{\texttt{bios} / \texttt{q}} (tui.west);
+    \draw[->, thick, dashed, purple!75!black] ([xshift=-1.15cm]cli.north) |- node[pos=0.28, right=2pt, font=\tiny\bfseries]{\texttt{softburn}} (burn.west);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H} 早期硬件初始化、四路启动分流与 \text{Mini-BIOS} 状态流转图}
+\label{fig:uboot_bios_flow}
+\end{figure}
+
+\paragraph{2. 物理四键与串口键盘操控映射}
+\text{Mini-BIOS} 以 \text{10 ms} 周期同时轮询串口输入与物理四键（上升沿触发，\text{25 ms} 防抖，空闲每 \text{1.5 s} 自动刷新遥测数据），按键映射关系见表~\ref{tab:bios_keymap}。
+
+\begin{table}[H]
+\centering
+\caption{\text{Mini-BIOS} 物理四键与串口键盘操控映射表}
+\label{tab:bios_keymap}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.25cm} >{\raggedright\arraybackslash}p{3.40cm} >{\raggedright\arraybackslash}p{3.55cm} Y@{}}
+\toprule
+\textbf{操控动作} & \textbf{机身物理按键} & \textbf{串口 / \text{USB-ACM} 键盘} & \textbf{界面响应行为} \\
+\midrule
+光标上移 & \texttt{SW1 UP (PB28)} & $\uparrow$ / \texttt{w} / \texttt{k} & 当前页签菜单光标循环上移一项。 \\
+\rowsep
+光标下移 & \texttt{SW3 DOWN (PB29)} & $\downarrow$ / \texttt{s} / \texttt{j} & 当前页签菜单光标循环下移一项。 \\
+\rowsep
+下一页签 / 取消 & \texttt{SW2 MENU (PE25)} & \texttt{Tab} / $\rightarrow$ / \texttt{d} / \texttt{l} & 向右切换 \texttt{1:STAT..5:EXIT}；在二次确认提示中作为取消键。 \\
+\rowsep
+上一页签 / 直达 & （按 \texttt{SW2} 循环） & $\leftarrow$ / \texttt{a} / \texttt{h}；数字 \texttt{1..5} & 向左切换页签，或按数字键 \texttt{1..5} 直接跳转对应页签。 \\
+\rowsep
+确认 / 执行 & \texttt{SW4 PWR (PE31)} & \texttt{Enter} / \texttt{Space} & 执行当前选中菜单项；在恢复二次确认中作为确认键。 \\
+\rowsep
+手动刷新 & （每 \text{1.5 s} 自动刷新） & \texttt{r} / \texttt{R} & 立即重采样电池、\text{RTC}、按键与 \text{USB} 状态并重绘界面。 \\
+\rowsep
+退出至命令行 & （\texttt{5:EXIT} 第 3 项） & \texttt{q} / \texttt{Q} / \texttt{Esc} / \texttt{Ctrl-C} & 恢复 \texttt{/CE PC14=HIGH} 禁充态，退出界面返回 \biosui{x2000\_base\#}。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{功能页签说明}
+
+\text{Mini-BIOS} 顶栏包含五个功能页签：\code{1:STAT}、\code{2:SLOT}、\code{3:BIT}、\code{4:RECV} 与 \code{5:EXIT}，当前页签以 \text{ANSI} 反白高亮显示。字符终端首屏布局如图~\ref{fig:bios_tui_layout} 所示。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    >=Latex,
+    callout/.style={draw=black!80, fill=gray!8, rounded corners=2pt, thick, align=left, font=\scriptsize, inner xsep=4pt, inner ysep=3pt},
+    ldr/.style={->, thick, black!80},
+    term/.style={font=\scriptsize\ttfamily, xscale=0.81},
+    termb/.style={font=\scriptsize\ttfamily\bfseries, xscale=0.81}
+]
+    \definecolor{termbg}{RGB}{24,28,34}
+    \definecolor{termfg}{RGB}{228,232,238}
+    \definecolor{termdim}{RGB}{150,160,174}
+    \definecolor{termhi}{RGB}{110,210,160}
+
+    % Terminal Bezel (x: 3.10..14.70, y: 0.40..8.65)
+    \fill[termbg, rounded corners=3pt] (3.10, 0.40) rectangle (14.70, 8.65);
+    \draw[black!85, line width=1.2pt, rounded corners=3pt] (3.10, 0.40) rectangle (14.70, 8.65);
+
+    % Window Title Bar
+    \fill[black!78, rounded corners=2pt] (3.10, 8.20) rectangle (14.70, 8.65);
+    \node[text=termfg, font=\scriptsize\ttfamily\bfseries] at (8.90, 8.42) {UART3 (115200 8N1) / USB CDC-ACM (COMx / ttyACM0) -- ANSI VT100};
+
+    % Header Banner (exact 82 non-ligatured monospace chars matching longest 82-char content row)
+    \newcommand{\termruleA}{\resizebox{10.94cm}{\height}{\ttfamily\scriptsize ==================================================================================}}
+    \newcommand{\termruleB}{\resizebox{10.94cm}{\height}{\ttfamily\scriptsize {-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}{-}}}
+    \node[text=termdim, anchor=west] at (3.28, 7.90) {\termruleA};
+    \node[text=termfg, termb, anchor=west] at (3.28, 7.56) {~~X2000H Mini-BIOS Setup (A-PCB-MB-TSIN01)~~~~|~~~~UART3 + USB CDC-ACM + 4-Keys~~};
+    \node[text=termdim, anchor=west] at (3.28, 7.22) {\termruleA};
+
+    % 5 Tabs Strip (Inverse [1:STAT])
+    \fill[termfg] (3.38, 6.72) rectangle (4.74, 7.06);
+    \node[text=termbg, termb] at (4.06, 6.89) {[1:STAT]};
+    \node[text=termfg, term, anchor=west] at (5.00, 6.89) {2:SLOT~~~~~~3:BIT~~~~~~4:RECV~~~~~~5:EXIT};
+    \node[text=termdim, anchor=west] at (3.28, 6.52) {\termruleB};
+
+    % Telemetry Body (all rows <= 81 monospace chars)
+    \node[text=termfg, term, anchor=west] at (3.28, 6.14) {Board~~~: A-PCB-MB-TSIN01 V1.0 | SoC: Ingenic X2000H};
+    \node[text=termfg, term, anchor=west] at (3.28, 5.76) {DDR/SPL : 512 MiB LPDDR3 | mem=192M@0x0 rmem=64M@0xc000000 mem=256M@0x30000000};
+    \node[text=termhi, term, anchor=west] at (3.28, 5.38) {Trap 4~~: burned\_ddr\_id @ 0x4480 = 0x.... (VALID)};
+    \node[text=termfg, term, anchor=west] at (3.28, 5.00) {RTC UTC : 2026-12-14 02:30:15 (raw=1797215415)};
+    \node[text=termfg, term, anchor=west] at (3.28, 4.62) {SADC 10b: INT(16340 AUX1)=7840mV (85\%, raw=888) | EXT(18650 AUX0)=0mV (0\%)};
+    \node[text=termfg, term, anchor=west] at (3.28, 4.24) {BQ25798 : OK (PN=0x19 PC10/PC11) | Not Charging (/CE=HIGH/SAFE\_INH) | VBUS=4856mV};
+    \node[text=termfg, term, anchor=west] at (3.28, 3.86) {Power~~~: max\_bat=7840mV | USB=YES | BootGate=PASS | RecvGate=PASS};
+    \node[text=termdim, term, anchor=west] at (3.28, 3.48) {Keys~~~~: SW1 UP(PB28)=0 SW2 MENU(PE25)=0 SW3 DOWN(PB29)=0 SW4 PWR(PE31)=0};
+    \node[text=termhi, term, anchor=west] at (3.28, 3.10) {USB ACM : ACTIVE (HOST\_CONNECTED) | ramoops @ 0x857C0000: 0/4 active zones};
+    \node[text=termfg, term, anchor=west] at (3.28, 2.72) {A/B Slot: seq=61 (pri=OK bak=OK) | SYS=A(A:1/1/0 B:1/1/0) | APP=A | RES=A};
+
+    % Interactive Cursor Items
+    \node[text=termhi, termb, anchor=west] at (3.28, 2.12) {~~> 1. Refresh telemetry};
+    \node[text=termfg, term, anchor=west] at (3.28, 1.74) {~~~~2. Toggle UI Safe 450mA Charging (/CE PC14) [Currently: INHIBITED]};
+
+    % Footer Navigation Bar
+    \node[text=termdim, anchor=west] at (3.28, 1.24) {\termruleB};
+    \node[text=termfg, term, anchor=west] at (3.28, 0.84) {Nav: SW1/3 UP/DN(w/s) | SW2 Tab(Tab/1-5) | SW4 Enter | r=Refresh | q=U-Boot Shell};
+
+    % Left Callouts (Clean Chinese breaks, zero SAD-C hyphenation)
+    \node[callout, text width=2.65cm] (c1) at (1.40, 7.65) {\textbf{1. 纯文本顶栏}\\通过 \text{VT100} 转义序列清屏重绘，不依赖显示屏};
+    \node[callout, text width=2.65cm] (c2) at (1.40, 6.20) {\textbf{2. 五页签导航栏}\\按 \texttt{SW2}/\texttt{Tab}/\texttt{1..5} 切换，当前页反白高亮};
+    \node[callout, text width=2.65cm] (c3) at (1.40, 4.30) {\textbf{3. 实时硬件遥测}\\每 \texttt{1.5s} 刷新电池电压、充电芯片与槽位状态};
+    \node[callout, text width=2.65cm] (c4) at (1.40, 1.90) {\textbf{4. 安全充电开关}\\默认 \texttt{/CE=HIGH} 禁充，可临时开启 450mA 补电};
+
+    \draw[ldr] (c1.east) -- (3.20, 7.56);
+    \draw[ldr] (c2.east) -- (3.36, 6.89);
+    \draw[ldr] (c3.east) -- (3.22, 4.45);
+    \draw[ldr] (c4.east) -- (3.22, 1.92);
+
+    % Right Callouts
+    \node[callout, text width=2.65cm] (c5) at (16.40, 6.25) {\textbf{5. 双通道终端复用}\\\texttt{UART3} 与 \texttt{USB-ACM} 同步输出并接收按键};
+    \node[callout, text width=2.65cm] (c6) at (16.40, 3.60) {\textbf{6. 转储区与槽位巡检}\\检测 \texttt{0x857C0000} 崩溃记录与双副本 \texttt{misc}};
+    \node[callout, text width=2.65cm] (c7) at (16.40, 1.05) {\textbf{7. 退回命令行}\\按 \texttt{q}/\texttt{Esc} 退出界面，返回 \texttt{x2000\_base\#}};
+
+    \draw[ldr] (c5.west) -- (14.58, 6.89);
+    \draw[ldr] (c6.west) -- (14.58, 3.10);
+    \draw[ldr] (c7.west) -- (14.58, 0.84);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{\text{X2000H Mini-BIOS} \texttt{ANSI VT100} 字符终端界面布局示意图（\texttt{1:STAT} 页签）}
+\label{fig:bios_tui_layout}
+\end{figure}
+
+\subsubsection{状态监控（\text{1:STAT}）}
+
+\code{1:STAT} 为默认首屏，集中显示主板型号、\text{SPL} 内存交接参数、\code{0x4480} \code{burned_ddr_id} 校验结果、\text{RTC} 时间、两路 \text{SADC} 电池电压、\text{BQ25798} 状态、四键电平、\text{USB-ACM} 连接态、\code{ramoops} 转储命中段数及三域槽位摘要，并提供手动刷新与 \text{450 mA} 临时补电开关（表~\ref{tab:bios_stat_items}）。
+
+\begin{table}[H]
+\centering
+\caption{\text{1:STAT} 页签显示字段与交互项说明表}
+\label{tab:bios_stat_items}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{3.45cm} >{\raggedright\arraybackslash}p{4.30cm} Y@{}}
+\toprule
+\textbf{\textrm{显示行 / 菜单项}} & \textbf{数据来源} & \textbf{说明} \\
+\midrule
+Board / DDR/SPL & \texttt{0x80000800} 交接结构体 & 校验魔数 \texttt{"X2HO"}、\text{512 MiB} 容量与传给内核的 \texttt{mem\_args}。 \\
+\rowsep
+Trap 4 & \text{eMMC} 偏移 \texttt{0x4480..0x4483} & 读取 \texttt{burned\_ddr\_id} 并按高低 \text{16} 位相等显示 \texttt{VALID} 或 \texttt{UNBURNED/INVALID}。 \\
+\rowsep
+SADC 10b / BQ25798 / Power & \texttt{SADC\_AUX1/0} + 软 \texttt{I2C (0x6B)} & 显示内外电池电压、\texttt{VBUS} 以及引导/恢复电压门控结果。 \\
+\rowsep
+Keys / USB ACM / ramoops & \text{4} 路 \text{GPIO}、\text{UDC} 与 \texttt{0x857C0000} & 显示按键实时电平、\text{USB} 主机连接状态及 \text{4} 段转储区命中计数。 \\
+\rowsep
+1. Refresh telemetry & 调用 \texttt{bios\_print\_status\_summary()} & 立即重新采样全部传感器与寄存器并刷新屏幕。 \\
+\rowsep
+2. Toggle UI Safe 450mA Charging & 控制 \texttt{PC14 (/CE)} 与 \texttt{BQ25798} & 默认禁充（\texttt{PC14=HIGH}）；开启后以 \text{450 mA} 安全补电，退出或引导前自动恢复禁充。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{槽位管理（\text{2:SLOT}）}
+
+\code{2:SLOT} 展示 \code{p4 misc} 主备副本校验状态（\code{pri/bak=OK|BAD}）与三域激活槽位，提供 \text{6} 项切槽与修复操作（表~\ref{tab:bios_slot_items}）。手动切换槽位（第 \text{1..3} 项）会将目标槽置为 \code{successful=0, boot_attempts=0}，保留 \text{3} 次试错自动回退保护。
+
+\begin{table}[H]
+\centering
+\caption{\text{2:SLOT} 页签槽位切换与元数据修复说明表}
+\label{tab:bios_slot_items}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.60cm} >{\raggedright\arraybackslash}p{3.95cm} Y@{}}
+\toprule
+\textbf{\textrm{菜单项}} & \textbf{\texttt{misc\_info\_t} 更新动作} & \textbf{适用场景} \\
+\midrule
+1. Switch System Slot (A <-> B) & 翻转 \texttt{active\_a/b} 与 \texttt{slot\_suffix}，目标槽置 \texttt{b=1, s=0, att=0} & 系统启动异常时，将内核与根文件系统成对切换至对侧槽位尝试启动。 \\
+\rowsep
+2. Switch App Slot (A <-> B) & 翻转 \texttt{app\_slot.active\_a/b}，置 \texttt{b=1, s=0, att=0} & 单独切换 \texttt{/app}（\texttt{p9/p10}）槽位，保持系统与资源域不变。 \\
+\rowsep
+3. Switch Resource Slot (A <-> B) & 翻转 \texttt{res\_slot.active\_a/b}，置 \texttt{b=1, s=0, att=0} & 单独切换 \texttt{/resource}（\texttt{p11/p12}）槽位，保持系统与应用域不变。 \\
+\rowsep
+4. Reset ALL 3 Domains to Slot A & 保留序号将三域重置为已确认 \text{Slot A}，清零 \texttt{ota\_in\_progress} & 恢复三域为出厂单槽 \text{A} 默认态，清除异常中断遗留的升级标志。 \\
+\rowsep
+5. Clear Boot Attempt Counters & 清零三域主备槽全部 \text{6} 个 \texttt{boot\_attempts} 计数 & 清除累计失败计数以重新测试当前槽位。 \\
+\rowsep
+6. Re-sync / Repair Dual-Copy misc & 以有效内存副本重新执行先备后主双写 & 修复单侧 \text{CRC32} 损坏的主副本或备份副本。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{硬件自检（\text{3:BIT}）}
+
+\code{3:BIT}（命令行等价 \code{bios bit}）在 \text{U-Boot} 裸机环境下对内存交接、\text{SDRAM} 读写、\text{GPT} 分区表、\code{0x4480} 参数字、\code{misc} 校验和、系统镜像头、恢复分区、充电芯片、\text{SADC} 与 \text{RTC}/转储区共 \text{10} 项执行无损自检，输出 \code{[PASS]}、\code{[WARN]} 或 \code{[FAIL]}（表~\ref{tab:bios_bit_items}）。
+
+\begin{table}[H]
+\centering
+\caption{\text{3:BIT} 页签 10 项硬件与存储自检判据表}
+\label{tab:bios_bit_items}
+\footnotesize
+\setlength{\tabcolsep}{4.2pt}
+\renewcommand{\arraystretch}{1.06}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{3.00cm} >{\raggedright\arraybackslash}p{4.30cm} Y@{}}
+\toprule
+\textbf{\textrm{自检项}} & \textbf{检测对象与方法} & \textbf{判定标准} \\
+\midrule
+1. SPL Handoff & 读取 \texttt{0x80000800} 交接结构体 & \texttt{magic=="X2HO"} 且 \texttt{ddr\_mb==512} 为 \texttt{[PASS]}，否则为 \texttt{[WARN]}。 \\
+\rowsep
+2. SDRAM R/W & 分配 \text{64 KiB} 缓冲写入并回读特征字 & 全部 \text{16384} 字一致为 \texttt{[PASS]}；任一位错误为 \texttt{[FAIL]}。 \\
+\rowsep
+3. eMMC GPT & 解析主 \text{GPT} 表全部 \text{15} 个分区名 & \text{15/15} 命中为 \texttt{[PASS]}；部分缺失为 \texttt{[WARN]}；初始化失败为 \texttt{[FAIL]}。 \\
+\rowsep
+4. Trap 4 DDRID & 读取偏移 \texttt{0x4480..0x4483} & 非零、非 \texttt{0xFFFFFFFF} 且高低 \text{16} 位相等为 \texttt{[PASS]}，未烧写为 \texttt{[WARN]}。 \\
+\rowsep
+5. misc CRC32 & 校验 \texttt{p4} 偏移 \texttt{0} 与 \texttt{+4096} 双副本 & 双副本通过为 \texttt{[PASS]}；单侧损坏或未初始化为 \texttt{[WARN]}。 \\
+\rowsep
+6. System A/B & 校验 \texttt{kernel\_a/b} 头与 \texttt{rootfs\_a/b} \texttt{0xEF53} & \text{Slot A} 有效为 \texttt{[PASS]}；仅 \text{B} 有效为 \texttt{[WARN]}；均无效为 \texttt{[FAIL]}。 \\
+\rowsep
+7. Refactory & 校验 \texttt{p14 refactory} 超级块魔数 \texttt{0xEF53} & 存在有效 \texttt{ext4} 文件系统为 \texttt{[PASS]}，未预置为 \texttt{[WARN]}。 \\
+\rowsep
+8. BQ25798 I2C & 软 \text{I2C}（\texttt{0x6B}）读取芯片型号与频率位 & 正常应答（\texttt{PN=0x19}）为 \texttt{[PASS]}；无应答为 \texttt{[WARN]}。 \\
+\rowsep
+9. SADC 10-bit & 采样 \texttt{AUX1} 与 \texttt{AUX0} 电压 & 有 \text{USB} 或 $V_{\max}\ge 6.5\text{ V}$ 为 \texttt{[PASS]}；低电为 \texttt{[WARN]}；超时为 \texttt{[FAIL]}。 \\
+\rowsep
+10. RTC/ramoops & 读取 \texttt{RTC\_RTCSR} 秒计数与 \texttt{0x857C0000} 魔数 & 输出当前秒计数值与崩溃转储区命中段数（\texttt{0/4..4/4}），判 \texttt{[PASS]}。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{离线恢复（\text{4:RECV}）}
+
+\code{4:RECV}（命令行等价 \code{refactory}）只读访问 \code{mmcblk0p14}，根据 \code{/recovery.manifest} 或默认文件名读取原始或 \code{.simg} 镜像执行分级离线恢复。执行前检查 \text{7.20 V} 电压门限（无 \text{USB} 且低于 \text{7.20 V} 时拒绝写入）、要求用户二次确认，并对稀疏镜像先执行整包预校验再写入，全程跳过 \code{p13 manufacturer} 且自动保留 \code{0x4480} 参数字。六种恢复模式见表~\ref{tab:bios_recv_modes}。
+
+\begin{table}[H]
+\centering
+\caption{\text{4:RECV} 页签 6 种离线恢复模式写入范围表}
+\label{tab:bios_recv_modes}
+\footnotesize
+\setlength{\tabcolsep}{4.3pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.00cm} >{\raggedright\arraybackslash}p{4.30cm} Y@{}}
+\toprule
+\textbf{\textrm{菜单项 / CLI 模式}} & \textbf{写入分区范围} & \textbf{\texttt{misc} 更新与数据保留说明} \\
+\midrule
+1. Restore ALL (\texttt{all}) & 恢复 \texttt{kernel\_a/b}、\texttt{rootfs\_a/b} 及存在的 \texttt{app\_a/b}、\texttt{resource\_a/b}、\texttt{logo} & 将已写入的 \text{A/B} 槽置为有效，主激活槽设为 \text{A}；保留 \texttt{p13} 与 \texttt{p15}。 \\
+\rowsep
+2. Restore Slot A Only (\texttt{slot\_a}) & 仅恢复 \texttt{kernel\_a}、\texttt{rootfs\_a} 及可选 \texttt{app\_a}、\texttt{resource\_a} & 重置 \texttt{misc} 为单槽 \text{Slot A} 默认态，耗时较短；保留 \texttt{p13} 与 \texttt{p15}。 \\
+\rowsep
+3. Restore System Only (\texttt{sys}) & 仅恢复 \text{A} 槽 \texttt{kernel\_a} + \texttt{rootfs\_a} & 仅将 \text{System} 域重置为 \text{Slot A}，保留应用域、资源域、\texttt{p13} 与 \texttt{p15}。 \\
+\rowsep
+4. Restore App \& Resource (\texttt{app}) & 仅恢复 \text{A} 槽 \texttt{app\_a} 与 \texttt{resource\_a} & 仅重置应用与资源子槽为 \text{Slot A}，不改动系统域、\texttt{p13} 与 \texttt{p15}。 \\
+\rowsep
+5. Restore xboot (\texttt{boot}) & 仅恢复 \texttt{p1 xboot}（需原始引导镜像） & 自动保留并校验 \texttt{0x4480} 参数字；若含 \text{GPT} 头自动跳过前 \texttt{0x4400} 字节。 \\
+\rowsep
+6. Wipe userdata Header (\texttt{wipe}) & 仅清零 \texttt{p15 userdata} 首部 \text{64 KiB} & 不改动系统与应用；下次进入 \text{Linux} 时由 \texttt{S20mount} 自动重新格式化 \texttt{/userdata}。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{退出与常用命令（\text{5:EXIT}）}
+
+\code{5:EXIT} 提供继续引导、软复位、退回命令行与 \text{RTC} 关机四项操作（表~\ref{tab:bios_exit_items}）。如需免按键切入 \text{USB} 烧录模式，可退回 \biosui{x2000\_base\#} 后执行 \code{softburn}。
+
+\begin{table}[H]
+\centering
+\caption{\text{5:EXIT} 页签四项退出与电源操作表}
+\label{tab:bios_exit_items}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash\ttfamily}p{4.45cm} >{\raggedright\arraybackslash}p{4.25cm} Y@{}}
+\toprule
+\textbf{\textrm{菜单项}} & \textbf{底层执行动作} & \textbf{说明} \\
+\midrule
+1. Continue Normal A/B Boot & 恢复 \texttt{/CE=HIGH} $\rightarrow$ 停 \text{USB-ACM} $\rightarrow$ \texttt{ab\_boot} & 按当前 \texttt{misc} 激活槽位引导 \text{Linux}。 \\
+\rowsep
+2. Reboot System (SoC Reset) & 恢复 \texttt{/CE=HIGH} $\rightarrow$ 停 \text{USB-ACM} $\rightarrow$ \texttt{do\_reset()} & 触发整机软复位（完成离线恢复或保存环境变量后使用）。 \\
+\rowsep
+3. Exit to U-Boot Command Shell & 恢复 \texttt{/CE=HIGH} $\rightarrow$ 返回 \texttt{cli\_loop} & 保持 \texttt{UART3} 与 \text{USB-ACM} 在线，退回 \biosui{x2000\_base\#} 命令行。 \\
+\rowsep
+4. Power Off (RTC Hibernate) & 调用 \texttt{mini\_rtc\_poweroff()} & 关闭外设与 \text{ADC}，等待 \texttt{PE31} 松开后进入 \text{RTC} 休眠断电态。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+常用 \text{U-Boot} 命令行与 \text{Linux} 恢复分区检查命令如下：
+
+\begin{lstlisting}[language=sh]
+(*@\textcolor{teal!65!black}{\# 1. U-Boot Mini-BIOS 交互界面与非交互子命令}@*)
+x2000_base (*@\rhash@*) bios                        (*@\textcolor{teal!65!black}{\# 打开 5 页签 VT100 界面并启动 USB CDC-ACM}@*)
+x2000_base (*@\rhash@*) bios status                 (*@\textcolor{teal!65!black}{\# 打印硬件状态、电源、SADC 与 A/B 槽位摘要}@*)
+x2000_base (*@\rhash@*) bios bit                    (*@\textcolor{teal!65!black}{\# 执行 10 项核心、存储与电源自检}@*)
+x2000_base (*@\rhash@*) bios tab recv               (*@\textcolor{teal!65!black}{\# 直接打开指定页签 (stat|slot|bit|recv|exit)}@*)
+x2000_base (*@\rhash@*) bios usb start              (*@\textcolor{teal!65!black}{\# 手动开启或关闭 USB CDC-ACM (bios usb stop)}@*)
+
+(*@\textcolor{teal!65!black}{\# 2. 离线恢复与软复位切入 Cloner USB Burn 烧录}@*)
+x2000_base (*@\rhash@*) refactory status            (*@\textcolor{teal!65!black}{\# 查看 p14 恢复分区清单与可用镜像}@*)
+x2000_base (*@\rhash@*) refactory restore slot_a    (*@\textcolor{teal!65!black}{\# 执行分级恢复 (all|slot\_a|sys|app|boot|wipe)}@*)
+x2000_base (*@\rhash@*) softburn                    (*@\textcolor{teal!65!black}{\# 软复位进入 BootROM USB Burn 烧录模式 (a108:eaef)}@*)
+
+(*@\textcolor{teal!65!black}{\# 3. Linux 下临时挂载巡检 p14 refactory 分区}@*)
+~ (*@\rhash@*) /etc/init.d/S20mount mount_refactory && cat /refactory/recovery.manifest
+~ (*@\rhash@*) /etc/init.d/S20mount umount_refactory
+\end{lstlisting}
+
+\subsection{常见故障排查}
+
+\begin{enumerate}
+    \item \textbf{主备双槽均无法启动，自动停留在 \biosui{4:RECV} 页签}
+    \begin{enumerate}
+        \item 连接 \text{Type-C} 数据线打开上位机虚拟串口（\code{COMx} 或 \code{/dev/ttyACM0}）或连接 \code{UART3}，确认页签顶部 \code{Power Gate: OK}（已接 \text{USB} 或电池 $\ge 7.20\ \text{V}$）。
+        \item 若恢复分区（\code{mmcblk0p14}）显示 \code{ext4=PRESENT}：选择 \code{2. Restore Slot A Only}（或 \code{1. Restore ALL}）回车二次确认即可离线恢复系统（\code{p13} 标定数据与 \code{p15} 用户数据保持不变），完成后在 \code{5:EXIT} 选择 \code{Reboot System}。
+        \item 若显示 \code{ext4=MISSING}（未预置恢复分区）：按 \code{q} 退回 \biosui{x2000\_base\#}，执行 \code{softburn} 切入 \text{Cloner} 重烧固件。
+    \end{enumerate}
+
+    \item \textbf{整机装壳无调试串口时切入 \text{Mini-BIOS} 或 \text{Cloner} 重烧}
+    \begin{enumerate}
+        \item 关机状态下插入 \text{Type-C} 连接电脑，同时按住机身 \code{SW1 + SW3}（或仅按住 \code{SW1} 直入命令行）再按 \code{SW4} 开机约 \text{1 s}。
+        \item 待电脑枚举出 \code{0525:A4A7} 虚拟串口后打开终端，可在 \code{2:SLOT} 切换回退槽位或在 \code{3:BIT} 运行自检。
+        \item 如需整机重烧：先在 \text{Windows Cloner} 点击「开始」监听，再在虚拟串口命令行输入 \code{softburn} 回车，单板即自动重枚举为 \code{a108:eaef} 开始烧录。
+    \end{enumerate}
+
+    \item \textbf{台架供电上电即断电、首次按键不开机或纯电池启动关机}
+    \begin{enumerate}
+        \item \textbf{台架供电一上电即掉电}：检查稳压源是否接在 \code{CON9} 且电压 $\ge 7.0\ \text{V}$。因 \text{BQ25798} 硬件复位默认 \code{VAC_OVP=7.0 V}，\code{CON9} 冷启动需设为 \text{6.4$\sim$6.6 V}（推荐 \text{6.5 V}），或改接内部电池口 \code{CON8}（\text{7.6$\sim$8.0 V}）。
+        \item \textbf{首次短按 \biosui{SW4} 无响应}：烧录断电后芯片处于 \text{RTC} 休眠态且尚未写入 \text{1 s} 滤波配置，首次冷启动请持续按住 \code{SW4} 不少于 \text{3} 秒。
+        \item \textbf{纯电池开机随即关机}：串口输出 \texttt{Critical battery brownout (<5600 mV, no USB)} 表示双节锂电过放触发低电保护，请接入 \text{Type-C} 充电或更换电池。
+    \end{enumerate}
+
+    \item \textbf{提取内核崩溃日志与排查 \text{USB / WiFi} 状态}
+    \begin{enumerate}
+        \item \textbf{提取崩溃转储日志}：发生内核崩溃自动重启后，\code{S30ota} 会将 \code{pstore} 中的 \code{dmesg-ramoops-*} 自动归档至 \code{/userdata/log/crash_*.log}（保留最近 \text{16} 份），登录后可直接查看：
+\begin{lstlisting}[language=sh]
+~ (*@\rhash@*) ls -lh /userdata/log/crash_*.log && tail -n 80 /userdata/log/crash_*.log
+\end{lstlisting}
+        \item \textbf{\text{USB} 与 \text{WiFi} 状态核查}：若 \text{USB} 未枚举，通过 \code{UART3} 执行 \code{/etc/init.d/S85USB status} 核查当前复合模式是否超出 \text{8 IN / 5} 大 \text{IN} 端点预算；若搜不到 \text{WiFi} 信号，注意开机默认策略为 \text{0 V} 断电且不加载无线驱动，需手动执行 \code{/etc/init.d/S60WiFi ap5g}（或 \code{scan}/\code{connect}）拉起服务。
+    \end{enumerate}
+\end{enumerate}
+
+\end{document}

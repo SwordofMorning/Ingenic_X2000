@@ -3,12 +3,13 @@
  # @file S90haveged
  # @brief Entropy daemon / persistent random-seed manager for X2000H Mini-Lite.
  #
- # @note Runs alongside the X2000 hardware DTRNG (/dev/hwrng, CONFIG_HW_RANDOM_INGENIC):
- #         - start: restores /manufacturer/random-seed (if present) and mixes /dev/hwrng
+ # @note Runs alongside the X2000 hardware DTRNG (/dev/hwrng, CONFIG_HW_RANDOM_INGENIC)
+ #       and exclusively owns the haveged daemon lifecycle & PID file:
+ #         - start: restores /manufacturer/random-seed (if present), mixes /dev/hwrng
  #                  plus system timing/sysfs/eMMC/MAC/pstore entropy into /dev/urandom,
- #                  starts '/usr/sbin/haveged -w 1024 -r 0 -p /var/run/haveged.pid'
- #                  (which tops up /dev/random via RNDADDENTROPY when entropy_avail < 1024
- #                  without contending for /dev/hwrng), and refreshes /manufacturer/random-seed.
+ #                  starts '/usr/sbin/haveged -w 256 -r 0 -p /var/run/haveged.pid'
+ #                  (matching Linux 5.10.186 BLAKE2s RNG poolsize=256 without contending
+ #                  for /dev/hwrng), and refreshes /manufacturer/random-seed.
  #         - stop : saves 512 bytes from /dev/urandom to /manufacturer/random-seed and
  #                  stops haveged cleanly (waiting for exit so restart is race-free).
  #
@@ -17,8 +18,24 @@
 
 HAVEGED_BIN="/usr/sbin/haveged"
 PID_FILE="/var/run/haveged.pid"
+HAVEGED_WATERMARK="${HAVEGED_WATERMARK:-256}"
 SEED_FILE="${SEED_FILE:-/manufacturer/random-seed}"
 SEED_BYTES=512
+
+get_managed_pid()
+{
+    local pid=""
+    [ -r "$PID_FILE" ] || return 1
+    pid=$(cat "$PID_FILE" 2>/dev/null | tr -d '[:space:]')
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if kill -0 "$pid" 2>/dev/null && grep -q "haveged" "/proc/${pid}/cmdline" 2>/dev/null; then
+        echo "$pid"
+        return 0
+    fi
+    return 1
+}
 
 save_random_seed()
 {
@@ -69,12 +86,20 @@ do_start()
     mix_system_entropy
 
     if [ -x "$HAVEGED_BIN" ]; then
-        if pidof haveged >/dev/null 2>&1; then
-            echo "[S90haveged] haveged already running (pid $(pidof haveged))"
+        local mpid=""
+        mpid=$(get_managed_pid 2>/dev/null || true)
+        if [ -n "$mpid" ]; then
+            echo "[S90haveged] haveged already running (pid $mpid)"
         else
+            # Reclaim any stale/unmanaged haveged lacking a valid PID_FILE
+            if pidof haveged >/dev/null 2>&1; then
+                killall haveged 2>/dev/null || true
+                usleep 100000 2>/dev/null || sleep 1
+            fi
+            rm -f "$PID_FILE" 2>/dev/null || true
             mkdir -p /var/run 2>/dev/null || true
-            if "$HAVEGED_BIN" -w 1024 -r 0 -p "$PID_FILE" 2>/dev/null; then
-                echo "[S90haveged] started $HAVEGED_BIN -w 1024 -r 0"
+            if "$HAVEGED_BIN" -w "$HAVEGED_WATERMARK" -r 0 -p "$PID_FILE" 2>/dev/null; then
+                echo "[S90haveged] started $HAVEGED_BIN -w $HAVEGED_WATERMARK -r 0 -p $PID_FILE"
             else
                 echo "[S90haveged] WARN: $HAVEGED_BIN failed to start, continuing with DTRNG/seed entropy"
             fi
@@ -117,14 +142,21 @@ do_stop()
 
 do_status()
 {
-    local ent thresh hwrng_state="ABSENT"
+    local ent pool thresh hwrng_state="ABSENT" ent_note="" mpid=""
     ent=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo "unknown")
+    pool=$(cat /proc/sys/kernel/random/poolsize 2>/dev/null || echo "unknown")
     thresh=$(cat /proc/sys/kernel/random/write_wakeup_threshold 2>/dev/null || echo "unknown")
     [ -r /dev/hwrng ] && hwrng_state="PRESENT"
-    if pidof haveged >/dev/null 2>&1; then
-        echo "[S90haveged] haveged: RUNNING (pid $(pidof haveged), entropy_avail=$ent, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
+    if [ "$pool" = "256" ] && [ "$ent" = "0" ]; then
+        ent_note=" (expected on Linux 5.10+ BLAKE2s crng_ready)"
+    fi
+    mpid=$(get_managed_pid 2>/dev/null || true)
+    if [ -n "$mpid" ]; then
+        echo "[S90haveged] haveged: RUNNING (pid $mpid, pidfile=$PID_FILE, entropy_avail=${ent}${ent_note}, poolsize=$pool, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
+    elif pidof haveged >/dev/null 2>&1; then
+        echo "[S90haveged] haveged: RUNNING (unmanaged pid $(pidof haveged), entropy_avail=${ent}${ent_note}, poolsize=$pool, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
     else
-        echo "[S90haveged] haveged: not running (seed-fallback mode, entropy_avail=$ent, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
+        echo "[S90haveged] haveged: not running (seed-fallback mode, entropy_avail=${ent}${ent_note}, poolsize=$pool, wakeup_thresh=$thresh, hwrng=$hwrng_state)"
     fi
     if [ -s "$SEED_FILE" ]; then
         echo "[S90haveged] seed: PRESENT ($(wc -c < "$SEED_FILE" 2>/dev/null) bytes) $SEED_FILE"
