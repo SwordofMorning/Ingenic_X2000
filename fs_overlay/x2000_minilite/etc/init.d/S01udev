@@ -19,18 +19,22 @@ is_mounted()
 
 seed_early_entropy()
 {
-    local ent
-    ent=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo 0)
-    if [ "${ent:-0}" -lt 256 ] && [ -x /usr/sbin/haveged ] && ! pidof haveged >/dev/null 2>&1; then
-        /usr/sbin/haveged -w 1024 >/dev/null 2>&1 || true
+    # Early boot entropy mix before mdev/network/SSH:
+    #   - Hardware DTRNG (/dev/hwrng, 10072000.dtrng) is already online at ~0.12s.
+    #   - Do NOT launch haveged here: S90haveged exclusively owns the haveged
+    #     daemon lifecycle, PID file (/var/run/haveged.pid), and -w 256 -r 0 flags
+    #     (on Linux 5.10.186 BLAKE2s RNG, poolsize=256 and entropy_avail stays 0
+    #     once crng_ready() is true, which previously caused S01udev to always
+    #     pre-launch an unmanaged haveged instance).
+    [ -w /dev/urandom ] || return 0
+    if [ -r /dev/hwrng ]; then
+        dd if=/dev/hwrng of=/dev/urandom bs=64 count=1 2>/dev/null || true
     fi
-    if [ -w /dev/urandom ]; then
-        {
-            date '+%s%N' 2>/dev/null || date
-            cat /proc/uptime /proc/stat /proc/interrupts 2>/dev/null
-            echo "$$"
-        } > /dev/urandom 2>/dev/null || true
-    fi
+    {
+        date '+%s%N' 2>/dev/null || date
+        cat /proc/uptime /proc/stat /proc/interrupts 2>/dev/null
+        echo "$$"
+    } > /dev/urandom 2>/dev/null || true
 }
 
 do_start()
